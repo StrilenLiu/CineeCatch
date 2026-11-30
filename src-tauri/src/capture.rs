@@ -379,13 +379,16 @@ pub fn finish_region_capture(
     width: Option<u32>,
     height: Option<u32>,
 ) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if let Some(overlay) = app.get_webview_window("capture-overlay") {
         let _ = overlay.close();
     }
 
     let restore_main = *cap_state.restore_main_on_close.read();
+    let _ = restore_main;
 
     if action == "cancel" {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if restore_main {
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.show();
@@ -398,13 +401,15 @@ pub fn finish_region_capture(
     if let Some(img) = image_base64 {
         if action == "copy" {
             write_image_clipboard_internal(&app, &img)?;
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if restore_main {
                 if let Some(main_win) = app.get_webview_window("main") {
                     let _ = main_win.show();
                 }
             }
         } else {
-            // For "whiteboard", "ocr", "p2p", "preview", always bring up the main window
+            // For "whiteboard", "ocr", "p2p", "preview", always bring up the main window on desktop
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.unminimize();
                 let _ = main_win.show();
