@@ -14,6 +14,7 @@ permissions:
 jobs:
   # 1. Desktop Matrix: Windows (.msi / .exe), macOS Universal (.dmg), Linux (.deb / .AppImage)
   build-desktop:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -87,6 +88,7 @@ jobs:
 
   # 2. Mobile Build: Android (.apk) & Upload to Release
   build-android:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -177,17 +179,24 @@ jobs:
 
       - name: Initialize iOS Project, Configure LAN Permissions & Package Unsigned IPA
         run: |
-          # Expose node/npm/cargo/rustc in /usr/local/bin so Xcode PhaseScriptExecution finds them
-          sudo mkdir -p /usr/local/bin
-          for bin in node npm npx cargo rustc; do
-            if command -v "$bin" >/dev/null 2>&1; then
-              sudo ln -sf "$(command -v "$bin")" "/usr/local/bin/$bin"
-            fi
-          done
-
           npx tauri ios init --ci
 
-          # Configure iOS Local Network & ATS permissions for LAN P2P HTTP communication
+          # 1. Compile iOS arm64 static library with embedded web assets (custom-protocol)
+          cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --release --features custom-protocol
+
+          # 2. Stage libapp.a into Externals for Xcode linker and copy web assets
+          mkdir -p src-tauri/gen/apple/Externals/arm64/release
+          mkdir -p src-tauri/gen/apple/Externals/arm64/Release
+          cp src-tauri/target/aarch64-apple-ios/release/libcineecatch_lib.a src-tauri/gen/apple/Externals/arm64/release/libapp.a
+          cp src-tauri/target/aarch64-apple-ios/release/libcineecatch_lib.a src-tauri/gen/apple/Externals/arm64/Release/libapp.a
+          mkdir -p src-tauri/gen/apple/assets
+          cp -R dist/* src-tauri/gen/apple/assets/ || true
+
+          # 3. Replace cli-options-server dependent xcode-script in project.yml and regenerate xcodeproj
+          perl -pi -e 's|npm run -- tauri ios xcode-script.*|echo "Using prebuilt libapp.a"|g' src-tauri/gen/apple/project.yml
+          xcodegen generate --spec src-tauri/gen/apple/project.yml --project src-tauri/gen/apple
+
+          # 4. Configure iOS Local Network & ATS permissions for LAN P2P HTTP communication
           for PLIST in src-tauri/gen/apple/*/Info.plist; do
             if [ -f "$PLIST" ]; then
               /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" 2>/dev/null || true
