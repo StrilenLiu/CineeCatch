@@ -1,0 +1,1017 @@
+use crate::capture::{read_text_clipboard_internal, write_image_clipboard_internal, write_text_clipboard_internal};
+use axum::{
+    body::Body,
+    extract::{ConnectInfo, DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::Local;
+use futures_util::StreamExt;
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::io::AsyncWriteExt;
+use tower_http::cors::CorsLayer;
+
+const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
+const DISCOVERY_PORT: u16 = 53318;
+const DEFAULT_HTTP_PORT: u16 = 53319;
+const MAGIC_HEADER: &str = "CINEECATCH_P2P_V1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalDeviceProfile {
+    pub device_id: String,
+    pub device_name: String,
+    pub os: String,
+    pub local_ip: String,
+    pub http_port: u16,
+    pub pin_code: String,
+    pub auto_apply_clipboard: bool,
+    pub auto_sync_clipboard: bool,
+    pub save_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerDevice {
+    pub device_id: String,
+    pub device_name: String,
+    pub os: String,
+    pub ip: String,
+    pub http_port: u16,
+    pub pin_required: bool,
+    pub last_seen_secs: u64,
+    pub manual: bool,
+}
+
+#[derive(Debug)]
+struct PeerEntry {
+    pub device_id: String,
+    pub device_name: String,
+    pub os: String,
+    pub ip: String,
+    pub http_port: u16,
+    pub pin_required: bool,
+    pub last_seen: Instant,
+    pub manual: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferRecord {
+    pub id: String,
+    pub timestamp: String,
+    pub direction: String, // "incoming" | "outgoing"
+    pub peer_name: String,
+    pub kind: String, // "text" | "image" | "file"
+    pub summary: String,
+    pub text_content: Option<String>,
+    pub image_base64: Option<String>,
+    pub file_path: Option<String>,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferProgressPayload {
+    pub transfer_id: String,
+    pub file_name: String,
+    pub direction: String,
+    pub transferred_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiscoveryPacket {
+    magic: String,
+    device_id: String,
+    device_name: String,
+    os: String,
+    http_port: u16,
+    pin_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InfoResponse {
+    magic: String,
+    device_id: String,
+    device_name: String,
+    os: String,
+    http_port: u16,
+    pin_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClipboardPushRequest {
+    sender_id: String,
+    sender_name: String,
+    kind: String, // "text" | "image"
+    text: Option<String>,
+    image_base64: Option<String>,
+}
+
+pub struct P2pState {
+    pub profile: RwLock<LocalDeviceProfile>,
+    peers: RwLock<HashMap<String, PeerEntry>>,
+    pub history: RwLock<Vec<TransferRecord>>,
+    pub last_synced_clipboard: RwLock<String>,
+    pub app_handle: AppHandle,
+}
+
+impl P2pState {
+    pub fn new(app_handle: AppHandle) -> Arc<Self> {
+        let host = hostname::get()
+            .ok()
+            .and_then(|h| h.into_string().ok())
+            .unwrap_or_else(|| "CineeCatch-Device".to_string());
+        let os = std::env::consts::OS.to_string();
+        let ip = local_ip_address::local_ip()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|_| "127.0.0.1".to_string());
+
+        let default_save_dir = dirs::download_dir()
+            .map(|d| d.join("CineeCatch"))
+            .or_else(|| app_handle.path().app_data_dir().ok().map(|d| d.join("Received")))
+            .unwrap_or_else(|| PathBuf::from("./CineeCatch_Received"));
+
+        let _ = std::fs::create_dir_all(&default_save_dir);
+
+        let profile = LocalDeviceProfile {
+            device_id: uuid::Uuid::new_v4().to_string(),
+            device_name: format!("{} ({})", host, os),
+            os,
+            local_ip: ip,
+            http_port: DEFAULT_HTTP_PORT,
+            pin_code: String::new(),
+            auto_apply_clipboard: true,
+            auto_sync_clipboard: false,
+            save_dir: default_save_dir.to_string_lossy().to_string(),
+        };
+
+        Arc::new(Self {
+            profile: RwLock::new(profile),
+            peers: RwLock::new(HashMap::new()),
+            history: RwLock::new(Vec::new()),
+            last_synced_clipboard: RwLock::new(String::new()),
+            app_handle,
+        })
+    }
+
+    pub fn list_peers(&self) -> Vec<PeerDevice> {
+        let now = Instant::now();
+        let mut peers = self.peers.write();
+        peers.retain(|_, p| p.manual || now.duration_since(p.last_seen) < Duration::from_secs(25));
+
+        let mut list: Vec<PeerDevice> = peers
+            .values()
+            .map(|p| PeerDevice {
+                device_id: p.device_id.clone(),
+                device_name: p.device_name.clone(),
+                os: p.os.clone(),
+                ip: p.ip.clone(),
+                http_port: p.http_port,
+                pin_required: p.pin_required,
+                last_seen_secs: now.duration_since(p.last_seen).as_secs(),
+                manual: p.manual,
+            })
+            .collect();
+        list.sort_by(|a, b| a.device_name.cmp(&b.device_name));
+        list
+    }
+
+    fn push_history(&self, record: TransferRecord) {
+        {
+            let mut hist = self.history.write();
+            hist.insert(0, record.clone());
+            if hist.len() > 50 {
+                hist.truncate(50);
+            }
+        }
+        let _ = self.app_handle.emit("p2p://transfer", &record);
+    }
+}
+
+pub fn spawn_p2p_services(state: Arc<P2pState>) {
+    let http_state = state.clone();
+    tauri::async_runtime::spawn(async move {
+        start_http_server(http_state).await;
+    });
+
+    let disc_state = state.clone();
+    tauri::async_runtime::spawn(async move {
+        start_discovery_service(disc_state).await;
+    });
+
+    let watcher_state = state;
+    tauri::async_runtime::spawn(async move {
+        start_clipboard_auto_sync(watcher_state).await;
+    });
+}
+
+async fn start_http_server(state: Arc<P2pState>) {
+    let router = Router::new()
+        .route("/api/v1/info", get(handle_info))
+        .route(
+            "/api/v1/clipboard",
+            post(handle_clipboard_push).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/file",
+            post(handle_file_upload).layer(DefaultBodyLimit::disable()),
+        )
+        .layer(CorsLayer::permissive())
+        .with_state(state.clone());
+
+    let mut bound_listener = None;
+    for port in DEFAULT_HTTP_PORT..(DEFAULT_HTTP_PORT + 15) {
+        let addr = SocketAddr::from(([0, 0, 0, 0], port));
+        if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
+            state.profile.write().http_port = port;
+            bound_listener = Some(listener);
+            break;
+        }
+    }
+
+    if let Some(listener) = bound_listener {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    }
+}
+
+async fn handle_info(State(state): State<Arc<P2pState>>) -> Json<InfoResponse> {
+    let prof = state.profile.read().clone();
+    Json(InfoResponse {
+        magic: MAGIC_HEADER.to_string(),
+        device_id: prof.device_id,
+        device_name: prof.device_name,
+        os: prof.os,
+        http_port: prof.http_port,
+        pin_required: !prof.pin_code.is_empty(),
+    })
+}
+
+fn verify_pin(headers: &HeaderMap, expected_pin: &str) -> Result<(), (StatusCode, String)> {
+    if expected_pin.is_empty() {
+        return Ok(());
+    }
+    let provided = headers
+        .get("x-cineecatch-pin")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if provided != expected_pin {
+        Err((StatusCode::UNAUTHORIZED, "配对 PIN 码不匹配".to_string()))
+    } else {
+        Ok(())
+    }
+}
+
+async fn handle_clipboard_push(
+    State(state): State<Arc<P2pState>>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<ClipboardPushRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (expected_pin, auto_apply) = {
+        let prof = state.profile.read();
+        (prof.pin_code.clone(), prof.auto_apply_clipboard)
+    };
+    verify_pin(&headers, &expected_pin)?;
+
+    // Also update sender peer timestamp if known
+    let sender_ip = remote_addr.ip().to_string();
+    let _ = sender_ip;
+
+    match payload.kind.as_str() {
+        "text" => {
+            let text = payload.text.unwrap_or_default();
+            let size_bytes = text.len() as u64;
+            if auto_apply {
+                *state.last_synced_clipboard.write() = text.clone();
+                let _ = write_text_clipboard_internal(&state.app_handle, &text);
+            }
+            let preview: String = text.chars().take(80).collect();
+            state.push_history(TransferRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: Local::now().format("%H:%M:%S").to_string(),
+                direction: "incoming".to_string(),
+                peer_name: payload.sender_name,
+                kind: "text".to_string(),
+                summary: preview,
+                text_content: Some(text),
+                image_base64: None,
+                file_path: None,
+                size_bytes,
+            });
+        }
+        "image" => {
+            let img_b64 = payload.image_base64.unwrap_or_default();
+            let size_bytes = (img_b64.len() * 3 / 4) as u64;
+            if auto_apply && !img_b64.is_empty() {
+                let _ = write_image_clipboard_internal(&state.app_handle, &img_b64);
+            }
+            let data_url = if img_b64.starts_with("data:image/") {
+                img_b64
+            } else {
+                format!("data:image/png;base64,{}", img_b64)
+            };
+            state.push_history(TransferRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: Local::now().format("%H:%M:%S").to_string(),
+                direction: "incoming".to_string(),
+                peer_name: payload.sender_name,
+                kind: "image".to_string(),
+                summary: "隔空截图 / 内存图像".to_string(),
+                text_content: None,
+                image_base64: Some(data_url),
+                file_path: None,
+                size_bytes,
+            });
+        }
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("不支持的剪贴板类型: {}", other),
+            ));
+        }
+    }
+
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let decoded = urlencoding::decode(raw)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| raw.to_string());
+    let base = std::path::Path::new(&decoded)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("received_file.bin");
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            _ => c,
+        })
+        .collect();
+    if cleaned.trim().is_empty() {
+        "received_file.bin".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn unique_dest_path(dir: &std::path::Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = std::path::Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = std::path::Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    for i in 1..1000 {
+        let next_name = if ext.is_empty() {
+            format!("{} ({})", stem, i)
+        } else {
+            format!("{} ({}).{}", stem, i, ext)
+        };
+        let p = dir.join(next_name);
+        if !p.exists() {
+            return p;
+        }
+    }
+    dir.join(format!("{}_{}", uuid::Uuid::new_v4(), filename))
+}
+
+async fn handle_file_upload(
+    State(state): State<Arc<P2pState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (expected_pin, save_dir_str) = {
+        let prof = state.profile.read();
+        (prof.pin_code.clone(), prof.save_dir.clone())
+    };
+    verify_pin(&headers, &expected_pin)?;
+
+    let sender_name = headers
+        .get("x-sender-name")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| urlencoding::decode(s).ok().map(|d| d.into_owned()))
+        .unwrap_or_else(|| "局域网设备".to_string());
+
+    let raw_file_name = headers
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("file.bin");
+    let safe_name = sanitize_filename(raw_file_name);
+
+    let total_bytes: u64 = headers
+        .get("x-file-size")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let save_dir = PathBuf::from(&save_dir_str);
+    tokio::fs::create_dir_all(&save_dir)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("创建保存目录失败: {}", e)))?;
+
+    let dest_path = unique_dest_path(&save_dir, &safe_name);
+    let mut out_file = tokio::fs::File::create(&dest_path)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("创建目标文件失败: {}", e)))?;
+
+    let transfer_id = uuid::Uuid::new_v4().to_string();
+    let mut stream = body.into_data_stream();
+    let mut written: u64 = 0;
+    let mut last_emit = Instant::now();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("接收文件数据块中断: {}", e)))?;
+        out_file
+            .write_all(&chunk)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("写入磁盘失败: {}", e)))?;
+        written += chunk.len() as u64;
+
+        if last_emit.elapsed() >= Duration::from_millis(120) {
+            let percent = if total_bytes > 0 {
+                (written as f32 / total_bytes as f32 * 100.0).min(100.0)
+            } else {
+                0.0
+            };
+            let _ = state.app_handle.emit(
+                "p2p://progress",
+                TransferProgressPayload {
+                    transfer_id: transfer_id.clone(),
+                    file_name: safe_name.clone(),
+                    direction: "incoming".to_string(),
+                    transferred_bytes: written,
+                    total_bytes,
+                    percent,
+                },
+            );
+            last_emit = Instant::now();
+        }
+    }
+
+    out_file
+        .flush()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let _ = state.app_handle.emit(
+        "p2p://progress",
+        TransferProgressPayload {
+            transfer_id,
+            file_name: safe_name.clone(),
+            direction: "incoming".to_string(),
+            transferred_bytes: written,
+            total_bytes: written.max(total_bytes),
+            percent: 100.0,
+        },
+    );
+
+    let saved_str = dest_path.to_string_lossy().to_string();
+    state.push_history(TransferRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        timestamp: Local::now().format("%H:%M:%S").to_string(),
+        direction: "incoming".to_string(),
+        peer_name: sender_name,
+        kind: "file".to_string(),
+        summary: safe_name,
+        text_content: None,
+        image_base64: None,
+        file_path: Some(saved_str.clone()),
+        size_bytes: written,
+    });
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "saved_path": saved_str,
+        "bytes": written
+    })))
+}
+
+fn create_discovery_udp_socket() -> Result<tokio::net::UdpSocket, String> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+        .map_err(|e| e.to_string())?;
+    let _ = socket.set_reuse_address(true);
+    let _ = socket.set_broadcast(true);
+    let _ = socket.set_multicast_loop_v4(true);
+
+    let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT);
+    socket
+        .bind(&bind_addr.into())
+        .or_else(|_| socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into()))
+        .map_err(|e| e.to_string())?;
+
+    let _ = socket.join_multicast_v4(&MULTICAST_ADDR, &Ipv4Addr::UNSPECIFIED);
+    socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+
+    let std_sock: std::net::UdpSocket = socket.into();
+    tokio::net::UdpSocket::from_std(std_sock).map_err(|e| e.to_string())
+}
+
+pub async fn broadcast_presence_once(sock: &tokio::net::UdpSocket, state: &Arc<P2pState>) {
+    let packet = {
+        let mut prof = state.profile.write();
+        if let Ok(ip) = local_ip_address::local_ip() {
+            prof.local_ip = ip.to_string();
+        }
+        DiscoveryPacket {
+            magic: MAGIC_HEADER.to_string(),
+            device_id: prof.device_id.clone(),
+            device_name: prof.device_name.clone(),
+            os: prof.os.clone(),
+            http_port: prof.http_port,
+            pin_required: !prof.pin_code.is_empty(),
+        }
+    };
+
+    if let Ok(bytes) = serde_json::to_vec(&packet) {
+        let _ = sock
+            .send_to(&bytes, SocketAddrV4::new(MULTICAST_ADDR, DISCOVERY_PORT))
+            .await;
+        let _ = sock
+            .send_to(
+                &bytes,
+                SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT),
+            )
+            .await;
+    }
+}
+
+async fn start_discovery_service(state: Arc<P2pState>) {
+    let sock = match create_discovery_udp_socket() {
+        Ok(s) => Arc::new(s),
+        Err(_) => return,
+    };
+
+    let send_sock = sock.clone();
+    let send_state = state.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3));
+        loop {
+            interval.tick().await;
+            broadcast_presence_once(&send_sock, &send_state).await;
+        }
+    });
+
+    let mut buf = vec![0u8; 4096];
+    loop {
+        if let Ok((len, remote)) = sock.recv_from(&mut buf).await {
+            if let Ok(pkt) = serde_json::from_slice::<DiscoveryPacket>(&buf[..len]) {
+                if pkt.magic != MAGIC_HEADER {
+                    continue;
+                }
+                let my_id = state.profile.read().device_id.clone();
+                if pkt.device_id == my_id {
+                    continue;
+                }
+                let ip_str = remote.ip().to_string();
+                let is_new = {
+                    let mut peers = state.peers.write();
+                    let existed = peers.contains_key(&pkt.device_id);
+                    peers.insert(
+                        pkt.device_id.clone(),
+                        PeerEntry {
+                            device_id: pkt.device_id,
+                            device_name: pkt.device_name,
+                            os: pkt.os,
+                            ip: ip_str,
+                            http_port: pkt.http_port,
+                            pin_required: pkt.pin_required,
+                            last_seen: Instant::now(),
+                            manual: false,
+                        },
+                    );
+                    !existed
+                };
+                if is_new {
+                    let _ = state.app_handle.emit("p2p://peers-updated", state.list_peers());
+                }
+            }
+        }
+    }
+}
+
+async fn start_clipboard_auto_sync(state: Arc<P2pState>) {
+    let mut interval = tokio::time::interval(Duration::from_millis(1500));
+    loop {
+        interval.tick().await;
+        let enabled = state.profile.read().auto_sync_clipboard;
+        if !enabled {
+            continue;
+        }
+
+        if let Ok(text) = read_text_clipboard_internal(&state.app_handle) {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let changed = {
+                let mut last = state.last_synced_clipboard.write();
+                if *last == text {
+                    false
+                } else {
+                    *last = text.clone();
+                    true
+                }
+            };
+            if changed {
+                let peers = state.list_peers();
+                for p in peers {
+                    let _ = send_clipboard_to_peer_inner(
+                        &state,
+                        &p.ip,
+                        p.http_port,
+                        &p.device_name,
+                        "text",
+                        Some(text.clone()),
+                        None,
+                        None,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+async fn send_clipboard_to_peer_inner(
+    state: &Arc<P2pState>,
+    ip: &str,
+    port: u16,
+    peer_name: &str,
+    kind: &str,
+    text: Option<String>,
+    image_base64: Option<String>,
+    pin_override: Option<String>,
+) -> Result<(), String> {
+    let (sender_id, sender_name, local_pin) = {
+        let prof = state.profile.read();
+        (
+            prof.device_id.clone(),
+            prof.device_name.clone(),
+            prof.pin_code.clone(),
+        )
+    };
+    let pin_to_use = pin_override.filter(|p| !p.is_empty()).unwrap_or(local_pin);
+
+    let url = format!("http://{}:{}/api/v1/clipboard", ip, port);
+    let clean_img = image_base64.as_ref().map(|s| {
+        if let Some(idx) = s.find("base64,") {
+            s[idx + 7..].to_string()
+        } else {
+            s.clone()
+        }
+    });
+
+    let body = ClipboardPushRequest {
+        sender_id,
+        sender_name,
+        kind: kind.to_string(),
+        text: text.clone(),
+        image_base64: clean_img,
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut req = client.post(&url).json(&body);
+    if !pin_to_use.is_empty() {
+        req = req.header("x-cineecatch-pin", pin_to_use);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("无法连接设备 {}: {}", peer_name, e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let msg = resp.text().await.unwrap_or_default();
+        return Err(format!("对方拒绝接收 ({}): {}", status, msg));
+    }
+
+    let size_bytes = if kind == "text" {
+        text.as_ref().map(|t| t.len() as u64).unwrap_or(0)
+    } else {
+        image_base64
+            .as_ref()
+            .map(|b| (b.len() * 3 / 4) as u64)
+            .unwrap_or(0)
+    };
+
+    let summary = if kind == "text" {
+        text.as_deref()
+            .unwrap_or("")
+            .chars()
+            .take(80)
+            .collect::<String>()
+    } else {
+        "隔空截图 / 内存图像".to_string()
+    };
+
+    state.push_history(TransferRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        timestamp: Local::now().format("%H:%M:%S").to_string(),
+        direction: "outgoing".to_string(),
+        peer_name: peer_name.to_string(),
+        kind: kind.to_string(),
+        summary,
+        text_content: text,
+        image_base64,
+        file_path: None,
+        size_bytes,
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn p2p_get_status(
+    p2p: tauri::State<'_, Arc<P2pState>>,
+) -> (LocalDeviceProfile, Vec<PeerDevice>, Vec<TransferRecord>) {
+    let mut prof = p2p.profile.read().clone();
+    if let Ok(ip) = local_ip_address::local_ip() {
+        prof.local_ip = ip.to_string();
+    }
+    let peers = p2p.list_peers();
+    let history = p2p.history.read().clone();
+    (prof, peers, history)
+}
+
+#[tauri::command]
+pub fn p2p_update_settings(
+    p2p: tauri::State<'_, Arc<P2pState>>,
+    device_name: String,
+    pin_code: String,
+    auto_apply_clipboard: bool,
+    auto_sync_clipboard: bool,
+    save_dir: String,
+) -> Result<LocalDeviceProfile, String> {
+    if !save_dir.trim().is_empty() {
+        std::fs::create_dir_all(save_dir.trim())
+            .map_err(|e| format!("无法创建接收目录: {}", e))?;
+    }
+    let mut prof = p2p.profile.write();
+    if !device_name.trim().is_empty() {
+        prof.device_name = device_name.trim().to_string();
+    }
+    prof.pin_code = pin_code.trim().to_string();
+    prof.auto_apply_clipboard = auto_apply_clipboard;
+    prof.auto_sync_clipboard = auto_sync_clipboard;
+    if !save_dir.trim().is_empty() {
+        prof.save_dir = save_dir.trim().to_string();
+    }
+    Ok(prof.clone())
+}
+
+#[tauri::command]
+pub async fn p2p_add_manual_peer(
+    p2p: tauri::State<'_, Arc<P2pState>>,
+    address: String,
+) -> Result<PeerDevice, String> {
+    let trimmed = address
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+
+    let (ip, port) = if let Some((h, p)) = trimmed.rsplit_once(':') {
+        let parsed_port = p
+            .parse::<u16>()
+            .map_err(|_| "端口号格式无效".to_string())?;
+        (h.to_string(), parsed_port)
+    } else {
+        (trimmed.to_string(), DEFAULT_HTTP_PORT)
+    };
+
+    let url = format!("http://{}:{}/api/v1/info", ip, port);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let info: InfoResponse = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("无法连接到 {}:{} ({})", ip, port, e))?
+        .json()
+        .await
+        .map_err(|e| format!("目标不是有效的妙捕客户端: {}", e))?;
+
+    if info.magic != MAGIC_HEADER {
+        return Err("协议版本不匹配".to_string());
+    }
+
+    let peer_dev = PeerDevice {
+        device_id: info.device_id.clone(),
+        device_name: info.device_name.clone(),
+        os: info.os.clone(),
+        ip: ip.clone(),
+        http_port: port,
+        pin_required: info.pin_required,
+        last_seen_secs: 0,
+        manual: true,
+    };
+
+    p2p.peers.write().insert(
+        info.device_id.clone(),
+        PeerEntry {
+            device_id: info.device_id,
+            device_name: info.device_name,
+            os: info.os,
+            ip,
+            http_port: port,
+            pin_required: info.pin_required,
+            last_seen: Instant::now(),
+            manual: true,
+        },
+    );
+
+    Ok(peer_dev)
+}
+
+#[tauri::command]
+pub async fn p2p_send_clipboard(
+    p2p: tauri::State<'_, Arc<P2pState>>,
+    ip: String,
+    port: u16,
+    peer_name: String,
+    kind: String,
+    text: Option<String>,
+    image_base64: Option<String>,
+    pin_code: Option<String>,
+) -> Result<(), String> {
+    if kind == "text" {
+        if let Some(ref t) = text {
+            *p2p.last_synced_clipboard.write() = t.clone();
+        }
+    }
+    send_clipboard_to_peer_inner(
+        p2p.inner(),
+        &ip,
+        port,
+        &peer_name,
+        &kind,
+        text,
+        image_base64,
+        pin_code,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn p2p_send_file(
+    p2p: tauri::State<'_, Arc<P2pState>>,
+    ip: String,
+    port: u16,
+    peer_name: String,
+    file_path: String,
+    pin_code: Option<String>,
+) -> Result<(), String> {
+    let path = PathBuf::from(&file_path);
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("无法读取待发送文件: {}", e))?;
+    if !meta.is_file() {
+        return Err("所选路径不是有效文件".to_string());
+    }
+    let total_bytes = meta.len();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.bin")
+        .to_string();
+
+    let (sender_name, local_pin) = {
+        let prof = p2p.profile.read();
+        (prof.device_name.clone(), prof.pin_code.clone())
+    };
+    let pin_to_use = pin_code.filter(|p| !p.is_empty()).unwrap_or(local_pin);
+
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|e| format!("打开文件失败: {}", e))?;
+
+    let transfer_id = uuid::Uuid::new_v4().to_string();
+    let progress_id = transfer_id.clone();
+    let progress_name = file_name.clone();
+    let app_handle = p2p.app_handle.clone();
+
+    let mut sent_bytes: u64 = 0;
+    let mut last_emit = Instant::now();
+    let reader_stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024).inspect(
+        move |res| {
+            if let Ok(bytes) = res {
+                sent_bytes += bytes.len() as u64;
+                if last_emit.elapsed() >= Duration::from_millis(120) || sent_bytes >= total_bytes {
+                    let percent = if total_bytes > 0 {
+                        (sent_bytes as f32 / total_bytes as f32 * 100.0).min(100.0)
+                    } else {
+                        100.0
+                    };
+                    let _ = app_handle.emit(
+                        "p2p://progress",
+                        TransferProgressPayload {
+                            transfer_id: progress_id.clone(),
+                            file_name: progress_name.clone(),
+                            direction: "outgoing".to_string(),
+                            transferred_bytes: sent_bytes,
+                            total_bytes,
+                            percent,
+                        },
+                    );
+                    last_emit = Instant::now();
+                }
+            }
+        },
+    );
+
+    let url = format!("http://{}:{}/api/v1/file", ip, port);
+    let client = reqwest::Client::builder()
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut req = client
+        .post(&url)
+        .header("x-sender-name", urlencoding::encode(&sender_name).as_ref())
+        .header("x-file-name", urlencoding::encode(&file_name).as_ref())
+        .header("x-file-size", total_bytes.to_string())
+        .header("content-length", total_bytes.to_string())
+        .body(reqwest::Body::wrap_stream(reader_stream));
+
+    if !pin_to_use.is_empty() {
+        req = req.header("x-cineecatch-pin", pin_to_use);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("文件传输失败: {}", e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("对方拒绝接收文件 ({}): {}", status, text));
+    }
+
+    p2p.push_history(TransferRecord {
+        id: transfer_id,
+        timestamp: Local::now().format("%H:%M:%S").to_string(),
+        direction: "outgoing".to_string(),
+        peer_name,
+        kind: "file".to_string(),
+        summary: file_name,
+        text_content: None,
+        image_base64: None,
+        file_path: Some(file_path),
+        size_bytes: total_bytes,
+    });
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_filename_prevents_traversal() {
+        assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_filename("report%202026:draft?.pdf"), "report 2026_draft_.pdf");
+    }
+
+    #[test]
+    fn test_unique_dest_path() {
+        let tmp = std::env::temp_dir().join(format!("cineecatch_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let first = unique_dest_path(&tmp, "demo.png");
+        std::fs::write(&first, b"123").unwrap();
+        let second = unique_dest_path(&tmp, "demo.png");
+        assert!(second.file_name().unwrap().to_str().unwrap().contains("demo (1).png"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

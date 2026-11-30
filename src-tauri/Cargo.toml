@@ -1,0 +1,54 @@
+[package]
+name = "cineecatch"
+version = "0.1.0"
+description = "CineeCatch (妙捕) — Cross-platform Screen Capture, Whiteboard, OCR & LAN P2P Shared Clipboard"
+authors = ["StrilenLiu"]
+edition = "2021"
+
+[lib]
+name = "cineecatch_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["image-png"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-clipboard-manager = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.7" }
+tower-http = { version = "0.6", features = ["cors"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+tokio-util = { version = "0.7", features = ["io"] }
+uuid = { version = "1", features = ["v4"] }
+hostname = "0.4"
+local-ip-address = "0.6"
+chrono = { version = "0.4", features = ["serde"] }
+parking_lot = "0.12"
+socket2 = { version = "0.5", features = ["all"] }
+urlencoding = "2.1"
+dirs = "5"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2"
+xcap = "=0.0.14"
+arboard = "3.4"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Media_Ocr",
+    "Graphics_Imaging",
+    "Storage",
+    "Storage_Streams",
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization"
+] }

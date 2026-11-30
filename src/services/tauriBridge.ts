@@ -1,0 +1,383 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, UnlistenFn } from "@tauri-apps/api/event";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { readFile, writeTextFile } from "@tauri-apps/plugin-fs";
+import type {
+  CapturedScreenPayload,
+  LocalDeviceProfile,
+  MonitorInfo,
+  OcrCapabilities,
+  OcrResultPayload,
+  PeerDevice,
+  PlatformInfo,
+  TransferRecord,
+} from "../types";
+
+export const isTauriRuntime = (): boolean =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export async function getPlatformInfo(): Promise<PlatformInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      os: "web",
+      arch: "wasm",
+      is_mobile: /Android|iPhone|iPad/i.test(navigator.userAgent),
+      supports_screen_capture: false,
+      supports_global_shortcut: false,
+    };
+  }
+  return invoke<PlatformInfo>("get_platform_info");
+}
+
+export async function listMonitors(): Promise<MonitorInfo[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<MonitorInfo[]>("list_monitors");
+}
+
+export async function captureFullscreen(
+  monitorId: number | null,
+  hideMain: boolean
+): Promise<CapturedScreenPayload> {
+  return invoke<CapturedScreenPayload>("capture_fullscreen", {
+    monitorId,
+    hideMain,
+  });
+}
+
+export async function startRegionCapture(
+  monitorId: number | null,
+  hideMain: boolean
+): Promise<void> {
+  return invoke<void>("start_region_capture", {
+    monitorId,
+    hideMain,
+  });
+}
+
+export async function getLatestCaptureSnapshot(): Promise<CapturedScreenPayload | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<CapturedScreenPayload | null>("get_latest_capture_snapshot");
+}
+
+export async function finishRegionCapture(
+  action: "cancel" | "copy" | "whiteboard" | "ocr" | "p2p" | "preview",
+  imageBase64?: string,
+  width?: number,
+  height?: number
+): Promise<void> {
+  return invoke<void>("finish_region_capture", {
+    action,
+    imageBase64: imageBase64 ?? null,
+    width: width ?? null,
+    height: height ?? null,
+  });
+}
+
+export async function copyImageToClipboard(imageBase64: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    const res = await fetch(imageBase64);
+    const blob = await res.blob();
+    await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
+    return;
+  }
+  return invoke<void>("copy_image_to_clipboard", { imageBase64 });
+}
+
+export async function readImageFromClipboard(): Promise<string> {
+  return invoke<string>("read_image_from_clipboard");
+}
+
+export async function copyTextToClipboard(text: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  return invoke<void>("copy_text_to_clipboard", { text });
+}
+
+export async function readTextFromClipboard(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return navigator.clipboard.readText();
+  }
+  return invoke<string>("read_text_from_clipboard");
+}
+
+export async function saveImageWithDialog(
+  imageBase64: string,
+  defaultName = `CineeCatch_${Date.now()}.png`
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    const a = document.createElement("a");
+    a.href = imageBase64;
+    a.download = defaultName;
+    a.click();
+    return defaultName;
+  }
+  const filePath = await save({
+    defaultPath: defaultName,
+    filters: [
+      { name: "PNG 高清无损图像", extensions: ["png"] },
+      { name: "JPEG 压缩图像", extensions: ["jpg", "jpeg"] },
+      { name: "WebP 现代图像", extensions: ["webp"] },
+    ],
+  });
+  if (!filePath) return null;
+  return invoke<string>("save_image_file", {
+    imageBase64,
+    filePath,
+  });
+}
+
+export async function saveTextWithDialog(
+  content: string,
+  defaultName = `CineeCatch_OCR_${Date.now()}.txt`
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = defaultName;
+    a.click();
+    URL.revokeObjectURL(url);
+    return defaultName;
+  }
+  const filePath = await save({
+    defaultPath: defaultName,
+    filters: [
+      { name: "文本文件", extensions: ["txt"] },
+      { name: "Markdown 文档", extensions: ["md"] },
+    ],
+  });
+  if (!filePath) return null;
+  await writeTextFile(filePath, content);
+  return filePath;
+}
+
+export async function pickLocalImageAsDataUrl(): Promise<{
+  dataUrl: string;
+  name: string;
+} | null> {
+  if (!isTauriRuntime()) {
+    return new Promise((resolve) => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = "image/*";
+      input.onchange = () => {
+        const f = input.files?.[0];
+        if (!f) return resolve(null);
+        const reader = new FileReader();
+        reader.onload = () =>
+          resolve({ dataUrl: String(reader.result), name: f.name });
+        reader.readAsDataURL(f);
+      };
+      input.click();
+    });
+  }
+
+  const selected = await open({
+    multiple: false,
+    filters: [
+      {
+        name: "图像文件",
+        extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif"],
+      },
+    ],
+  });
+  if (!selected || typeof selected !== "string") return null;
+
+  const bytes = await readFile(selected);
+  const ext = selected.split(".").pop()?.toLowerCase() ?? "png";
+  const mime =
+    ext === "jpg" || ext === "jpeg"
+      ? "image/jpeg"
+      : ext === "webp"
+      ? "image/webp"
+      : "image/png";
+
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  const base64 = btoa(binary);
+  const name = selected.split(/[\\/]/).pop() ?? "image.png";
+  return {
+    dataUrl: `data:${mime};base64,${base64}`,
+    name,
+  };
+}
+
+export async function pickFilesForTransfer(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  const selected = await open({
+    multiple: true,
+    directory: false,
+  });
+  if (!selected) return [];
+  return Array.isArray(selected) ? selected : [selected];
+}
+
+export async function pickDirectoryDialog(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    directory: true,
+    multiple: false,
+  });
+  if (!selected || typeof selected !== "string") return null;
+  return selected;
+}
+
+// OCR Commands
+export async function getOcrCapabilities(): Promise<OcrCapabilities> {
+  if (!isTauriRuntime()) {
+    return {
+      native_offline_available: false,
+      native_engine_name: "Tesseract WASM (内置离线)",
+      wasm_offline_available: true,
+      ai_vision_available: true,
+    };
+  }
+  return invoke<OcrCapabilities>("get_ocr_capabilities");
+}
+
+export async function ocrRecognizeNative(
+  imageBase64: string
+): Promise<OcrResultPayload> {
+  return invoke<OcrResultPayload>("ocr_recognize_native", { imageBase64 });
+}
+
+export async function ocrRecognizeAi(params: {
+  imageBase64: string;
+  apiBase: string;
+  apiKey: string;
+  model: string;
+  prompt?: string;
+}): Promise<OcrResultPayload> {
+  return invoke<OcrResultPayload>("ocr_recognize_ai", {
+    imageBase64: params.imageBase64,
+    apiBase: params.apiBase,
+    apiKey: params.apiKey,
+    model: params.model,
+    prompt: params.prompt ?? null,
+  });
+}
+
+export async function ocrRecognizeWasm(
+  imageBase64: string,
+  lang = "chi_sim+eng",
+  onProgress?: (pct: number, statusText: string) => void
+): Promise<OcrResultPayload> {
+  const start = performance.now();
+  const Tesseract = await import("tesseract.js");
+  const result = await Tesseract.recognize(imageBase64, lang, {
+    logger: (m) => {
+      if (onProgress && typeof m.progress === "number") {
+        onProgress(Math.round(m.progress * 100), m.status || "识别中...");
+      }
+    },
+  });
+
+  const rawText = result.data.text || "";
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((text) => ({ text }));
+
+  return {
+    text: lines.map((l) => l.text).join("\n"),
+    lines,
+    engine: `Tesseract WASM (${lang})`,
+    elapsed_ms: Math.round(performance.now() - start),
+  };
+}
+
+// P2P Commands
+export async function p2pGetStatus(): Promise<{
+  profile: LocalDeviceProfile;
+  peers: PeerDevice[];
+  history: TransferRecord[];
+}> {
+  if (!isTauriRuntime()) {
+    return {
+      profile: {
+        device_id: "web-preview",
+        device_name: "Web Preview Device",
+        os: "web",
+        local_ip: "127.0.0.1",
+        http_port: 53319,
+        pin_code: "",
+        auto_apply_clipboard: true,
+        auto_sync_clipboard: false,
+        save_dir: "./Downloads/CineeCatch",
+      },
+      peers: [],
+      history: [],
+    };
+  }
+  const [profile, peers, history] = await invoke<
+    [LocalDeviceProfile, PeerDevice[], TransferRecord[]]
+  >("p2p_get_status");
+  return { profile, peers, history };
+}
+
+export async function p2pUpdateSettings(params: {
+  deviceName: string;
+  pinCode: string;
+  autoApplyClipboard: boolean;
+  autoSyncClipboard: boolean;
+  saveDir: string;
+}): Promise<LocalDeviceProfile> {
+  return invoke<LocalDeviceProfile>("p2p_update_settings", params);
+}
+
+export async function p2pAddManualPeer(address: string): Promise<PeerDevice> {
+  return invoke<PeerDevice>("p2p_add_manual_peer", { address });
+}
+
+export async function p2pSendClipboard(params: {
+  ip: string;
+  port: number;
+  peerName: string;
+  kind: "text" | "image";
+  text?: string;
+  imageBase64?: string;
+  pinCode?: string;
+}): Promise<void> {
+  return invoke<void>("p2p_send_clipboard", {
+    ip: params.ip,
+    port: params.port,
+    peerName: params.peerName,
+    kind: params.kind,
+    text: params.text ?? null,
+    imageBase64: params.imageBase64 ?? null,
+    pinCode: params.pinCode ?? null,
+  });
+}
+
+export async function p2pSendFile(params: {
+  ip: string;
+  port: number;
+  peerName: string;
+  filePath: string;
+  pinCode?: string;
+}): Promise<void> {
+  return invoke<void>("p2p_send_file", {
+    ip: params.ip,
+    port: params.port,
+    peerName: params.peerName,
+    filePath: params.filePath,
+    pinCode: params.pinCode ?? null,
+  });
+}
+
+export async function subscribeTauriEvent<T>(
+  eventName: string,
+  handler: (payload: T) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<T>(eventName, (event) => handler(event.payload));
+}
