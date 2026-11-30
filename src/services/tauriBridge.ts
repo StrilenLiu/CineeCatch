@@ -10,6 +10,7 @@ import type {
   OcrResultPayload,
   PeerDevice,
   PlatformInfo,
+  QrPortalInfo,
   TransferRecord,
 } from "../types";
 
@@ -320,6 +321,24 @@ export async function p2pGetStatus(): Promise<{
     [LocalDeviceProfile, PeerDevice[], TransferRecord[]]
   >("p2p_get_status");
   return { profile, peers, history };
+}
+
+export async function p2pGetQrPortal(): Promise<QrPortalInfo> {
+  return invoke<QrPortalInfo>("p2p_get_qr_portal");
+}
+
+export async function p2pShareToPortal(params: {
+  kind: "text" | "image" | "file";
+  text?: string;
+  imageBase64?: string;
+  filePath?: string;
+}): Promise<void> {
+  return invoke<void>("p2p_share_to_portal", {
+    kind: params.kind,
+    text: params.text ?? null,
+    imageBase64: params.imageBase64 ?? null,
+    filePath: params.filePath ?? null,
+  });
 }
 
 export async function p2pUpdateSettings(params: {

@@ -52,6 +52,8 @@ pub fn run() {
             ocr::ocr_recognize_native,
             ocr::ocr_recognize_ai,
             p2p::p2p_get_status,
+            p2p::p2p_get_qr_portal,
+            p2p::p2p_share_to_portal,
             p2p::p2p_update_settings,
             p2p::p2p_add_manual_peer,
             p2p::p2p_send_clipboard,

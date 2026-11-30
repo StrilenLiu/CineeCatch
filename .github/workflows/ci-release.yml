@@ -85,7 +85,7 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }}
 
-  # 2. Mobile Build: Android (.apk)
+  # 2. Mobile Build: Android (.apk) & Upload to Release
   build-android:
     runs-on: ubuntu-22.04
     steps:
@@ -129,15 +129,29 @@ jobs:
       - name: Initialize & Build Tauri Android APK
         run: |
           npx tauri android init --ci
-          npx tauri android build --apk true --target aarch64
+          npx tauri android build --apk --target aarch64
+          APK_PATH=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          cp "$APK_PATH" CineeCatch_0.1.1_android_arm64.apk
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: CineeCatch-Android-APK
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: CineeCatch_0.1.1_android_arm64.apk
 
-  # 3. Mobile Build: iOS (aarch64-apple-ios native build verification)
+      - name: Attach Android APK to GitHub Release v0.1.1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for i in 1 2 3 4 5; do
+            if gh release view v0.1.1 >/dev/null 2>&1; then
+              gh release upload v0.1.1 CineeCatch_0.1.1_android_arm64.apk --clobber
+              break
+            fi
+            sleep 10
+          done
+
+  # 3. Mobile Build: Unsigned iOS (.ipa) for Sideloadly / AltStore & Upload to Release
   build-ios:
     runs-on: macos-latest
     steps:
@@ -165,7 +179,61 @@ jobs:
           npm ci
           npm run build
 
-      - name: Verify iOS Native Release Compilation & Xcode Project Generation
+      - name: Initialize iOS Project, Configure LAN Permissions & Package Unsigned IPA
         run: |
-          cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --release
           npx tauri ios init --ci
+
+          # Configure iOS Local Network & ATS permissions for LAN P2P HTTP communication
+          for PLIST in src-tauri/gen/apple/*/Info.plist; do
+            if [ -f "$PLIST" ]; then
+              /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string '妙捕需要访问本地局域网，以自动发现同一 Wi-Fi 下的电脑与手机并互传剪贴板及文件。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryUsageDescription" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string '妙捕需要访问相册以导入截图进行标注、OCR 提取或隔空发送。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryAddUsageDescription" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string '妙捕需要保存处理后的图片到系统相册。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
+            fi
+          done
+
+          XCODEPROJ=$(ls -d src-tauri/gen/apple/*.xcodeproj | head -n 1)
+          SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{flag=1;next} flag && NF {print $1; exit}')
+          echo "Building Xcode project: $XCODEPROJ with scheme: $SCHEME"
+
+          xcodebuild archive \
+            -project "$XCODEPROJ" \
+            -scheme "$SCHEME" \
+            -sdk iphoneos \
+            -configuration Release \
+            -archivePath src-tauri/gen/apple/build/CineeCatch.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+          APP_DIR=$(find src-tauri/gen/apple/build/CineeCatch.xcarchive/Products/Applications -maxdepth 1 -name "*.app" | head -n 1)
+          mkdir -p ipa_stage/Payload
+          cp -R "$APP_DIR" ipa_stage/Payload/
+          (cd ipa_stage && zip -qry ../CineeCatch_0.1.1_ios_unsigned.ipa Payload)
+          ls -lh CineeCatch_0.1.1_ios_unsigned.ipa
+
+      - name: Upload Unsigned iOS IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineeCatch-iOS-Unsigned-IPA
+          path: CineeCatch_0.1.1_ios_unsigned.ipa
+
+      - name: Attach Unsigned iOS IPA to GitHub Release v0.1.1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for i in 1 2 3 4 5; do
+            if gh release view v0.1.1 >/dev/null 2>&1; then
+              gh release upload v0.1.1 CineeCatch_0.1.1_ios_unsigned.ipa --clobber
+              break
+            fi
+            sleep 10
+          done

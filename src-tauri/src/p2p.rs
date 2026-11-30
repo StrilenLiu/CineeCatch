@@ -1,14 +1,18 @@
-use crate::capture::{read_text_clipboard_internal, write_image_clipboard_internal, write_text_clipboard_internal};
+use crate::capture::{
+    read_text_clipboard_internal, write_image_clipboard_internal, write_text_clipboard_internal,
+};
 use axum::{
     body::Body,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode},
+    extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use chrono::Local;
 use futures_util::StreamExt;
 use parking_lot::RwLock;
+use qrcode::{render::svg, QrCode};
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
@@ -26,6 +30,7 @@ const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
 const DISCOVERY_PORT: u16 = 53318;
 const DEFAULT_HTTP_PORT: u16 = 53319;
 const MAGIC_HEADER: &str = "CINEECATCH_P2P_V1";
+const MOBILE_WEB_HTML: &str = include_str!("mobile_web.html");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalDeviceProfile {
@@ -38,6 +43,14 @@ pub struct LocalDeviceProfile {
     pub auto_apply_clipboard: bool,
     pub auto_sync_clipboard: bool,
     pub save_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrPortalInfo {
+    pub url: String,
+    pub svg_qr: String,
+    pub local_ip: String,
+    pub http_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,7 +81,7 @@ struct PeerEntry {
 pub struct TransferRecord {
     pub id: String,
     pub timestamp: String,
-    pub direction: String, // "incoming" | "outgoing"
+    pub direction: String, // "incoming" | "outgoing" | "pc_shared"
     pub peer_name: String,
     pub kind: String, // "text" | "image" | "file"
     pub summary: String,
@@ -76,6 +89,20 @@ pub struct TransferRecord {
     pub image_base64: Option<String>,
     pub file_path: Option<String>,
     pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SharedFeedItem {
+    pub id: String,
+    pub timestamp: String,
+    pub direction: String,
+    pub peer_name: String,
+    pub kind: String,
+    pub summary: String,
+    pub text_content: Option<String>,
+    pub image_base64: Option<String>,
+    pub size_bytes: u64,
+    pub download_available: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,7 +244,10 @@ pub fn spawn_p2p_services(state: Arc<P2pState>) {
 
 async fn start_http_server(state: Arc<P2pState>) {
     let router = Router::new()
+        .route("/", get(handle_mobile_portal))
         .route("/api/v1/info", get(handle_info))
+        .route("/api/v1/shared", get(handle_shared_feed))
+        .route("/api/v1/download/:id", get(handle_file_download))
         .route(
             "/api/v1/clipboard",
             post(handle_clipboard_push).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
@@ -248,6 +278,10 @@ async fn start_http_server(state: Arc<P2pState>) {
     }
 }
 
+async fn handle_mobile_portal() -> Html<&'static str> {
+    Html(MOBILE_WEB_HTML)
+}
+
 async fn handle_info(State(state): State<Arc<P2pState>>) -> Json<InfoResponse> {
     let prof = state.profile.read().clone();
     Json(InfoResponse {
@@ -260,14 +294,23 @@ async fn handle_info(State(state): State<Arc<P2pState>>) -> Json<InfoResponse> {
     })
 }
 
-fn verify_pin(headers: &HeaderMap, expected_pin: &str) -> Result<(), (StatusCode, String)> {
+fn verify_pin_or_query(
+    headers: &HeaderMap,
+    query_pin: Option<&str>,
+    expected_pin: &str,
+) -> Result<(), (StatusCode, String)> {
     if expected_pin.is_empty() {
         return Ok(());
     }
-    let provided = headers
+    let header_pin = headers
         .get("x-cineecatch-pin")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    let provided = if !header_pin.is_empty() {
+        header_pin
+    } else {
+        query_pin.unwrap_or("")
+    };
     if provided != expected_pin {
         Err((StatusCode::UNAUTHORIZED, "配对 PIN 码不匹配".to_string()))
     } else {
@@ -275,9 +318,99 @@ fn verify_pin(headers: &HeaderMap, expected_pin: &str) -> Result<(), (StatusCode
     }
 }
 
+async fn handle_shared_feed(
+    State(state): State<Arc<P2pState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Vec<SharedFeedItem>>, (StatusCode, String)> {
+    let expected_pin = state.profile.read().pin_code.clone();
+    verify_pin_or_query(&headers, q.get("pin").map(|s| s.as_str()), &expected_pin)?;
+
+    let hist = state.history.read();
+    let feed: Vec<SharedFeedItem> = hist
+        .iter()
+        .take(25)
+        .map(|r| {
+            let download_available = r
+                .file_path
+                .as_ref()
+                .map(|p| std::path::Path::new(p).is_file())
+                .unwrap_or(false);
+            SharedFeedItem {
+                id: r.id.clone(),
+                timestamp: r.timestamp.clone(),
+                direction: r.direction.clone(),
+                peer_name: r.peer_name.clone(),
+                kind: r.kind.clone(),
+                summary: r.summary.clone(),
+                text_content: r.text_content.clone(),
+                image_base64: r.image_base64.clone(),
+                size_bytes: r.size_bytes,
+                download_available,
+            }
+        })
+        .collect();
+
+    Ok(Json(feed))
+}
+
+async fn handle_file_download(
+    State(state): State<Arc<P2pState>>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, (StatusCode, String)> {
+    let expected_pin = state.profile.read().pin_code.clone();
+    verify_pin_or_query(&headers, q.get("pin").map(|s| s.as_str()), &expected_pin)?;
+
+    let file_path_opt = {
+        let hist = state.history.read();
+        hist.iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.file_path.clone())
+    };
+
+    let path_str = file_path_opt.ok_or((StatusCode::NOT_FOUND, "文件记录不存在".to_string()))?;
+    let path = PathBuf::from(&path_str);
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|_| (StatusCode::NOT_FOUND, "本机文件已被移动或删除".to_string()))?;
+
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download.bin");
+    let encoded_name = urlencoding::encode(filename).into_owned();
+
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
+    let body = Body::from_stream(stream);
+
+    let mut resp = body.into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(len_val) = HeaderValue::from_str(&meta.len().to_string()) {
+        h.insert(header::CONTENT_LENGTH, len_val);
+    }
+    if let Ok(disp) = HeaderValue::from_str(&format!(
+        "attachment; filename*=UTF-8''{}",
+        encoded_name
+    )) {
+        h.insert(header::CONTENT_DISPOSITION, disp);
+    }
+
+    Ok(resp)
+}
+
 async fn handle_clipboard_push(
     State(state): State<Arc<P2pState>>,
-    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    ConnectInfo(_remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<ClipboardPushRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
@@ -285,11 +418,7 @@ async fn handle_clipboard_push(
         let prof = state.profile.read();
         (prof.pin_code.clone(), prof.auto_apply_clipboard)
     };
-    verify_pin(&headers, &expected_pin)?;
-
-    // Also update sender peer timestamp if known
-    let sender_ip = remote_addr.ip().to_string();
-    let _ = sender_ip;
+    verify_pin_or_query(&headers, None, &expected_pin)?;
 
     match payload.kind.as_str() {
         "text" => {
@@ -406,7 +535,7 @@ async fn handle_file_upload(
         let prof = state.profile.read();
         (prof.pin_code.clone(), prof.save_dir.clone())
     };
-    verify_pin(&headers, &expected_pin)?;
+    verify_pin_or_query(&headers, None, &expected_pin)?;
 
     let sender_name = headers
         .get("x-sender-name")
@@ -427,14 +556,20 @@ async fn handle_file_upload(
         .unwrap_or(0);
 
     let save_dir = PathBuf::from(&save_dir_str);
-    tokio::fs::create_dir_all(&save_dir)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("创建保存目录失败: {}", e)))?;
+    tokio::fs::create_dir_all(&save_dir).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("创建保存目录失败: {}", e),
+        )
+    })?;
 
     let dest_path = unique_dest_path(&save_dir, &safe_name);
-    let mut out_file = tokio::fs::File::create(&dest_path)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("创建目标文件失败: {}", e)))?;
+    let mut out_file = tokio::fs::File::create(&dest_path).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("创建目标文件失败: {}", e),
+        )
+    })?;
 
     let transfer_id = uuid::Uuid::new_v4().to_string();
     let mut stream = body.into_data_stream();
@@ -442,12 +577,18 @@ async fn handle_file_upload(
     let mut last_emit = Instant::now();
 
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("接收文件数据块中断: {}", e)))?;
-        out_file
-            .write_all(&chunk)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("写入磁盘失败: {}", e)))?;
+        let chunk = chunk_res.map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("接收文件数据块中断: {}", e),
+            )
+        })?;
+        out_file.write_all(&chunk).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("写入磁盘失败: {}", e),
+            )
+        })?;
         written += chunk.len() as u64;
 
         if last_emit.elapsed() >= Duration::from_millis(120) {
@@ -510,8 +651,8 @@ async fn handle_file_upload(
 }
 
 fn create_discovery_udp_socket() -> Result<tokio::net::UdpSocket, String> {
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-        .map_err(|e| e.to_string())?;
+    let socket =
+        Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
     let _ = socket.set_reuse_address(true);
     let _ = socket.set_broadcast(true);
     let _ = socket.set_multicast_loop_v4(true);
@@ -762,6 +903,120 @@ pub fn p2p_get_status(
 }
 
 #[tauri::command]
+pub fn p2p_get_qr_portal(p2p: tauri::State<'_, Arc<P2pState>>) -> Result<QrPortalInfo, String> {
+    let mut prof = p2p.profile.write();
+    if let Ok(ip) = local_ip_address::local_ip() {
+        prof.local_ip = ip.to_string();
+    }
+
+    let url = if prof.pin_code.is_empty() {
+        format!("http://{}:{}", prof.local_ip, prof.http_port)
+    } else {
+        format!(
+            "http://{}:{}/?pin={}",
+            prof.local_ip,
+            prof.http_port,
+            urlencoding::encode(&prof.pin_code)
+        )
+    };
+
+    let code = QrCode::new(url.as_bytes()).map_err(|e| format!("生成二维码失败: {}", e))?;
+    let svg_qr = code
+        .render::<svg::Color>()
+        .min_dimensions(210, 210)
+        .dark_color(svg::Color("#0f172a"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+
+    Ok(QrPortalInfo {
+        url,
+        svg_qr,
+        local_ip: prof.local_ip.clone(),
+        http_port: prof.http_port,
+    })
+}
+
+#[tauri::command]
+pub fn p2p_share_to_portal(
+    p2p: tauri::State<'_, Arc<P2pState>>,
+    kind: String,
+    text: Option<String>,
+    image_base64: Option<String>,
+    file_path: Option<String>,
+) -> Result<(), String> {
+    match kind.as_str() {
+        "text" => {
+            let t = text.unwrap_or_default();
+            if t.trim().is_empty() {
+                return Err("文本内容为空".to_string());
+            }
+            let summary: String = t.chars().take(80).collect();
+            let size = t.len() as u64;
+            p2p.push_history(TransferRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: Local::now().format("%H:%M:%S").to_string(),
+                direction: "pc_shared".to_string(),
+                peer_name: "手机扫码端".to_string(),
+                kind: "text".to_string(),
+                summary,
+                text_content: Some(t),
+                image_base64: None,
+                file_path: None,
+                size_bytes: size,
+            });
+        }
+        "image" => {
+            let img = image_base64.unwrap_or_default();
+            if img.is_empty() {
+                return Err("图像内容为空".to_string());
+            }
+            let data_url = if img.starts_with("data:image/") {
+                img
+            } else {
+                format!("data:image/png;base64,{}", img)
+            };
+            let size = (data_url.len() * 3 / 4) as u64;
+            p2p.push_history(TransferRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: Local::now().format("%H:%M:%S").to_string(),
+                direction: "pc_shared".to_string(),
+                peer_name: "手机扫码端".to_string(),
+                kind: "image".to_string(),
+                summary: "共享给手机的高清图像".to_string(),
+                text_content: None,
+                image_base64: Some(data_url),
+                file_path: None,
+                size_bytes: size,
+            });
+        }
+        "file" => {
+            let fp = file_path.unwrap_or_default();
+            let path = PathBuf::from(&fp);
+            let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取文件: {}", e))?;
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file.bin")
+                .to_string();
+            p2p.push_history(TransferRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: Local::now().format("%H:%M:%S").to_string(),
+                direction: "pc_shared".to_string(),
+                peer_name: "手机扫码端".to_string(),
+                kind: "file".to_string(),
+                summary: fname,
+                text_content: None,
+                image_base64: None,
+                file_path: Some(fp),
+                size_bytes: meta.len(),
+            });
+        }
+        other => return Err(format!("不支持的共享类型: {}", other)),
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub fn p2p_update_settings(
     p2p: tauri::State<'_, Arc<P2pState>>,
     device_name: String,
@@ -923,8 +1178,8 @@ pub async fn p2p_send_file(
 
     let mut sent_bytes: u64 = 0;
     let mut last_emit = Instant::now();
-    let reader_stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024).inspect(
-        move |res| {
+    let reader_stream =
+        tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024).inspect(move |res| {
             if let Ok(bytes) = res {
                 sent_bytes += bytes.len() as u64;
                 if last_emit.elapsed() >= Duration::from_millis(120) || sent_bytes >= total_bytes {
@@ -947,8 +1202,7 @@ pub async fn p2p_send_file(
                     last_emit = Instant::now();
                 }
             }
-        },
-    );
+        });
 
     let url = format!("http://{}:{}/api/v1/file", ip, port);
     let client = reqwest::Client::builder()
@@ -1001,7 +1255,10 @@ mod tests {
     #[test]
     fn test_sanitize_filename_prevents_traversal() {
         assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
-        assert_eq!(sanitize_filename("report%202026:draft?.pdf"), "report 2026_draft_.pdf");
+        assert_eq!(
+            sanitize_filename("report%202026:draft?.pdf"),
+            "report 2026_draft_.pdf"
+        );
     }
 
     #[test]
@@ -1011,7 +1268,12 @@ mod tests {
         let first = unique_dest_path(&tmp, "demo.png");
         std::fs::write(&first, b"123").unwrap();
         let second = unique_dest_path(&tmp, "demo.png");
-        assert!(second.file_name().unwrap().to_str().unwrap().contains("demo (1).png"));
+        assert!(second
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("demo (1).png"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

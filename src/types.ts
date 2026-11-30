@@ -80,6 +80,13 @@ export interface LocalDeviceProfile {
   save_dir: string;
 }
 
+export interface QrPortalInfo {
+  url: string;
+  svg_qr: string;
+  local_ip: string;
+  http_port: number;
+}
+
 export interface PeerDevice {
   device_id: string;
   device_name: string;
@@ -94,7 +101,7 @@ export interface PeerDevice {
 export interface TransferRecord {
   id: string;
   timestamp: string;
-  direction: "incoming" | "outgoing";
+  direction: "incoming" | "outgoing" | "pc_shared";
   peer_name: string;
   kind: "text" | "image" | "file";
   summary: string;

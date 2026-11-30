@@ -13,6 +13,7 @@ import {
   Lock,
   Palette,
   Plus,
+  QrCode as QrCodeIcon,
   Radio,
   RefreshCw,
   ScanText,
@@ -20,10 +21,12 @@ import {
   Settings,
   Smartphone,
   Wifi,
+  X,
 } from "lucide-react";
 import type {
   LocalDeviceProfile,
   PeerDevice,
+  QrPortalInfo,
   TransferProgressPayload,
   TransferRecord,
 } from "../types";
@@ -31,9 +34,11 @@ import {
   copyImageToClipboard,
   copyTextToClipboard,
   p2pAddManualPeer,
+  p2pGetQrPortal,
   p2pGetStatus,
   p2pSendClipboard,
   p2pSendFile,
+  p2pShareToPortal,
   p2pUpdateSettings,
   pickDirectoryDialog,
   pickFilesForTransfer,
@@ -76,6 +81,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const [peerPinInput, setPeerPinInput] = useState("");
   const [manualAddr, setManualAddr] = useState("");
   const [showSettings, setShowSettings] = useState(false);
+
+  // QR Portal modal state
+  const [showQrModal, setShowQrModal] = useState(false);
+  const [qrPortal, setQrPortal] = useState<QrPortalInfo | null>(null);
 
   // Editable settings form
   const [editName, setEditName] = useState("");
@@ -124,7 +133,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       if (rec.direction === "incoming") {
         onToast(
           `收到来自「${rec.peer_name}」的${
-            rec.kind === "file" ? "文件" : rec.kind === "image" ? "隔空图像" : "剪贴板文本"
+            rec.kind === "file"
+              ? "文件"
+              : rec.kind === "image"
+              ? "隔空图像"
+              : "剪贴板文本"
           }：${rec.summary}`,
           "success"
         );
@@ -154,6 +167,39 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       setEditAutoSync(profile.auto_sync_clipboard);
     }
   }, [profile, showSettings]);
+
+  const openQrPortalModal = async () => {
+    try {
+      const info = await p2pGetQrPortal();
+      setQrPortal(info);
+      setShowQrModal(true);
+    } catch (err) {
+      onToast(String(err), "error");
+    }
+  };
+
+  const handleShareToPhonePortal = async (kind: "text" | "image" | "file") => {
+    try {
+      if (kind === "text") {
+        const text = stagedText.trim() || (await readTextFromClipboard());
+        await p2pShareToPortal({ kind: "text", text });
+        onToast("文本已发布到手机扫码页，手机点击即可复制", "success");
+      } else if (kind === "image") {
+        const img = stagedImage || (await readImageFromClipboard());
+        await p2pShareToPortal({ kind: "image", imageBase64: img });
+        onToast("高清图像已发布到手机扫码页，手机可长按存相册或下载", "success");
+      } else {
+        const files = await pickFilesForTransfer();
+        if (files.length === 0) return;
+        for (const fp of files) {
+          await p2pShareToPortal({ kind: "file", filePath: fp });
+        }
+        onToast(`已共享 ${files.length} 个文件至手机扫码页，手机点下载即传`, "success");
+      }
+    } catch (err) {
+      onToast(String(err), "error");
+    }
+  };
 
   const getTargetPeers = (): PeerDevice[] => {
     const targets = peers.filter((p) => selectedPeerIds.includes(p.device_id));
@@ -200,17 +246,18 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   const handleSendText = async (useSystemClipboard = false) => {
     const targets = getTargetPeers();
+    const text = useSystemClipboard ? await readTextFromClipboard() : stagedText;
+    if (!text.trim()) {
+      onToast("待发送的文本内容为空", "info");
+      return;
+    }
     if (targets.length === 0) {
-      onToast("请先选择或连接至少一台局域网设备", "info");
+      await p2pShareToPortal({ kind: "text", text });
+      onToast("暂无在线客户端，已自动发布至「手机扫码互联页」供手机复制", "info");
       return;
     }
     setSending(true);
     try {
-      const text = useSystemClipboard ? await readTextFromClipboard() : stagedText;
-      if (!text.trim()) {
-        onToast("待发送的文本内容为空", "info");
-        return;
-      }
       for (const peer of targets) {
         await p2pSendClipboard({
           ip: peer.ip,
@@ -231,15 +278,16 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   const handleSendImage = async (fromClipboard = false) => {
     const targets = getTargetPeers();
-    if (targets.length === 0) {
-      onToast("请先选择或连接至少一台局域网设备", "info");
-      return;
-    }
     setSending(true);
     try {
       const img = fromClipboard ? await readImageFromClipboard() : stagedImage;
       if (!img) {
         onToast("没有可发送的内存图像，请先截图或粘贴图片", "info");
+        return;
+      }
+      if (targets.length === 0) {
+        await p2pShareToPortal({ kind: "image", imageBase64: img });
+        onToast("暂无在线客户端，已自动共享至「手机扫码互联页」供手机保存", "info");
         return;
       }
       for (const peer of targets) {
@@ -262,12 +310,16 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   const handleSendFiles = async () => {
     const targets = getTargetPeers();
-    if (targets.length === 0) {
-      onToast("请先选择或连接至少一台局域网设备", "info");
-      return;
-    }
     const files = await pickFilesForTransfer();
     if (files.length === 0) return;
+
+    if (targets.length === 0) {
+      for (const fp of files) {
+        await p2pShareToPortal({ kind: "file", filePath: fp });
+      }
+      onToast("暂无在线客户端，文件已挂载到「手机扫码互联页」供手机直接下载", "info");
+      return;
+    }
 
     setSending(true);
     try {
@@ -310,12 +362,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             </h2>
             <p className="muted-text">
               本机地址：<code>{profile ? `${profile.local_ip}:${profile.http_port}` : "--"}</code> ·
-              纯局域网 P2P 原生客户端直连（无需云服务器，数据不出内网）
+              同时支持「原生客户端 P2P 互传」与「iPhone/安卓相机扫码免装直连」
             </p>
           </div>
         </div>
 
         <div className="action-btn-group">
+          <button className="btn btn-sm btn-primary" onClick={openQrPortalModal}>
+            <QrCodeIcon size={15} /> 手机扫码互联 (免装App)
+          </button>
           <button className="btn btn-sm btn-outline" onClick={refreshStatus}>
             <RefreshCw size={14} /> 刷新雷达
           </button>
@@ -323,7 +378,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             className={`btn btn-sm ${showSettings ? "btn-primary" : "btn-secondary"}`}
             onClick={() => setShowSettings((s) => !s)}
           >
-            <Settings size={14} /> 节点与同步设置
+            <Settings size={14} /> 节点设置
           </button>
         </div>
 
@@ -396,6 +451,73 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         )}
       </section>
 
+      {/* QR Code Phone Connect Modal */}
+      {showQrModal && qrPortal && (
+        <div className="modal-backdrop" onClick={() => setShowQrModal(false)}>
+          <div className="glass-card qr-modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="card-header-bar">
+              <h3>
+                <Smartphone size={18} className="accent-icon" /> iPhone / Android 扫码免安装互联
+              </h3>
+              <button className="btn btn-sm btn-ghost" onClick={() => setShowQrModal(false)}>
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="qr-modal-body">
+              <div
+                className="qr-svg-box"
+                dangerouslySetInnerHTML={{ __html: qrPortal.svg_qr }}
+              />
+              <div className="qr-instructions">
+                <p>
+                  1. 确保手机与当前电脑连接<strong>同一个 Wi-Fi</strong>。
+                </p>
+                <p>
+                  2. 打开 <strong>iPhone 系统相机</strong>或微信扫一扫对准左侧二维码打开网页（可在 Safari 点击「分享 → 添加到主屏幕」永久留存图标）。
+                </p>
+                <p>
+                  3. 手机网页发送文字/图片会<strong>直接进入电脑剪贴板</strong>；你也可以点下方按钮把电脑内容推送到手机网页：
+                </p>
+                <div className="qr-url-pill">
+                  <code>{qrPortal.url}</code>
+                  <button
+                    className="btn btn-sm btn-outline"
+                    onClick={async () => {
+                      await copyTextToClipboard(qrPortal.url);
+                      onToast("已复制手机访问链接", "info");
+                    }}
+                  >
+                    复制地址
+                  </button>
+                </div>
+
+                <div className="action-btn-group" style={{ marginTop: 10 }}>
+                  <button
+                    className="btn btn-sm btn-secondary"
+                    onClick={() => handleShareToPhonePortal("text")}
+                  >
+                    <ClipboardPaste size={14} /> 推剪贴板文字到手机
+                  </button>
+                  <button
+                    className="btn btn-sm btn-secondary"
+                    onClick={() => handleShareToPhonePortal("image")}
+                  >
+                    <ImageIcon size={14} /> 推截图/剪贴板图到手机
+                  </button>
+                  <button
+                    className="btn btn-sm btn-primary"
+                    onClick={() => handleShareToPhonePortal("file")}
+                  >
+                    <FileUp size={14} /> 选电脑文件供手机下载
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Live File Streaming Progress Bar */}
       {activeProgress && (
         <div className="glass-card transfer-progress-banner">
@@ -433,8 +555,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <div className="empty-peers">
                 <p>正在扫描同一局域网下的妙捕客户端...</p>
                 <span>
-                  在其他电脑或手机启动 CineeCatch 即可自动发现；若路由器开启了 AP
-                  隔离，可在下方直接输入对方 IP 连接。
+                  已安装客户端的电脑/iPhone/安卓将自动显示在此；未装 App 的手机可直接点右上角「手机扫码互联」。
                 </span>
               </div>
             ) : (
@@ -535,7 +656,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <img src={stagedImage} alt="Staged screenshot" />
               <div className="staged-image-info">
                 <strong>已就绪的截图 / 白板画面</strong>
-                <span>点击右侧按钮直接打入目标设备的内存剪贴板</span>
+                <span>点击右侧按钮打入目标设备剪贴板或共享至手机扫码页</span>
               </div>
               <button
                 className="btn btn-sm btn-primary"
@@ -572,14 +693,18 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
           {/* Bidirectional Transfer Timeline */}
           <div className="transfer-history-section">
-            <h4>收发记录 ({history.length})</h4>
+            <h4>收发与共享记录 ({history.length})</h4>
             <div className="transfer-list">
               {history.length === 0 ? (
                 <p className="muted-text empty-hist">暂无收发记录</p>
               ) : (
                 history.map((item) => (
                   <div key={item.id} className="transfer-row">
-                    <div className={`dir-badge ${item.direction}`}>
+                    <div
+                      className={`dir-badge ${
+                        item.direction === "incoming" ? "incoming" : "outgoing"
+                      }`}
+                    >
                       {item.direction === "incoming" ? (
                         <ArrowDownLeft size={15} />
                       ) : (
@@ -589,7 +714,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     <div className="transfer-body">
                       <div className="transfer-head">
                         <strong>
-                          {item.direction === "incoming" ? "来自" : "发往"} {item.peer_name}
+                          {item.direction === "incoming"
+                            ? `来自 ${item.peer_name}`
+                            : item.direction === "pc_shared"
+                            ? "已共享至手机扫码页"
+                            : `发往 ${item.peer_name}`}
                         </strong>
                         <span className="meta-tag">
                           {item.timestamp} · {formatBytes(item.size_bytes)}

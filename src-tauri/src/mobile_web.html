@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="妙捕快传" />
+    <title>妙捕 CineeCatch · 手机无线快传</title>
+    <style>
+      :root {
+        --bg: #0c101a;
+        --card: #161d2e;
+        --border: rgba(255, 255, 255, 0.1);
+        --accent: #4f8cff;
+        --emerald: #22c55e;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+      }
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
+        background: radial-gradient(circle at 20% 0%, #1a2744 0%, var(--bg) 65%);
+        color: var(--text);
+        min-height: 100vh;
+        padding: calc(14px + env(safe-area-inset-top, 0px)) 14px calc(24px + env(safe-area-inset-bottom, 0px));
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 14px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .logo {
+        width: 36px;
+        height: 36px;
+        border-radius: 10px;
+        background: linear-gradient(135deg, #4f8cff, #7c5cff, #2dd4bf);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 800;
+        font-size: 18px;
+      }
+      .brand h1 {
+        font-size: 16px;
+      }
+      .brand p {
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+      .status-dot {
+        font-size: 12px;
+        color: #4ade80;
+        background: rgba(34, 197, 94, 0.15);
+        border: 1px solid rgba(34, 197, 94, 0.35);
+        padding: 4px 10px;
+        border-radius: 99px;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 14px;
+        margin-bottom: 12px;
+      }
+      .card h2 {
+        font-size: 14.5px;
+        margin-bottom: 10px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      textarea, input[type="text"], input[type="password"] {
+        width: 100%;
+        background: #0e1422;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 10px 12px;
+        color: #fff;
+        font-size: 14px;
+        outline: none;
+      }
+      textarea:focus, input:focus {
+        border-color: var(--accent);
+      }
+      .btn-row {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 9px;
+        margin-top: 10px;
+      }
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        padding: 11px 14px;
+        border-radius: 10px;
+        border: 1px solid transparent;
+        font-size: 13.5px;
+        font-weight: 600;
+        color: #fff;
+        background: #243048;
+        cursor: pointer;
+        text-decoration: none;
+      }
+      .btn:active {
+        transform: scale(0.98);
+      }
+      .btn-primary {
+        background: linear-gradient(135deg, #4f8cff, #6366f1);
+      }
+      .btn-emerald {
+        background: linear-gradient(135deg, #10b981, #059669);
+      }
+      .btn-block {
+        width: 100%;
+        margin-top: 9px;
+      }
+      .prog-wrap {
+        display: none;
+        margin-top: 10px;
+      }
+      .prog-bar {
+        height: 7px;
+        background: rgba(255,255,255,0.1);
+        border-radius: 99px;
+        overflow: hidden;
+        margin-top: 4px;
+      }
+      .prog-fill {
+        height: 100%;
+        width: 0%;
+        background: linear-gradient(90deg, #4f8cff, #2dd4bf);
+      }
+      .feed-item {
+        background: #0f1523;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 11px;
+        margin-bottom: 8px;
+      }
+      .feed-meta {
+        display: flex;
+        justify-content: space-between;
+        font-size: 11.5px;
+        color: var(--muted);
+        margin-bottom: 6px;
+      }
+      .feed-text {
+        font-size: 13.5px;
+        line-height: 1.5;
+        word-break: break-all;
+        white-space: pre-wrap;
+        max-height: 120px;
+        overflow-y: auto;
+      }
+      .feed-img {
+        max-width: 100%;
+        max-height: 190px;
+        border-radius: 8px;
+        display: block;
+        margin: 6px 0;
+      }
+      .mini-btn {
+        display: inline-block;
+        margin-top: 7px;
+        padding: 6px 12px;
+        font-size: 12.5px;
+        border-radius: 8px;
+        background: rgba(79, 140, 255, 0.2);
+        border: 1px solid rgba(79, 140, 255, 0.45);
+        color: #fff;
+        text-decoration: none;
+      }
+      .toast {
+        position: fixed;
+        bottom: 22px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: rgba(20, 28, 46, 0.96);
+        border: 1px solid var(--accent);
+        padding: 9px 16px;
+        border-radius: 99px;
+        font-size: 13px;
+        display: none;
+        z-index: 99;
+        white-space: nowrap;
+      }
+      #pinBox {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <div class="brand">
+        <div class="logo">捕</div>
+        <div>
+          <h1 id="pcName">妙捕无线快传</h1>
+          <p>局域网点对点直连 · 零流量不经云端</p>
+        </div>
+      </div>
+      <span class="status-dot" id="connBadge">已连接电脑</span>
+    </div>
+
+    <div class="card" id="pinBox">
+      <h2>🔒 电脑开启了 PIN 验证</h2>
+      <input type="password" id="pinInput" placeholder="请输入电脑端设置的验证 PIN 码" />
+    </div>
+
+    <div class="card">
+      <h2>📤 从手机发往电脑剪贴板 / 文件夹</h2>
+      <textarea id="textInput" rows="3" placeholder="在此粘贴或输入文字，发送后电脑可直接 Ctrl+V 粘贴..."></textarea>
+      <button class="btn btn-primary btn-block" onclick="sendTextToPc()">发送文字到电脑剪贴板</button>
+
+      <div class="btn-row">
+        <label class="btn">
+          🖼️ 传截图进电脑内存
+          <input type="file" accept="image/*" style="display:none" onchange="sendImageToPcClipboard(this)" />
+        </label>
+        <label class="btn btn-emerald">
+          📁 传照片/视频/文件
+          <input type="file" multiple style="display:none" onchange="uploadFilesToPc(this)" />
+        </label>
+      </div>
+
+      <div class="prog-wrap" id="progWrap">
+        <div style="display:flex;justify-content:space-between;font-size:12px">
+          <span id="progName">上传中...</span>
+          <span id="progPct">0%</span>
+        </div>
+        <div class="prog-bar"><div class="prog-fill" id="progFill"></div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>📥 电脑共享与收发动态</span>
+        <button class="mini-btn" style="margin:0;cursor:pointer" onclick="loadSharedFeed()">刷新</button>
+      </h2>
+      <div id="feedList">
+        <p style="color:var(--muted);font-size:13px;text-align:center;padding:16px 0">
+          在电脑端点击「发送到手机页」或互传后将实时显示在这里
+        </p>
+      </div>
+    </div>
+
+    <div class="toast" id="toast"></div>
+
+    <script>
+      const urlParams = new URLSearchParams(location.search);
+      const pinEl = document.getElementById("pinInput");
+      if (urlParams.get("pin")) {
+        pinEl.value = urlParams.get("pin");
+      }
+
+      function getPin() {
+        return pinEl.value.trim();
+      }
+
+      function showToast(msg) {
+        const t = document.getElementById("toast");
+        t.textContent = msg;
+        t.style.display = "block";
+        clearTimeout(window.__toastTimer);
+        window.__toastTimer = setTimeout(() => (t.style.display = "none"), 2600);
+      }
+
+      function formatSize(b) {
+        if (!b) return "";
+        if (b < 1024) return b + " B";
+        if (b < 1048576) return (b / 1024).toFixed(1) + " KB";
+        return (b / 1048576).toFixed(2) + " MB";
+      }
+
+      async function initInfo() {
+        try {
+          const res = await fetch("/api/v1/info");
+          const info = await res.json();
+          document.getElementById("pcName").textContent = info.device_name || "妙捕电脑端";
+          if (info.pin_required && !getPin()) {
+            document.getElementById("pinBox").style.display = "block";
+          }
+        } catch (e) {
+          document.getElementById("connBadge").textContent = "连接断开";
+        }
+      }
+
+      async function sendTextToPc() {
+        const text = document.getElementById("textInput").value;
+        if (!text.trim()) return showToast("请先输入或粘贴文字");
+        const headers = { "Content-Type": "application/json" };
+        if (getPin()) headers["x-cineecatch-pin"] = getPin();
+
+        const res = await fetch("/api/v1/clipboard", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            sender_id: "mobile-web",
+            sender_name: /iPhone|iPad/i.test(navigator.userAgent) ? "iPhone 扫码端" : "手机扫码端",
+            kind: "text",
+            text,
+          }),
+        });
+        if (!res.ok) return showToast("发送失败：" + (await res.text()));
+        document.getElementById("textInput").value = "";
+        showToast("已写入电脑剪贴板，电脑可直接 Ctrl+V！");
+        loadSharedFeed();
+      }
+
+      function sendImageToPcClipboard(input) {
+        const file = input.files && input.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = async () => {
+          const dataUrl = String(reader.result);
+          const headers = { "Content-Type": "application/json" };
+          if (getPin()) headers["x-cineecatch-pin"] = getPin();
+          showToast("正在同步图像至电脑内存剪贴板...");
+          const res = await fetch("/api/v1/clipboard", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              sender_id: "mobile-web",
+              sender_name: /iPhone|iPad/i.test(navigator.userAgent) ? "iPhone 扫码端" : "手机扫码端",
+              kind: "image",
+              image_base64: dataUrl,
+            }),
+          });
+          input.value = "";
+          if (!res.ok) return showToast("发送失败：" + (await res.text()));
+          showToast("已打入电脑内存剪贴板，电脑可直接 Ctrl+V 粘贴图片！");
+          loadSharedFeed();
+        };
+        reader.readAsDataURL(file);
+      }
+
+      async function uploadFilesToPc(input) {
+        const files = Array.from(input.files || []);
+        if (!files.length) return;
+        const wrap = document.getElementById("progWrap");
+        const fill = document.getElementById("progFill");
+        const pctEl = document.getElementById("progPct");
+        const nameEl = document.getElementById("progName");
+        wrap.style.display = "block";
+
+        const senderName = encodeURIComponent(
+          /iPhone|iPad/i.test(navigator.userAgent) ? "iPhone 扫码端" : "手机扫码端"
+        );
+
+        for (const file of files) {
+          nameEl.textContent = file.name;
+          await new Promise((resolve) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open("POST", "/api/v1/file");
+            xhr.setRequestHeader("x-sender-name", senderName);
+            xhr.setRequestHeader("x-file-name", encodeURIComponent(file.name));
+            xhr.setRequestHeader("x-file-size", String(file.size));
+            if (getPin()) xhr.setRequestHeader("x-cineecatch-pin", getPin());
+
+            xhr.upload.onprogress = (ev) => {
+              if (ev.lengthComputable) {
+                const p = Math.round((ev.loaded / ev.total) * 100);
+                fill.style.width = p + "%";
+                pctEl.textContent = p + "%";
+              }
+            };
+            xhr.onload = () => {
+              if (xhr.status >= 200 && xhr.status < 300) {
+                showToast("已存入电脑：" + file.name);
+              } else {
+                showToast("上传失败：" + xhr.responseText);
+              }
+              resolve();
+            };
+            xhr.onerror = () => {
+              showToast("网络中断");
+              resolve();
+            };
+            xhr.send(file);
+          });
+        }
+        input.value = "";
+        setTimeout(() => (wrap.style.display = "none"), 1200);
+        loadSharedFeed();
+      }
+
+      async function copyFeedText(btn) {
+        const text = btn.getAttribute("data-text") || "";
+        try {
+          await navigator.clipboard.writeText(text);
+          showToast("已复制到手机剪贴板");
+        } catch {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+          showToast("已复制到手机剪贴板");
+        }
+      }
+
+      async function loadSharedFeed() {
+        try {
+          const headers = {};
+          if (getPin()) headers["x-cineecatch-pin"] = getPin();
+          const res = await fetch("/api/v1/shared", { headers });
+          if (!res.ok) return;
+          const items = await res.json();
+          const box = document.getElementById("feedList");
+          if (!items.length) return;
+          box.innerHTML = items
+            .map((it) => {
+              const tag = it.direction === "pc_shared" ? "💻 电脑共享" : it.peer_name;
+              if (it.kind === "text") {
+                const escaped = (it.text_content || "")
+                  .replace(/&/g, "&amp;")
+                  .replace(/</g, "&lt;")
+                  .replace(/"/g, "&quot;");
+                return `<div class="feed-item">
+                  <div class="feed-meta"><span>${tag} · 文本</span><span>${it.timestamp}</span></div>
+                  <div class="feed-text">${escaped}</div>
+                  <button class="mini-btn" style="cursor:pointer" data-text="${escaped}" onclick="copyFeedText(this)">📋 复制到手机</button>
+                </div>`;
+              }
+              if (it.kind === "image" && it.image_base64) {
+                return `<div class="feed-item">
+                  <div class="feed-meta"><span>${tag} · 图像 (长按图片可存相册)</span><span>${it.timestamp}</span></div>
+                  <img class="feed-img" src="${it.image_base64}" />
+                  <a class="mini-btn" href="${it.image_base64}" download="CineeCatch_${it.id}.png">⬇️ 下载原图</a>
+                </div>`;
+              }
+              if (it.kind === "file") {
+                const pinQuery = getPin() ? `?pin=${encodeURIComponent(getPin())}` : "";
+                return `<div class="feed-item">
+                  <div class="feed-meta"><span>${tag} · 文件 (${formatSize(it.size_bytes)})</span><span>${it.timestamp}</span></div>
+                  <div class="feed-text">📄 ${it.summary}</div>
+                  ${
+                    it.download_available
+                      ? `<a class="mini-btn" href="/api/v1/download/${it.id}${pinQuery}">⬇️ 下载到手机</a>`
+                      : ""
+                  }
+                </div>`;
+              }
+              return "";
+            })
+            .join("");
+        } catch (e) {}
+      }
+
+      initInfo();
+      loadSharedFeed();
+      setInterval(loadSharedFeed, 3000);
+    </script>
+  </body>
+</html>

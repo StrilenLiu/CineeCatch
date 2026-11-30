@@ -192,14 +192,14 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
         let list = monitors
             .into_iter()
             .map(|m| MonitorInfo {
-                id: m.id(),
-                name: m.name().to_string(),
-                x: m.x(),
-                y: m.y(),
-                width: m.width(),
-                height: m.height(),
-                scale_factor: m.scale_factor(),
-                is_primary: m.is_primary(),
+                id: m.id().unwrap_or(0),
+                name: m.name().unwrap_or_else(|_| "Display".to_string()),
+                x: m.x().unwrap_or(0),
+                y: m.y().unwrap_or(0),
+                width: m.width().unwrap_or(0),
+                height: m.height().unwrap_or(0),
+                scale_factor: m.scale_factor().unwrap_or(1.0),
+                is_primary: m.is_primary().unwrap_or(false),
             })
             .collect();
         Ok(list)
@@ -221,13 +221,13 @@ fn capture_monitor_snapshot(monitor_id: Option<u32>) -> Result<CapturedScreenPay
     let target = if let Some(id) = monitor_id {
         monitors
             .iter()
-            .find(|m| m.id() == id)
-            .or_else(|| monitors.iter().find(|m| m.is_primary()))
+            .find(|m| m.id().unwrap_or(0) == id)
+            .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
             .unwrap_or(&monitors[0])
     } else {
         monitors
             .iter()
-            .find(|m| m.is_primary())
+            .find(|m| m.is_primary().unwrap_or(false))
             .unwrap_or(&monitors[0])
     };
 
@@ -246,8 +246,8 @@ fn capture_monitor_snapshot(monitor_id: Option<u32>) -> Result<CapturedScreenPay
         image_base64: data_url,
         width: w,
         height: h,
-        scale_factor: target.scale_factor(),
-        monitor_name: target.name().to_string(),
+        scale_factor: target.scale_factor().unwrap_or(1.0),
+        monitor_name: target.name().unwrap_or_else(|_| "Display".to_string()),
     })
 }
 
