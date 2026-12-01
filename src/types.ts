@@ -8,6 +8,32 @@ export interface PlatformInfo {
   supports_global_shortcut: boolean;
 }
 
+export interface AppSettings {
+  close_action: "minimize_to_tray" | "quit";
+  start_minimized: boolean;
+  capture_shortcut: string;
+  hide_main_on_capture: boolean;
+  default_image_format: "png" | "jpg" | "webp";
+  saved_room_passphrase: string;
+  relay_endpoint: string;
+}
+
+export interface CloudPeer {
+  device_id: string;
+  device_name: string;
+  os: string;
+  last_seen_secs: number;
+}
+
+export interface CloudRoomStatus {
+  connected: boolean;
+  connecting: boolean;
+  room_masked: string;
+  relay_endpoint: string;
+  error?: string | null;
+  peers: CloudPeer[];
+}
+
 export interface MonitorInfo {
   id: number;
   name: string;
@@ -144,8 +170,8 @@ export interface AnnotationShape {
   tool: Exclude<DrawTool, "select">;
   color: string;
   strokeWidth: number;
-  points?: Point[]; // used for pen, highlighter, mosaic brush
-  start?: Point; // used for line, arrow, rect, ellipse, text, badge
+  points?: Point[];
+  start?: Point;
   end?: Point;
   text?: string;
   badgeNumber?: number;

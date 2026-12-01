@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Camera, Palette, Radio, ScanText } from "lucide-react";
+import { Camera, Palette, Radio, ScanText, Settings } from "lucide-react";
 import type {
+  AppSettings,
   CaptureCompletedEvent,
   CaptureHistoryItem,
   PlatformInfo,
   TabKey,
 } from "./types";
 import {
+  getAppSettings,
   getPlatformInfo,
   readImageFromClipboard,
   startRegionCapture,
@@ -17,6 +19,7 @@ import { CaptureHubView } from "./components/CaptureHubView";
 import { WhiteboardStudioView } from "./components/WhiteboardStudioView";
 import { OcrView } from "./components/OcrView";
 import { AirSyncView } from "./components/AirSyncView";
+import { SettingsModal } from "./components/SettingsModal";
 
 interface ToastItem {
   id: number;
@@ -37,6 +40,17 @@ export const App: React.FC = () => {
     supports_screen_capture: true,
     supports_global_shortcut: true,
   });
+
+  const [appSettings, setAppSettings] = useState<AppSettings>({
+    close_action: "minimize_to_tray",
+    start_minimized: false,
+    capture_shortcut: "Alt+S",
+    hide_main_on_capture: true,
+    default_image_format: "png",
+    saved_room_passphrase: "",
+    relay_endpoint: "mqtts://broker.emqx.io:8883",
+  });
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const [currentCapture, setCurrentCapture] = useState<string | null>(null);
   const [captureHistory, setCaptureHistory] = useState<CaptureHistoryItem[]>([]);
@@ -81,10 +95,16 @@ export const App: React.FC = () => {
 
     getPlatformInfo().then((info) => {
       setPlatform(info);
+      if (info.is_mobile) {
+        setActiveTab("airsync");
+      }
     });
+
+    getAppSettings().then((cfg) => setAppSettings(cfg));
 
     let unlistenCapture: (() => void) | null = null;
     let unlistenNav: (() => void) | null = null;
+    let unlistenSettings: (() => void) | null = null;
 
     subscribeTauriEvent<CaptureCompletedEvent>("capture://completed", (ev) => {
       pushCaptureRecord(ev.image_base64, `框选截图 (${ev.width}×${ev.height})`);
@@ -111,9 +131,14 @@ export const App: React.FC = () => {
       }
     }).then((fn) => (unlistenNav = fn));
 
+    subscribeTauriEvent<boolean>("nav://open-settings", () => {
+      setSettingsOpen(true);
+    }).then((fn) => (unlistenSettings = fn));
+
     return () => {
       unlistenCapture?.();
       unlistenNav?.();
+      unlistenSettings?.();
     };
   }, [isCaptureOverlay, pushCaptureRecord, showToast]);
 
@@ -157,23 +182,45 @@ export const App: React.FC = () => {
     return <CaptureOverlayWindow />;
   }
 
-  const navItems: { key: TabKey; label: string; sub: string; Icon: React.FC<{ size?: number }> }[] =
-    [
-      { key: "capture", label: "截图快捕", sub: "截屏与内存粘贴", Icon: Camera },
-      { key: "whiteboard", label: "白板涂鸦", sub: "标注与自由画布", Icon: Palette },
-      { key: "ocr", label: "图转文字", sub: "离线与AI识别", Icon: ScanText },
-      { key: "airsync", label: "隔空快传", sub: "跨端剪贴板/文件", Icon: Radio },
-    ];
+  const navItems: {
+    key: TabKey;
+    label: string;
+    sub: string;
+    Icon: React.FC<{ size?: number }>;
+  }[] = [
+    { key: "capture", label: "截图快捕", sub: "截屏与内存粘贴", Icon: Camera },
+    { key: "whiteboard", label: "白板涂鸦", sub: "标注与自由画布", Icon: Palette },
+    { key: "ocr", label: "图转文字", sub: "离线与AI识别", Icon: ScanText },
+    { key: "airsync", label: "隔空快传", sub: "跨网口令/局域网", Icon: Radio },
+  ];
 
   return (
     <div className="app-shell">
+      {/* Mobile Top Header (visible on phones/tablets) */}
+      <header className="mobile-top-header">
+        <div className="brand-block">
+          <div className="brand-logo" style={{ width: 30, height: 30, fontSize: 15 }}>
+            捕
+          </div>
+          <div className="brand-text">
+            <h1>妙捕 CineeCatch</h1>
+          </div>
+        </div>
+        <button
+          className="btn btn-sm btn-outline"
+          onClick={() => setSettingsOpen(true)}
+        >
+          <Settings size={15} /> 设置
+        </button>
+      </header>
+
       {/* Sidebar / Bottom Mobile Navigation */}
       <aside className="app-sidebar">
         <div className="brand-block">
           <div className="brand-logo">捕</div>
           <div className="brand-text">
             <h1>妙捕 CineeCatch</h1>
-            <span>跨端截图 · 白板 · OCR · 快传</span>
+            <span>跨网口令 · 截图 · 白板 · OCR</span>
           </div>
         </div>
 
@@ -193,16 +240,26 @@ export const App: React.FC = () => {
           ))}
         </nav>
 
-        {platform.supports_screen_capture && (
-          <div className="sidebar-footer">
+        <div className="sidebar-footer">
+          {platform.supports_screen_capture && (
             <button
               className="btn btn-primary btn-block quick-shot-btn"
-              onClick={() => startRegionCapture(null, true).catch((e) => showToast(String(e), "error"))}
+              onClick={() =>
+                startRegionCapture(null, appSettings.hide_main_on_capture).catch((e) =>
+                  showToast(String(e), "error")
+                )
+              }
             >
-              <Camera size={16} /> 快速截图 (Alt+S)
+              <Camera size={16} /> 快速截图 ({appSettings.capture_shortcut})
             </button>
-          </div>
-        )}
+          )}
+          <button
+            className="btn btn-outline btn-block settings-trigger-btn"
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Settings size={16} /> 软件设置
+          </button>
+        </div>
       </aside>
 
       {/* Main Workspace */}
@@ -280,6 +337,16 @@ export const App: React.FC = () => {
           />
         )}
       </main>
+
+      {/* Global Settings Modal */}
+      <SettingsModal
+        open={settingsOpen}
+        platform={platform}
+        settings={appSettings}
+        onClose={() => setSettingsOpen(false)}
+        onSaved={(next) => setAppSettings(next)}
+        onToast={showToast}
+      />
 
       {/* Toast Stack */}
       <div className="toast-container">

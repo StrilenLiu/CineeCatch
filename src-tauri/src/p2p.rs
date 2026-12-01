@@ -152,6 +152,45 @@ pub struct P2pState {
     pub app_handle: AppHandle,
 }
 
+fn detect_best_physical_lan_ip() -> String {
+    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
+        let mut fallback = None;
+        for (name, ip) in ifaces {
+            if let std::net::IpAddr::V4(v4) = ip {
+                if v4.is_loopback() || v4.is_link_local() {
+                    continue;
+                }
+                let ip_s = v4.to_string();
+                let lower = name.to_lowercase();
+                // Skip common VPN / TUN / VM virtual adapters (Clash Meta 198.18.*, SSTAP, VMware, VirtualBox, WSL)
+                let is_virtual = ip_s.starts_with("198.18.")
+                    || lower.contains("meta")
+                    || lower.contains("clash")
+                    || lower.contains("sstap")
+                    || lower.contains("vmnet")
+                    || lower.contains("vmware")
+                    || lower.contains("vethernet")
+                    || lower.contains("vbox")
+                    || lower.contains("utun")
+                    || lower.contains("tun")
+                    || lower.contains("tap");
+                if !is_virtual {
+                    return ip_s;
+                }
+                if fallback.is_none() {
+                    fallback = Some(ip_s);
+                }
+            }
+        }
+        if let Some(fb) = fallback {
+            return fb;
+        }
+    }
+    local_ip_address::local_ip()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string())
+}
+
 impl P2pState {
     pub fn new(app_handle: AppHandle) -> Arc<Self> {
         let host = hostname::get()
@@ -159,9 +198,7 @@ impl P2pState {
             .and_then(|h| h.into_string().ok())
             .unwrap_or_else(|| "CineeCatch-Device".to_string());
         let os = std::env::consts::OS.to_string();
-        let ip = local_ip_address::local_ip()
-            .map(|ip| ip.to_string())
-            .unwrap_or_else(|_| "127.0.0.1".to_string());
+        let ip = detect_best_physical_lan_ip();
 
         let default_save_dir = dirs::download_dir()
             .map(|d| d.join("CineeCatch"))
@@ -211,6 +248,10 @@ impl P2pState {
             .collect();
         list.sort_by(|a, b| a.device_name.cmp(&b.device_name));
         list
+    }
+
+    pub fn push_history_pub(&self, record: TransferRecord) {
+        self.push_history(record);
     }
 
     fn push_history(&self, record: TransferRecord) {
@@ -497,6 +538,10 @@ fn sanitize_filename(raw: &str) -> String {
     } else {
         cleaned
     }
+}
+
+pub fn unique_dest_path_pub(dir: &std::path::Path, filename: &str) -> PathBuf {
+    unique_dest_path(dir, filename)
 }
 
 fn unique_dest_path(dir: &std::path::Path, filename: &str) -> PathBuf {
@@ -834,6 +879,7 @@ async fn send_clipboard_to_peer_inner(
     };
 
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
@@ -894,9 +940,7 @@ pub fn p2p_get_status(
     p2p: tauri::State<'_, Arc<P2pState>>,
 ) -> (LocalDeviceProfile, Vec<PeerDevice>, Vec<TransferRecord>) {
     let mut prof = p2p.profile.read().clone();
-    if let Ok(ip) = local_ip_address::local_ip() {
-        prof.local_ip = ip.to_string();
-    }
+    prof.local_ip = detect_best_physical_lan_ip();
     let peers = p2p.list_peers();
     let history = p2p.history.read().clone();
     (prof, peers, history)
@@ -905,9 +949,7 @@ pub fn p2p_get_status(
 #[tauri::command]
 pub fn p2p_get_qr_portal(p2p: tauri::State<'_, Arc<P2pState>>) -> Result<QrPortalInfo, String> {
     let mut prof = p2p.profile.write();
-    if let Ok(ip) = local_ip_address::local_ip() {
-        prof.local_ip = ip.to_string();
-    }
+    prof.local_ip = detect_best_physical_lan_ip();
 
     let url = if prof.pin_code.is_empty() {
         format!("http://{}:{}", prof.local_ip, prof.http_port)
@@ -1064,6 +1106,7 @@ pub async fn p2p_add_manual_peer(
 
     let url = format!("http://{}:{}/api/v1/info", ip, port);
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())?;
@@ -1206,6 +1249,7 @@ pub async fn p2p_send_file(
 
     let url = format!("http://{}:{}/api/v1/file", ip, port);
     let client = reqwest::Client::builder()
+        .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
 

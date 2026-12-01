@@ -141,6 +141,13 @@ body,
 .sidebar-footer {
   padding-top: 10px;
   border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mobile-top-header {
+  display: none;
 }
 
 .app-main {
@@ -1345,6 +1352,259 @@ textarea:focus {
   font-size: 12.5px;
 }
 
+/* v0.2.0 Cloud Encrypted Passphrase Room & Settings Modal */
+.cloud-room-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  background: linear-gradient(
+    135deg,
+    rgba(22, 34, 58, 0.92) 0%,
+    rgba(19, 42, 46, 0.85) 100%
+  );
+  border-color: rgba(45, 212, 191, 0.35);
+}
+
+.cloud-room-left {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  flex: 1;
+  min-width: 260px;
+}
+
+.cloud-icon-badge {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: rgba(79, 140, 255, 0.16);
+  border: 1px solid rgba(79, 140, 255, 0.35);
+  color: #60a5fa;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.cloud-icon-badge.online {
+  background: rgba(34, 197, 94, 0.18);
+  border-color: rgba(34, 197, 94, 0.45);
+  color: #4ade80;
+}
+
+.cloud-title-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+
+.cloud-title-row h2 {
+  font-size: 16px;
+}
+
+.status-pill {
+  font-size: 11.5px;
+  padding: 2px 9px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-secondary);
+}
+
+.status-pill.online {
+  background: rgba(34, 197, 94, 0.18);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.35);
+}
+
+.status-pill.wait {
+  background: rgba(234, 179, 8, 0.18);
+  color: #fde047;
+}
+
+.cloud-room-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.passphrase-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.passphrase-input-wrap .key-icon {
+  position: absolute;
+  left: 10px;
+  color: #5eead4;
+  pointer-events: none;
+}
+
+.passphrase-input-wrap input {
+  padding-left: 32px;
+  min-width: 215px;
+  background: rgba(9, 14, 24, 0.85);
+  border-color: rgba(94, 234, 212, 0.35);
+}
+
+.compact-bar {
+  padding: 10px 15px;
+}
+
+.compact-node-info {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.compact-node-info strong {
+  color: var(--text-primary);
+}
+
+.peer-icon.cloud {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+}
+
+.net-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-weight: 600;
+}
+
+.net-tag.cloud {
+  background: rgba(16, 185, 129, 0.2);
+  color: #6ee7b7;
+}
+
+.net-tag.lan {
+  background: rgba(79, 140, 255, 0.18);
+  color: #93c5fd;
+}
+
+/* Settings Modal */
+.settings-modal-card {
+  max-width: 620px;
+  width: 100%;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  background: #141c2e;
+  border-color: var(--border-strong);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.7);
+}
+
+.settings-modal-header {
+  margin-bottom: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.settings-modal-body {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-right: 4px;
+}
+
+.settings-section {
+  background: rgba(9, 13, 22, 0.52);
+  border: 1px solid var(--border-subtle);
+  border-radius: 11px;
+  padding: 13px 14px;
+}
+
+.settings-section h4 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  margin-bottom: 10px;
+  color: #e2e8f0;
+}
+
+.settings-section label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.settings-section label.checkbox-pill {
+  flex-direction: row;
+  color: var(--text-primary);
+}
+
+.settings-select {
+  background: #121826;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  border-radius: 8px;
+  padding: 7px 10px;
+  color: #fff;
+  font-size: 13px;
+  outline: none;
+}
+
+.close-behavior-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.choice-card {
+  flex-direction: row !important;
+  align-items: flex-start !important;
+  gap: 10px !important;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.025);
+  cursor: pointer;
+}
+
+.choice-card.active {
+  border-color: var(--accent);
+  background: rgba(79, 140, 255, 0.13);
+}
+
+.choice-card input[type="radio"] {
+  margin-top: 3px;
+  accent-color: var(--accent);
+}
+
+.choice-card strong {
+  display: block;
+  color: #fff;
+  font-size: 13px;
+  margin-bottom: 3px;
+}
+
+.choice-card span {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.settings-modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 .toast-container {
   position: fixed;
   bottom: 20px;
@@ -1376,10 +1636,31 @@ textarea:focus {
 /* Mobile & Tablet Responsive Layout (iOS / Android) */
 @media (max-width: 860px) {
   .app-shell {
-    flex-direction: column-reverse;
+    flex-direction: column;
+  }
+
+  .mobile-top-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: calc(8px + env(safe-area-inset-top, 0px)) 14px 8px;
+    background: rgba(14, 18, 29, 0.95);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .mobile-top-header .brand-block {
+    display: flex;
+  }
+
+  .app-main {
+    order: 1;
+    flex: 1;
+    padding: 12px;
   }
 
   .app-sidebar {
+    order: 2;
     width: 100%;
     flex-direction: row;
     padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));
@@ -1388,7 +1669,7 @@ textarea:focus {
     gap: 6px;
   }
 
-  .brand-block,
+  .app-sidebar .brand-block,
   .sidebar-footer {
     display: none;
   }
@@ -1414,14 +1695,11 @@ textarea:focus {
     font-size: 11.5px;
   }
 
-  .app-main {
-    padding: calc(12px + env(safe-area-inset-top, 0px)) 12px 12px;
-  }
-
   .ocr-split-layout,
   .airsync-columns,
   .quick-beam-grid,
-  .form-row-2col {
+  .form-row-2col,
+  .close-behavior-grid {
     grid-template-columns: 1fr;
   }
 }

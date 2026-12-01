@@ -3,7 +3,9 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { readFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import type {
+  AppSettings,
   CapturedScreenPayload,
+  CloudRoomStatus,
   LocalDeviceProfile,
   MonitorInfo,
   OcrCapabilities,
@@ -28,6 +30,29 @@ export async function getPlatformInfo(): Promise<PlatformInfo> {
     };
   }
   return invoke<PlatformInfo>("get_platform_info");
+}
+
+// App Settings Commands
+export async function getAppSettings(): Promise<AppSettings> {
+  if (!isTauriRuntime()) {
+    return {
+      close_action: "minimize_to_tray",
+      start_minimized: false,
+      capture_shortcut: "Alt+S",
+      hide_main_on_capture: true,
+      default_image_format: "png",
+      saved_room_passphrase: "",
+      relay_endpoint: "mqtts://broker.emqx.io:8883",
+    };
+  }
+  return invoke<AppSettings>("get_app_settings");
+}
+
+export async function saveAppSettings(
+  settings: AppSettings
+): Promise<AppSettings> {
+  if (!isTauriRuntime()) return settings;
+  return invoke<AppSettings>("save_app_settings", { settings });
 }
 
 export async function listMonitors(): Promise<MonitorInfo[]> {
@@ -134,7 +159,7 @@ export async function saveTextWithDialog(
   defaultName = `CineeCatch_OCR_${Date.now()}.txt`
 ): Promise<string | null> {
   if (!isTauriRuntime()) {
-    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+    const blob = new Blob([content], { type: "text/plain;charset-utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -294,7 +319,7 @@ export async function ocrRecognizeWasm(
   };
 }
 
-// P2P Commands
+// LAN P2P Commands
 export async function p2pGetStatus(): Promise<{
   profile: LocalDeviceProfile;
   peers: PeerDevice[];
@@ -388,6 +413,63 @@ export async function p2pSendFile(params: {
     peerName: params.peerName,
     filePath: params.filePath,
     pinCode: params.pinCode ?? null,
+  });
+}
+
+// Cross-Network Encrypted Room Commands
+export async function cloudGetStatus(): Promise<CloudRoomStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      connected: false,
+      connecting: false,
+      room_masked: "",
+      relay_endpoint: "mqtts://broker.emqx.io:8883",
+      error: null,
+      peers: [],
+    };
+  }
+  return invoke<CloudRoomStatus>("cloud_get_status");
+}
+
+export async function cloudJoinRoom(
+  passphrase: string,
+  relayEndpoint?: string
+): Promise<CloudRoomStatus> {
+  return invoke<CloudRoomStatus>("cloud_join_room", {
+    passphrase,
+    relayEndpoint: relayEndpoint ?? null,
+  });
+}
+
+export async function cloudLeaveRoom(): Promise<CloudRoomStatus> {
+  return invoke<CloudRoomStatus>("cloud_leave_room");
+}
+
+export async function cloudSendClipboard(params: {
+  kind: "text" | "image";
+  text?: string;
+  imageBase64?: string;
+  targetId?: string | null;
+  targetLabel: string;
+}): Promise<void> {
+  return invoke<void>("cloud_send_clipboard", {
+    kind: params.kind,
+    text: params.text ?? null,
+    imageBase64: params.imageBase64 ?? null,
+    targetId: params.targetId ?? null,
+    targetLabel: params.targetLabel,
+  });
+}
+
+export async function cloudSendFile(params: {
+  filePath: string;
+  targetId?: string | null;
+  targetLabel: string;
+}): Promise<void> {
+  return invoke<void>("cloud_send_file", {
+    filePath: params.filePath,
+    targetId: params.targetId ?? null,
+    targetLabel: params.targetLabel,
   });
 }
 

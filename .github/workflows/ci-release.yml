@@ -133,21 +133,25 @@ jobs:
           npx tauri android init --ci
           npx tauri android build --apk --target aarch64
           APK_PATH=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
-          cp "$APK_PATH" CineeCatch_0.1.1_android_arm64.apk
+          cp "$APK_PATH" CineeCatch_0.2.0_android_arm64.apk
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: CineeCatch-Android-APK
-          path: CineeCatch_0.1.1_android_arm64.apk
+          path: CineeCatch_0.2.0_android_arm64.apk
 
-      - name: Attach Android APK to GitHub Release v0.1.1
+      - name: Attach Android APK to GitHub Release v0.2.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view v0.1.1 >/dev/null 2>&1; then
-            gh release upload v0.1.1 CineeCatch_0.1.1_android_arm64.apk --clobber
-          fi
+          for i in 1 2 3 4 5; do
+            if gh release view v0.2.0 >/dev/null 2>&1; then
+              gh release upload v0.2.0 CineeCatch_0.2.0_android_arm64.apk --clobber
+              break
+            fi
+            sleep 10
+          done
 
   # 3. Mobile Build: Unsigned iOS (.ipa) for Sideloadly / AltStore & Upload to Release
   build-ios:
@@ -235,19 +239,23 @@ jobs:
           echo "Packaged iOS app bundle found at: $APP_DIR"
           mkdir -p ipa_stage/Payload
           cp -R "$APP_DIR" ipa_stage/Payload/
-          (cd ipa_stage && zip -qry ../CineeCatch_0.1.1_ios_unsigned.ipa Payload)
-          ls -lh CineeCatch_0.1.1_ios_unsigned.ipa
+          (cd ipa_stage && zip -qry ../CineeCatch_0.2.0_ios_unsigned.ipa Payload)
+          ls -lh CineeCatch_0.2.0_ios_unsigned.ipa
 
       - name: Upload Unsigned iOS IPA Artifact
         uses: actions/upload-artifact@v4
         with:
           name: CineeCatch-iOS-Unsigned-IPA
-          path: CineeCatch_0.1.1_ios_unsigned.ipa
+          path: CineeCatch_0.2.0_ios_unsigned.ipa
 
-      - name: Attach Unsigned iOS IPA to GitHub Release v0.1.1
+      - name: Attach Unsigned iOS IPA to GitHub Release v0.2.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view v0.1.1 >/dev/null 2>&1; then
-            gh release upload v0.1.1 CineeCatch_0.1.1_ios_unsigned.ipa --clobber
-          fi
+          for i in 1 2 3 4 5; do
+            if gh release view v0.2.0 >/dev/null 2>&1; then
+              gh release upload v0.2.0 CineeCatch_0.2.0_ios_unsigned.ipa --clobber
+              break
+            fi
+            sleep 10
+          done
