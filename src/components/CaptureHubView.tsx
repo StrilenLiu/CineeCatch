@@ -12,7 +12,12 @@ import {
   Send,
   Sparkles,
 } from "lucide-react";
-import type { CaptureHistoryItem, MonitorInfo, PlatformInfo } from "../types";
+import type {
+  CaptureHistoryItem,
+  LangCode,
+  MonitorInfo,
+  PlatformInfo,
+} from "../types";
 import {
   captureFullscreen,
   copyImageToClipboard,
@@ -22,8 +27,11 @@ import {
   saveImageWithDialog,
   startRegionCapture,
 } from "../services/tauriBridge";
+import { getText } from "../i18n";
 
 interface CaptureHubViewProps {
+  lang: LangCode;
+  captureShortcut: string;
   platform: PlatformInfo;
   currentImage: string | null;
   history: CaptureHistoryItem[];
@@ -35,6 +43,8 @@ interface CaptureHubViewProps {
 }
 
 export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
+  lang,
+  captureShortcut,
   platform,
   currentImage,
   history,
@@ -44,6 +54,7 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   onSendToAirSync,
   onToast,
 }) => {
+  const t = getText(lang);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [selectedMonitor, setSelectedMonitor] = useState<number | null>(null);
   const [hideWindowOnCapture, setHideWindowOnCapture] = useState(true);
@@ -76,9 +87,16 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
       await copyImageToClipboard(snap.image_base64);
       onImageCaptured(
         snap.image_base64,
-        `全屏截图 (${snap.width}×${snap.height})`
+        lang === "zh"
+          ? `全屏截图 (${snap.width}×${snap.height})`
+          : `Fullscreen (${snap.width}×${snap.height})`
       );
-      onToast("已捕获全屏并自动写入内存剪贴板 (可直接 Ctrl+V 粘贴)", "success");
+      onToast(
+        lang === "zh"
+          ? "已捕获全屏并写入内存剪贴板 (Ctrl+V 粘贴)"
+          : "Captured fullscreen to clipboard (Ctrl+V to paste)",
+        "success"
+      );
     } catch (err) {
       onToast(String(err), "error");
     } finally {
@@ -89,8 +107,14 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   const handlePasteFromClipboard = async () => {
     try {
       const dataUrl = await readImageFromClipboard();
-      onImageCaptured(dataUrl, "剪贴板内存图像");
-      onToast("已从系统内存剪贴板读取图像", "success");
+      onImageCaptured(
+        dataUrl,
+        lang === "zh" ? "剪贴板图像" : "Clipboard Image"
+      );
+      onToast(
+        lang === "zh" ? "已读取剪贴板图像" : "Loaded image from clipboard",
+        "success"
+      );
     } catch (err) {
       onToast(String(err), "error");
     }
@@ -101,7 +125,12 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
       const picked = await pickLocalImageAsDataUrl();
       if (!picked) return;
       onImageCaptured(picked.dataUrl, picked.name);
-      onToast(`已导入图像：${picked.name}`, "success");
+      onToast(
+        lang === "zh"
+          ? `已导入图像：${picked.name}`
+          : `Imported image: ${picked.name}`,
+        "success"
+      );
     } catch (err) {
       onToast(String(err), "error");
     }
@@ -111,7 +140,12 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
     if (!currentImage) return;
     try {
       await copyImageToClipboard(currentImage);
-      onToast("已写入系统内存剪贴板，可在任意应用 Ctrl+V 粘贴", "success");
+      onToast(
+        lang === "zh"
+          ? "已写入内存剪贴板，可直接 Ctrl+V 粘贴"
+          : "Copied to clipboard (Ctrl+V to paste)",
+        "success"
+      );
     } catch (err) {
       onToast(String(err), "error");
     }
@@ -122,7 +156,12 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
     try {
       const savedPath = await saveImageWithDialog(currentImage);
       if (savedPath) {
-        onToast(`图像已保存至：${savedPath}`, "success");
+        onToast(
+          lang === "zh"
+            ? `已保存至：${savedPath}`
+            : `Saved image: ${savedPath}`,
+          "success"
+        );
       }
     } catch (err) {
       onToast(String(err), "error");
@@ -131,24 +170,23 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
 
   return (
     <div className="panel-grid capture-layout">
-      {/* Top Action Hero Card */}
       <section className="glass-card hero-capture-card">
         <div className="hero-header">
           <div>
             <h2>
-              <Sparkles size={20} className="accent-icon" /> 妙捕快截中心
+              <Sparkles size={19} className="accent-icon" /> {t.capture.title}
             </h2>
             <p className="muted-text">
               {platform.supports_screen_capture
-                ? "支持全局快捷键 Alt+S 随时框选截屏，秒级写入内存剪贴板、涂鸦标注、OCR 提字或隔空投送"
-                : "导入系统截图或读取剪贴板图片，一键进入白板涂鸦、OCR 提取文字或隔空快传"}
+                ? t.capture.descDesktop
+                : t.capture.descMobile}
             </p>
           </div>
 
           {platform.supports_screen_capture && (
             <div className="capture-options">
               {monitors.length > 0 && (
-                <label className="select-pill" title="选择目标显示器">
+                <label className="select-pill">
                   <Monitor size={15} />
                   <select
                     value={selectedMonitor ?? ""}
@@ -156,8 +194,8 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
                   >
                     {monitors.map((m, idx) => (
                       <option key={m.id} value={m.id}>
-                        屏幕 {idx + 1}: {m.width}×{m.height}
-                        {m.is_primary ? " (主屏)" : ""}
+                        {t.capture.screenLabel} {idx + 1}: {m.width}×{m.height}
+                        {m.is_primary ? ` (${t.capture.primary})` : ""}
                       </option>
                     ))}
                   </select>
@@ -170,7 +208,7 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
                   checked={hideWindowOnCapture}
                   onChange={(e) => setHideWindowOnCapture(e.target.checked)}
                 />
-                <span>截图时隐藏本窗口</span>
+                <span>{t.capture.hideWindow}</span>
               </label>
             </div>
           )}
@@ -179,9 +217,14 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
         <div className="hero-actions-row">
           {platform.supports_screen_capture && (
             <>
-              <button className="btn btn-primary btn-lg" onClick={handleRegionCapture}>
-                <Crop size={19} />
-                <span>区域框选截图 (Alt+S)</span>
+              <button
+                className="btn btn-primary btn-lg"
+                onClick={handleRegionCapture}
+              >
+                <Crop size={18} />
+                <span>
+                  {t.capture.regionBtn} ({captureShortcut})
+                </span>
               </button>
 
               <button
@@ -189,53 +232,61 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
                 disabled={busy}
                 onClick={handleFullCapture}
               >
-                <Camera size={19} />
-                <span>{busy ? "捕获中..." : "全屏快截并复制"}</span>
+                <Camera size={18} />
+                <span>{busy ? t.capture.capturing : t.capture.fullBtn}</span>
               </button>
             </>
           )}
 
-          <button className="btn btn-outline btn-lg" onClick={handlePasteFromClipboard}>
+          <button
+            className="btn btn-outline btn-lg"
+            onClick={handlePasteFromClipboard}
+          >
             <ClipboardPaste size={18} />
-            <span>粘贴剪贴板图像</span>
+            <span>{t.capture.pasteBtn}</span>
           </button>
 
           <button className="btn btn-outline btn-lg" onClick={handleImportFile}>
             <FolderOpen size={18} />
-            <span>导入图片 / 相册截图</span>
+            <span>{t.capture.importBtn}</span>
           </button>
         </div>
       </section>
 
-      {/* Main Preview & Workflow Handoff */}
       <section className="glass-card preview-stage-card">
         <div className="card-header-bar">
-          <h3>当前画幅预览</h3>
+          <h3>{t.capture.previewTitle}</h3>
           {currentImage && (
             <div className="action-btn-group">
-              <button className="btn btn-sm btn-primary" onClick={handleCopyMemory}>
-                <ClipboardCheck size={15} /> 复制到内存
+              <button
+                className="btn btn-sm btn-primary"
+                onClick={handleCopyMemory}
+              >
+                <ClipboardCheck size={15} /> {t.capture.copyMem}
               </button>
-              <button className="btn btn-sm btn-secondary" onClick={handleSaveDisk}>
-                <Download size={15} /> 存为图像文件
+              <button
+                className="btn btn-sm btn-secondary"
+                onClick={handleSaveDisk}
+              >
+                <Download size={15} /> {t.capture.saveFile}
               </button>
               <button
                 className="btn btn-sm btn-outline"
                 onClick={() => onSendToWhiteboard(currentImage)}
               >
-                <Palette size={15} /> 白板涂鸦标注
+                <Palette size={15} /> {t.capture.toBoard}
               </button>
               <button
                 className="btn btn-sm btn-outline"
                 onClick={() => onSendToOcr(currentImage)}
               >
-                <ScanText size={15} /> OCR 图转文字
+                <ScanText size={15} /> {t.capture.toOcr}
               </button>
               <button
                 className="btn btn-sm btn-outline"
                 onClick={() => onSendToAirSync(currentImage)}
               >
-                <Send size={15} /> 隔空投送
+                <Send size={15} /> {t.capture.toSync}
               </button>
             </div>
           )}
@@ -243,14 +294,19 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
 
         <div className="preview-viewport">
           {currentImage ? (
-            <img src={currentImage} alt="Captured preview" className="preview-img" />
+            <img
+              src={currentImage}
+              alt="Captured preview"
+              className="preview-img"
+            />
           ) : (
             <div className="empty-placeholder">
-              <Crop size={44} strokeWidth={1.4} />
-              <p>暂无捕获图像</p>
+              <Crop size={42} strokeWidth={1.4} />
+              <p>{t.capture.emptyTitle}</p>
               <span>
-                按下快捷键 <kbd>Alt</kbd> + <kbd>S</kbd> 框选屏幕，或直接按{" "}
-                <kbd>Ctrl</kbd> + <kbd>V</kbd> 从内存剪贴板粘贴图片
+                {platform.supports_screen_capture
+                  ? t.capture.emptyHintDesktop
+                  : t.capture.emptyHintMobile}
               </span>
             </div>
           )}
@@ -258,7 +314,9 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
 
         {history.length > 0 && (
           <div className="history-strip">
-            <span className="strip-title">最近捕获 ({history.length})</span>
+            <span className="strip-title">
+              {t.capture.recent} ({history.length})
+            </span>
             <div className="thumb-list">
               {history.map((item) => (
                 <button
@@ -266,7 +324,9 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
                   className={`thumb-card ${
                     currentImage === item.image_base64 ? "active" : ""
                   }`}
-                  onClick={() => onImageCaptured(item.image_base64, item.label)}
+                  onClick={() =>
+                    onImageCaptured(item.image_base64, item.label)
+                  }
                   title={`${item.label} · ${item.timestamp}`}
                 >
                   <img src={item.image_base64} alt={item.label} />

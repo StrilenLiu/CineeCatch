@@ -1,5 +1,13 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Camera, Palette, Radio, ScanText, Settings } from "lucide-react";
+import {
+  BookOpen,
+  Camera,
+  History,
+  Palette,
+  Radio,
+  ScanText,
+  Settings,
+} from "lucide-react";
 import type {
   AppSettings,
   CaptureCompletedEvent,
@@ -14,12 +22,15 @@ import {
   startRegionCapture,
   subscribeTauriEvent,
 } from "./services/tauriBridge";
+import { getText } from "./i18n";
 import { CaptureOverlayWindow } from "./components/CaptureOverlayWindow";
 import { CaptureHubView } from "./components/CaptureHubView";
 import { WhiteboardStudioView } from "./components/WhiteboardStudioView";
 import { OcrView } from "./components/OcrView";
 import { AirSyncView } from "./components/AirSyncView";
 import { SettingsModal } from "./components/SettingsModal";
+import { UserGuideModal } from "./components/UserGuideModal";
+import { ChangelogModal } from "./components/ChangelogModal";
 
 interface ToastItem {
   id: number;
@@ -47,10 +58,14 @@ export const App: React.FC = () => {
     capture_shortcut: "Alt+S",
     hide_main_on_capture: true,
     default_image_format: "png",
+    language: "zh",
+    theme: "dark",
     saved_room_passphrase: "",
     relay_endpoint: "mqtts://broker.emqx.io:8883",
   });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [changelogOpen, setChangelogOpen] = useState(false);
 
   const [currentCapture, setCurrentCapture] = useState<string | null>(null);
   const [captureHistory, setCaptureHistory] = useState<CaptureHistoryItem[]>([]);
@@ -61,13 +76,41 @@ export const App: React.FC = () => {
   const [stagedP2pText, setStagedP2pText] = useState("");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
+  const lang = appSettings.language || "zh";
+  const t = getText(lang);
+
+  // Keep OS window title strictly "CineeCatch v0.3.0" in both languages
+  useEffect(() => {
+    if (!isCaptureOverlay) {
+      document.title = "CineeCatch v0.3.0";
+    }
+  }, [isCaptureOverlay, lang]);
+
+  // Apply Dark / Light / System Theme onto <html data-theme="...">
+  useEffect(() => {
+    if (isCaptureOverlay) return;
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const apply = () => {
+      const resolved =
+        appSettings.theme === "system"
+          ? mq.matches
+            ? "light"
+            : "dark"
+          : appSettings.theme || "dark";
+      document.documentElement.dataset.theme = resolved;
+    };
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [appSettings.theme, isCaptureOverlay]);
+
   const showToast = useCallback(
     (message: string, kind: "success" | "error" | "info" = "info") => {
       const id = Date.now() + Math.random();
       setToasts((prev) => [...prev.slice(-3), { id, message, kind }]);
       window.setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 3400);
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, 3200);
     },
     []
   );
@@ -107,9 +150,12 @@ export const App: React.FC = () => {
     let unlistenSettings: (() => void) | null = null;
 
     subscribeTauriEvent<CaptureCompletedEvent>("capture://completed", (ev) => {
-      pushCaptureRecord(ev.image_base64, `框选截图 (${ev.width}×${ev.height})`);
+      pushCaptureRecord(ev.image_base64, `${ev.width}×${ev.height}`);
       if (ev.action === "copy") {
-        showToast("框选截图已写入系统内存剪贴板 (Ctrl+V 可直接粘贴)", "success");
+        showToast(
+          "已写入内存剪贴板 (Ctrl+V 粘贴) / Copied to clipboard",
+          "success"
+        );
       } else if (ev.action === "whiteboard") {
         setWhiteboardImage(ev.image_base64);
         setActiveTab("whiteboard");
@@ -126,7 +172,12 @@ export const App: React.FC = () => {
     }).then((fn) => (unlistenCapture = fn));
 
     subscribeTauriEvent<string>("nav://switch-tab", (tab) => {
-      if (tab === "capture" || tab === "whiteboard" || tab === "ocr" || tab === "airsync") {
+      if (
+        tab === "capture" ||
+        tab === "whiteboard" ||
+        tab === "ocr" ||
+        tab === "airsync"
+      ) {
         setActiveTab(tab);
       }
     }).then((fn) => (unlistenNav = fn));
@@ -157,26 +208,35 @@ export const App: React.FC = () => {
       }
       try {
         const dataUrl = await readImageFromClipboard();
-        pushCaptureRecord(dataUrl, "Ctrl+V 剪贴板图像");
+        pushCaptureRecord(dataUrl, "Ctrl+V");
         if (activeTab === "whiteboard") {
           setWhiteboardImage(dataUrl);
-          showToast("已将剪贴板图像载入白板底图", "success");
+          showToast(
+            lang === "zh" ? "已载入白板底图" : "Pasted onto Whiteboard",
+            "success"
+          );
         } else if (activeTab === "ocr") {
           setOcrImage(dataUrl);
           setOcrAutoTrigger((n) => n + 1);
         } else if (activeTab === "airsync") {
           setStagedP2pImage(dataUrl);
-          showToast("剪贴板图像已就绪，可一键隔空发送", "success");
+          showToast(
+            lang === "zh" ? "剪贴板图像已就绪" : "Clipboard image staged",
+            "success"
+          );
         } else {
-          showToast("已读取内存剪贴板图像", "success");
+          showToast(
+            lang === "zh" ? "已读取剪贴板图像" : "Loaded clipboard image",
+            "success"
+          );
         }
       } catch {
-        // Ignore if clipboard holds plain text instead of image
+        // Ignore plain text paste
       }
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [activeTab, isCaptureOverlay, pushCaptureRecord, showToast]);
+  }, [activeTab, isCaptureOverlay, lang, pushCaptureRecord, showToast]);
 
   if (isCaptureOverlay) {
     return <CaptureOverlayWindow />;
@@ -188,40 +248,73 @@ export const App: React.FC = () => {
     sub: string;
     Icon: React.FC<{ size?: number }>;
   }[] = [
-    { key: "capture", label: "截图快捕", sub: "截屏与内存粘贴", Icon: Camera },
-    { key: "whiteboard", label: "白板涂鸦", sub: "标注与自由画布", Icon: Palette },
-    { key: "ocr", label: "图转文字", sub: "离线与AI识别", Icon: ScanText },
-    { key: "airsync", label: "隔空快传", sub: "跨网口令/局域网", Icon: Radio },
+    {
+      key: "capture",
+      label: t.nav.capture,
+      sub: t.nav.captureSub,
+      Icon: Camera,
+    },
+    {
+      key: "whiteboard",
+      label: t.nav.whiteboard,
+      sub: t.nav.whiteboardSub,
+      Icon: Palette,
+    },
+    {
+      key: "ocr",
+      label: t.nav.ocr,
+      sub: t.nav.ocrSub,
+      Icon: ScanText,
+    },
+    {
+      key: "airsync",
+      label: t.nav.airsync,
+      sub: t.nav.airsyncSub,
+      Icon: Radio,
+    },
   ];
 
   return (
     <div className="app-shell">
-      {/* Mobile Top Header (visible on phones/tablets) */}
+      {/* Mobile Top Header */}
       <header className="mobile-top-header">
         <div className="brand-block">
-          <div className="brand-logo" style={{ width: 30, height: 30, fontSize: 15 }}>
-            捕
-          </div>
-          <div className="brand-text">
-            <h1>妙捕 CineeCatch</h1>
-          </div>
+          <h1 className="brand-wordmark">
+            Cinee<span className="brand-catch">Catch</span>
+            {lang === "zh" && <span className="brand-cn"> 妙捕</span>}
+          </h1>
         </div>
-        <button
-          className="btn btn-sm btn-outline"
-          onClick={() => setSettingsOpen(true)}
-        >
-          <Settings size={15} /> 设置
-        </button>
+        <div className="mobile-header-actions">
+          <button
+            className="btn btn-sm btn-ghost"
+            title={t.nav.userGuide}
+            onClick={() => setGuideOpen(true)}
+          >
+            <BookOpen size={15} />
+          </button>
+          <button
+            className="btn btn-sm btn-ghost"
+            title={t.nav.changelog}
+            onClick={() => setChangelogOpen(true)}
+          >
+            <History size={15} />
+          </button>
+          <button
+            className="btn btn-sm btn-outline"
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Settings size={14} /> {t.nav.settings}
+          </button>
+        </div>
       </header>
 
-      {/* Sidebar / Bottom Mobile Navigation */}
+      {/* Left Sidebar / Bottom Mobile Navigation */}
       <aside className="app-sidebar">
         <div className="brand-block">
-          <div className="brand-logo">捕</div>
-          <div className="brand-text">
-            <h1>妙捕 CineeCatch</h1>
-            <span>跨网口令 · 截图 · 白板 · OCR</span>
-          </div>
+          <h1 className="brand-wordmark">
+            Cinee<span className="brand-catch">Catch</span>
+            {lang === "zh" && <span className="brand-cn"> 妙捕</span>}
+          </h1>
         </div>
 
         <nav className="nav-menu">
@@ -231,7 +324,7 @@ export const App: React.FC = () => {
               className={`nav-item ${activeTab === key ? "active" : ""}`}
               onClick={() => setActiveTab(key)}
             >
-              <Icon size={20} />
+              <Icon size={19} />
               <div className="nav-item-text">
                 <strong>{label}</strong>
                 <span>{sub}</span>
@@ -245,19 +338,31 @@ export const App: React.FC = () => {
             <button
               className="btn btn-primary btn-block quick-shot-btn"
               onClick={() =>
-                startRegionCapture(null, appSettings.hide_main_on_capture).catch((e) =>
-                  showToast(String(e), "error")
+                startRegionCapture(null, appSettings.hide_main_on_capture).catch(
+                  (e) => showToast(String(e), "error")
                 )
               }
             >
-              <Camera size={16} /> 快速截图 ({appSettings.capture_shortcut})
+              <Camera size={15} /> {t.nav.quickShot} ({appSettings.capture_shortcut})
             </button>
           )}
+          <button
+            className="btn btn-ghost btn-block sidebar-util-btn"
+            onClick={() => setGuideOpen(true)}
+          >
+            <BookOpen size={15} /> {t.nav.userGuide}
+          </button>
+          <button
+            className="btn btn-ghost btn-block sidebar-util-btn"
+            onClick={() => setChangelogOpen(true)}
+          >
+            <History size={15} /> {t.nav.changelog}
+          </button>
           <button
             className="btn btn-outline btn-block settings-trigger-btn"
             onClick={() => setSettingsOpen(true)}
           >
-            <Settings size={16} /> 软件设置
+            <Settings size={15} /> {t.nav.settings}
           </button>
         </div>
       </aside>
@@ -266,6 +371,8 @@ export const App: React.FC = () => {
       <main className="app-main">
         {activeTab === "capture" && (
           <CaptureHubView
+            lang={lang}
+            captureShortcut={appSettings.capture_shortcut}
             platform={platform}
             currentImage={currentCapture}
             history={captureHistory}
@@ -289,6 +396,7 @@ export const App: React.FC = () => {
 
         {activeTab === "whiteboard" && (
           <WhiteboardStudioView
+            lang={lang}
             baseImage={whiteboardImage}
             onClearBaseImage={() => setWhiteboardImage(null)}
             onSetBaseImage={(img) => setWhiteboardImage(img)}
@@ -307,6 +415,7 @@ export const App: React.FC = () => {
 
         {activeTab === "ocr" && (
           <OcrView
+            lang={lang}
             sourceImage={ocrImage ?? currentCapture}
             autoRunTrigger={ocrAutoTrigger}
             onSetSourceImage={(img) => setOcrImage(img)}
@@ -320,6 +429,8 @@ export const App: React.FC = () => {
 
         {activeTab === "airsync" && (
           <AirSyncView
+            lang={lang}
+            platform={platform}
             stagedImage={stagedP2pImage}
             stagedText={stagedP2pText}
             onSetStagedImage={setStagedP2pImage}
@@ -338,7 +449,19 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {/* Global Settings Modal */}
+      {/* Modals */}
+      <UserGuideModal
+        open={guideOpen}
+        lang={lang}
+        onClose={() => setGuideOpen(false)}
+      />
+
+      <ChangelogModal
+        open={changelogOpen}
+        lang={lang}
+        onClose={() => setChangelogOpen(false)}
+      />
+
       <SettingsModal
         open={settingsOpen}
         platform={platform}
@@ -350,9 +473,9 @@ export const App: React.FC = () => {
 
       {/* Toast Stack */}
       <div className="toast-container">
-        {toasts.map((t) => (
-          <div key={t.id} className={`toast-item ${t.kind}`}>
-            {t.message}
+        {toasts.map((toast) => (
+          <div key={toast.id} className={`toast-item ${toast.kind}`}>
+            {toast.message}
           </div>
         ))}
       </div>

@@ -1,15 +1,19 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
+  Camera,
   CheckCircle2,
   ClipboardCheck,
   ClipboardPaste,
   Download,
+  ExternalLink,
   FileUp,
   FolderOpen,
   Globe,
   Image as ImageIcon,
+  Images,
   KeyRound,
   Laptop,
   Link2Off,
@@ -20,23 +24,27 @@ import {
   QrCode as QrCodeIcon,
   Radio,
   RefreshCw,
+  RotateCcw,
   ScanText,
   Send,
-  Settings,
   ShieldCheck,
   Smartphone,
   Wifi,
   X,
+  XCircle,
 } from "lucide-react";
 import type {
   CloudRoomStatus,
+  LangCode,
   LocalDeviceProfile,
   PeerDevice,
+  PlatformInfo,
   QrPortalInfo,
   TransferProgressPayload,
   TransferRecord,
 } from "../types";
 import {
+  cancelActiveTransfer,
   cloudGetStatus,
   cloudJoinRoom,
   cloudLeaveRoom,
@@ -44,22 +52,26 @@ import {
   cloudSendFile,
   copyImageToClipboard,
   copyTextToClipboard,
+  openFileFolder,
+  openReceivedFile,
   p2pAddManualPeer,
   p2pGetQrPortal,
   p2pGetStatus,
   p2pSendClipboard,
   p2pSendFile,
   p2pShareToPortal,
-  p2pUpdateSettings,
-  pickDirectoryDialog,
   pickFilesForTransfer,
   readImageFromClipboard,
   readTextFromClipboard,
   saveImageWithDialog,
+  stageBrowserFilesToTemp,
   subscribeTauriEvent,
 } from "../services/tauriBridge";
+import { getText } from "../i18n";
 
 interface AirSyncViewProps {
+  lang: LangCode;
+  platform: PlatformInfo;
   stagedImage: string | null;
   stagedText: string;
   onSetStagedImage: (dataUrl: string | null) => void;
@@ -69,14 +81,28 @@ interface AirSyncViewProps {
   onToast: (msg: string, kind?: "success" | "error" | "info") => void;
 }
 
+type RetryJob =
+  | { kind: "files"; filePaths: string[]; errorMsg: string }
+  | { kind: "image"; imageBase64: string; errorMsg: string }
+  | { kind: "text"; text: string; errorMsg: string };
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes < 1024 * 1024 * 1024)
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+function formatSpeed(bps?: number): string {
+  if (!bps || bps <= 0) return "";
+  if (bps < 1024 * 1024) return `${(bps / 1024).toFixed(0)} KB/s`;
+  return `${(bps / (1024 * 1024)).toFixed(2)} MB/s`;
+}
+
 export const AirSyncView: React.FC<AirSyncViewProps> = ({
+  lang,
+  platform,
   stagedImage,
   stagedText,
   onSetStagedImage,
@@ -85,13 +111,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   onOpenImageInOcr,
   onToast,
 }) => {
+  const t = getText(lang);
+
   const [profile, setProfile] = useState<LocalDeviceProfile | null>(null);
   const [peers, setPeers] = useState<PeerDevice[]>([]);
   const [history, setHistory] = useState<TransferRecord[]>([]);
   const [selectedLanIds, setSelectedLanIds] = useState<string[]>([]);
   const [selectedCloudIds, setSelectedCloudIds] = useState<string[]>([]);
 
-  // Cross-network encrypted room state
   const [cloudStatus, setCloudStatus] = useState<CloudRoomStatus>({
     connected: false,
     connecting: false,
@@ -105,23 +132,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   const [peerPinInput, setPeerPinInput] = useState("");
   const [manualAddr, setManualAddr] = useState("");
-  const [showSettings, setShowSettings] = useState(false);
 
-  // QR Portal modal state
   const [showQrModal, setShowQrModal] = useState(false);
   const [qrPortal, setQrPortal] = useState<QrPortalInfo | null>(null);
 
-  // Editable node settings form
-  const [editName, setEditName] = useState("");
-  const [editPin, setEditPin] = useState("");
-  const [editSaveDir, setEditSaveDir] = useState("");
-  const [editAutoApply, setEditAutoApply] = useState(true);
-  const [editAutoSync, setEditAutoSync] = useState(false);
-
-  const [activeProgress, setActiveProgress] = useState<TransferProgressPayload | null>(
-    null
-  );
+  const [activeProgress, setActiveProgress] =
+    useState<TransferProgressPayload | null>(null);
+  const [retryJob, setRetryJob] = useState<RetryJob | null>(null);
   const [sending, setSending] = useState(false);
+
+  // Mobile hidden file/photo/camera inputs
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const refreshStatus = async () => {
     try {
@@ -136,7 +159,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       }
 
       setSelectedLanIds((prev) => {
-        const valid = prev.filter((id) => pList.some((p) => p.device_id === id));
+        const valid = prev.filter((id) =>
+          pList.some((p) => p.device_id === id)
+        );
         if (valid.length === 0 && pList.length > 0 && cStat.peers.length === 0) {
           return [pList[0].device_id];
         }
@@ -173,7 +198,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     subscribeTauriEvent<CloudRoomStatus>("cloud://status", (st) => {
       setCloudStatus(st);
       setSelectedCloudIds((prev) => {
-        const valid = prev.filter((id) => st.peers.some((p) => p.device_id === id));
+        const valid = prev.filter((id) =>
+          st.peers.some((p) => p.device_id === id)
+        );
         if (valid.length === 0 && st.peers.length > 0) {
           return st.peers.map((p) => p.device_id);
         }
@@ -182,24 +209,29 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     }).then((fn) => (unlistenCloud = fn));
 
     subscribeTauriEvent<TransferRecord>("p2p://transfer", (rec) => {
-      setHistory((prev) => [rec, ...prev.filter((r) => r.id !== rec.id)].slice(0, 50));
+      setHistory((prev) =>
+        [rec, ...prev.filter((r) => r.id !== rec.id)].slice(0, 50)
+      );
       if (rec.direction === "incoming") {
         onToast(
-          `收到来自「${rec.peer_name}」的${
-            rec.kind === "file"
-              ? "文件"
-              : rec.kind === "image"
-              ? "隔空图像"
-              : "剪贴板文本"
-          }：${rec.summary}`,
+          lang === "zh"
+            ? `收到「${rec.peer_name}」：${rec.summary}`
+            : `Received from ${rec.peer_name}: ${rec.summary}`,
           "success"
         );
       }
-      setTimeout(() => setActiveProgress(null), 1200);
+      setTimeout(() => setActiveProgress(null), 900);
     }).then((fn) => (unlistenTransfer = fn));
 
     subscribeTauriEvent<TransferProgressPayload>("p2p://progress", (prog) => {
-      setActiveProgress(prog);
+      if (prog.status === "cancelled" || prog.status === "error") {
+        setTimeout(() => setActiveProgress(null), 1000);
+      } else if (prog.status === "completed" || prog.percent >= 100) {
+        setActiveProgress(prog);
+        setTimeout(() => setActiveProgress(null), 900);
+      } else {
+        setActiveProgress(prog);
+      }
     }).then((fn) => (unlistenProgress = fn));
 
     return () => {
@@ -212,19 +244,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    if (profile && !showSettings) {
-      setEditName(profile.device_name);
-      setEditPin(profile.pin_code);
-      setEditSaveDir(profile.save_dir);
-      setEditAutoApply(profile.auto_apply_clipboard);
-      setEditAutoSync(profile.auto_sync_clipboard);
-    }
-  }, [profile, showSettings]);
-
   const handleJoinCloudRoom = async () => {
     if (roomInput.trim().length < 4) {
-      onToast("请输入至少 4 位自定义加密配对口令（如 desk-8866）", "info");
+      onToast(
+        lang === "zh"
+          ? "请输入至少 4 位配对口令（如 StrilenStyle）"
+          : "Passphrase must be at least 4 characters",
+        "info"
+      );
       return;
     }
     setJoiningRoom(true);
@@ -232,7 +259,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       const st = await cloudJoinRoom(roomInput.trim());
       setCloudStatus(st);
       onToast(
-        "正在接入 AES-256 跨网加密口令房间，另一台设备输入相同口令即可自动配对！",
+        lang === "zh"
+          ? "已接入跨网加密口令频道，另一端输入相同口令即可自动配对！"
+          : "Joining AES-256 encrypted room...",
         "success"
       );
     } catch (err) {
@@ -247,7 +276,24 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       const st = await cloudLeaveRoom();
       setCloudStatus(st);
       setSelectedCloudIds([]);
-      onToast("已退出跨网加密口令房间", "info");
+      onToast(
+        lang === "zh" ? "已断开跨网口令连接" : "Disconnected from room",
+        "info"
+      );
+    } catch (err) {
+      onToast(String(err), "error");
+    }
+  };
+
+  const handleCancelCurrentTransfer = async () => {
+    if (!activeProgress) return;
+    try {
+      await cancelActiveTransfer(activeProgress.transfer_id);
+      setActiveProgress(null);
+      onToast(
+        lang === "zh" ? "已取消当前文件传输" : "Transfer cancelled",
+        "info"
+      );
     } catch (err) {
       onToast(String(err), "error");
     }
@@ -268,18 +314,29 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       if (kind === "text") {
         const text = stagedText.trim() || (await readTextFromClipboard());
         await p2pShareToPortal({ kind: "text", text });
-        onToast("文本已发布到手机扫码页，手机点击即可复制", "success");
+        onToast(
+          lang === "zh" ? "文本已共享至扫码页" : "Shared text to QR web page",
+          "success"
+        );
       } else if (kind === "image") {
         const img = stagedImage || (await readImageFromClipboard());
         await p2pShareToPortal({ kind: "image", imageBase64: img });
-        onToast("高清图像已发布到手机扫码页，手机可长按存相册或下载", "success");
+        onToast(
+          lang === "zh" ? "图像已共享至扫码页" : "Shared image to QR web page",
+          "success"
+        );
       } else {
         const files = await pickFilesForTransfer();
         if (files.length === 0) return;
         for (const fp of files) {
           await p2pShareToPortal({ kind: "file", filePath: fp });
         }
-        onToast(`已共享 ${files.length} 个文件至手机扫码页，手机点下载即传`, "success");
+        onToast(
+          lang === "zh"
+            ? `已共享 ${files.length} 个文件至扫码页`
+            : `Shared ${files.length} files to QR page`,
+          "success"
+        );
       }
     } catch (err) {
       onToast(String(err), "error");
@@ -298,23 +355,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     );
   };
 
-  const handleSaveSettings = async () => {
-    try {
-      const updated = await p2pUpdateSettings({
-        deviceName: editName,
-        pinCode: editPin,
-        autoApplyClipboard: editAutoApply,
-        autoSyncClipboard: editAutoSync,
-        saveDir: editSaveDir,
-      });
-      setProfile(updated);
-      setShowSettings(false);
-      onToast("已保存本机节点设置", "success");
-    } catch (err) {
-      onToast(String(err), "error");
-    }
-  };
-
   const handleAddManualPeer = async () => {
     if (!manualAddr.trim()) return;
     try {
@@ -324,22 +364,32 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       setSelectedLanIds((prev) =>
         prev.includes(added.device_id) ? prev : [...prev, added.device_id]
       );
-      onToast(`成功连接局域网设备：${added.device_name}`, "success");
+      onToast(
+        lang === "zh"
+          ? `已连接设备：${added.device_name}`
+          : `Connected to ${added.device_name}`,
+        "success"
+      );
     } catch (err) {
       onToast(String(err), "error");
     }
   };
 
-  const handleSendText = async (useSystemClipboard = false) => {
+  const executeSendText = async (text: string) => {
     setSending(true);
+    setRetryJob(null);
     try {
-      const text = useSystemClipboard ? await readTextFromClipboard() : stagedText;
       if (!text.trim()) {
-        onToast("待发送的文本内容为空", "info");
+        onToast(
+          lang === "zh" ? "发送内容为空" : "Text is empty",
+          "info"
+        );
         return;
       }
 
-      const lanTargets = peers.filter((p) => selectedLanIds.includes(p.device_id));
+      const lanTargets = peers.filter((p) =>
+        selectedLanIds.includes(p.device_id)
+      );
       const cloudTargets = cloudStatus.peers.filter((cp) =>
         selectedCloudIds.includes(cp.device_id)
       );
@@ -370,12 +420,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             sentCount++;
           }
         } else if (lanTargets.length === 0) {
-          // Broadcast to room if connected even if peer list hasn't refreshed yet
           await cloudSendClipboard({
             kind: "text",
             text,
             targetId: null,
-            targetLabel: "口令房间全部设备",
+            targetLabel: lang === "zh" ? "口令房间设备" : "Room Peers",
           });
           sentCount++;
         }
@@ -383,27 +432,47 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
       if (sentCount === 0) {
         await p2pShareToPortal({ kind: "text", text });
-        onToast("请先加入「跨网加密口令房间」或连接局域网设备（已暂存至扫码页）", "info");
+        onToast(
+          lang === "zh"
+            ? "请先连接口令或局域网设备（已暂存至扫码页）"
+            : "Connect a peer first (staged to QR page)",
+          "info"
+        );
       } else {
-        onToast(`已将文本加密同步至目标设备`, "success");
+        onToast(
+          lang === "zh"
+            ? "文本已加密同步至目标设备"
+            : "Text synced to target devices",
+          "success"
+        );
       }
     } catch (err) {
-      onToast(String(err), "error");
+      const msg = String(err);
+      setRetryJob({ kind: "text", text, errorMsg: msg });
+      onToast(msg, "error");
     } finally {
       setSending(false);
     }
   };
 
-  const handleSendImage = async (fromClipboard = false) => {
-    setSending(true);
+  const handleSendText = async (useSystemClipboard = false) => {
     try {
-      const img = fromClipboard ? await readImageFromClipboard() : stagedImage;
-      if (!img) {
-        onToast("没有可发送的内存图像，请先截图或粘贴图片", "info");
-        return;
-      }
+      const text = useSystemClipboard
+        ? await readTextFromClipboard()
+        : stagedText;
+      await executeSendText(text);
+    } catch (err) {
+      onToast(String(err), "error");
+    }
+  };
 
-      const lanTargets = peers.filter((p) => selectedLanIds.includes(p.device_id));
+  const executeSendImage = async (img: string) => {
+    setSending(true);
+    setRetryJob(null);
+    try {
+      const lanTargets = peers.filter((p) =>
+        selectedLanIds.includes(p.device_id)
+      );
       const cloudTargets = cloudStatus.peers.filter((cp) =>
         selectedCloudIds.includes(cp.device_id)
       );
@@ -438,7 +507,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             kind: "image",
             imageBase64: img,
             targetId: null,
-            targetLabel: "口令房间全部设备",
+            targetLabel: lang === "zh" ? "口令房间设备" : "Room Peers",
           });
           sentCount++;
         }
@@ -446,32 +515,70 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
       if (sentCount === 0) {
         await p2pShareToPortal({ kind: "image", imageBase64: img });
-        onToast("请先加入「跨网加密口令房间」或连接局域网设备（已暂存至扫码页）", "info");
+        onToast(
+          lang === "zh"
+            ? "请先连接口令或局域网设备（已暂存至扫码页）"
+            : "Connect a peer first (staged to QR page)",
+          "info"
+        );
       } else {
-        onToast("已将图像加密推送至目标设备的剪贴板", "success");
+        onToast(
+          lang === "zh"
+            ? "图像已推送至对方系统剪贴板"
+            : "Image sent to peer clipboard",
+          "success"
+        );
       }
     } catch (err) {
-      onToast(String(err), "error");
+      const msg = String(err);
+      setRetryJob({ kind: "image", imageBase64: img, errorMsg: msg });
+      onToast(msg, "error");
     } finally {
       setSending(false);
-      setTimeout(() => setActiveProgress(null), 1200);
     }
   };
 
-  const handleSendFiles = async () => {
-    const files = await pickFilesForTransfer();
+  const handleSendImage = async (fromClipboard = false) => {
+    try {
+      const img = fromClipboard
+        ? await readImageFromClipboard()
+        : stagedImage;
+      if (!img) {
+        onToast(
+          lang === "zh"
+            ? "没有可发送的图像，请先截图或粘贴图片"
+            : "No image in clipboard",
+          "info"
+        );
+        return;
+      }
+      await executeSendImage(img);
+    } catch (err) {
+      onToast(String(err), "error");
+    }
+  };
+
+  const executeSendFilePaths = async (files: string[]) => {
     if (files.length === 0) return;
 
-    const lanTargets = peers.filter((p) => selectedLanIds.includes(p.device_id));
+    const lanTargets = peers.filter((p) =>
+      selectedLanIds.includes(p.device_id)
+    );
     const cloudTargets = cloudStatus.peers.filter((cp) =>
       selectedCloudIds.includes(cp.device_id)
     );
 
     setSending(true);
+    setRetryJob(null);
+    let currentIdx = 0;
+
     try {
       let sentAny = false;
 
-      for (const filePath of files) {
+      for (let i = 0; i < files.length; i++) {
+        currentIdx = i;
+        const filePath = files[i];
+
         for (const peer of lanTargets) {
           await p2pSendFile({
             ip: peer.ip,
@@ -497,7 +604,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             await cloudSendFile({
               filePath,
               targetId: null,
-              targetLabel: "口令房间全部设备",
+              targetLabel: lang === "zh" ? "口令房间设备" : "Room Peers",
             });
             sentAny = true;
           }
@@ -508,15 +615,66 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         for (const fp of files) {
           await p2pShareToPortal({ kind: "file", filePath: fp });
         }
-        onToast("尚未连接设备，文件已挂载到「手机扫码互联页」", "info");
+        onToast(
+          lang === "zh"
+            ? "尚未连接设备，文件已挂载至扫码页"
+            : "No peers connected; staged to QR page",
+          "info"
+        );
       } else {
-        onToast(`已完成 ${files.length} 个文件的加密传输`, "success");
+        onToast(
+          lang === "zh"
+            ? `已完成 ${files.length} 个文件的传输`
+            : `Sent ${files.length} file(s) successfully`,
+          "success"
+        );
       }
     } catch (err) {
-      onToast(String(err), "error");
+      const msg = String(err);
+      const remaining = files.slice(currentIdx);
+      setRetryJob({
+        kind: "files",
+        filePaths: remaining.length > 0 ? remaining : files,
+        errorMsg: msg,
+      });
+      onToast(msg, "error");
     } finally {
       setSending(false);
-      setTimeout(() => setActiveProgress(null), 1500);
+      setTimeout(() => setActiveProgress(null), 900);
+    }
+  };
+
+  const handleDesktopPickAndSendFiles = async () => {
+    const files = await pickFilesForTransfer();
+    if (files.length === 0) return;
+    await executeSendFilePaths(files);
+  };
+
+  const handleMobileFilesChosen = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+    try {
+      setSending(true);
+      const stagedPaths = await stageBrowserFilesToTemp(fileList);
+      e.target.value = "";
+      await executeSendFilePaths(stagedPaths);
+    } catch (err) {
+      e.target.value = "";
+      setSending(false);
+      onToast(String(err), "error");
+    }
+  };
+
+  const handleRetryFailedJob = async () => {
+    if (!retryJob) return;
+    if (retryJob.kind === "files") {
+      await executeSendFilePaths(retryJob.filePaths);
+    } else if (retryJob.kind === "image") {
+      await executeSendImage(retryJob.imageBase64);
+    } else {
+      await executeSendText(retryJob.text);
     }
   };
 
@@ -524,37 +682,65 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   return (
     <div className="airsync-layout">
-      {/* NEW v0.2.0 Hero Card: Cross-Network Encrypted Passphrase Room */}
+      {/* Hidden inputs for iOS / Android Photo Album (multi), Camera & Files */}
+      <input
+        ref={photoInputRef}
+        type="file"
+        accept="image/*,video/*"
+        multiple
+        style={{ display: "none" }}
+        onChange={handleMobileFilesChosen}
+      />
+      <input
+        ref={cameraInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        style={{ display: "none" }}
+        onChange={handleMobileFilesChosen}
+      />
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        style={{ display: "none" }}
+        onChange={handleMobileFilesChosen}
+      />
+
+      {/* Cross-Network Encrypted Passphrase Room Banner */}
       <section className="glass-card cloud-room-banner">
         <div className="cloud-room-left">
           <div
             className={`cloud-icon-badge ${
-              cloudStatus.connected ? "online" : cloudStatus.connecting ? "wait" : ""
+              cloudStatus.connected
+                ? "online"
+                : cloudStatus.connecting
+                ? "wait"
+                : ""
             }`}
           >
             {cloudStatus.connecting ? (
-              <Loader2 size={21} className="spin" />
+              <Loader2 size={20} className="spin" />
             ) : (
-              <ShieldCheck size={22} />
+              <ShieldCheck size={21} />
             )}
           </div>
-          <div>
+          <div className="cloud-room-text">
             <div className="cloud-title-row">
-              <h2>跨网加密口令互联</h2>
+              <h2>{t.sync.roomTitle}</h2>
               {cloudStatus.connected ? (
                 <span className="status-pill online">
-                  🟢 已加密连通 · 在线伙伴 {cloudStatus.peers.length} 台
+                  ● {t.sync.connectedBadge} {cloudStatus.peers.length}
                 </span>
               ) : cloudStatus.connecting ? (
-                <span className="status-pill wait">正在连接加密节点...</span>
+                <span className="status-pill wait">
+                  {t.sync.connectingBadge}
+                </span>
               ) : (
-                <span className="status-pill">未开启</span>
+                <span className="status-pill">{t.sync.disconnectedBadge}</span>
               )}
             </div>
-            <p className="muted-text">
-              电脑插公司网线、iPhone 连隔离 Wi-Fi 或 5G 流量均可秒通！两端输入相同的自定义口令即自动建立{" "}
-              <strong>AES-256-GCM 端到端加密</strong>专属频道。
-            </p>
+            <p className="muted-text">{t.sync.roomDesc}</p>
           </div>
         </div>
 
@@ -563,7 +749,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             <KeyRound size={15} className="key-icon" />
             <input
               type="text"
-              placeholder="输入配对口令 (如 strilen-8866)"
+              placeholder={t.sync.roomPlaceholder}
               value={roomInput}
               onChange={(e) => setRoomInput(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleJoinCloudRoom()}
@@ -577,10 +763,13 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 disabled={joiningRoom}
                 onClick={handleJoinCloudRoom}
               >
-                切换口令
+                {t.sync.switchBtn}
               </button>
-              <button className="btn btn-sm btn-outline" onClick={handleLeaveCloudRoom}>
-                <Link2Off size={14} /> 断开
+              <button
+                className="btn btn-sm btn-outline"
+                onClick={handleLeaveCloudRoom}
+              >
+                <Link2Off size={14} /> {t.sync.leaveBtn}
               </button>
             </>
           ) : (
@@ -589,120 +778,60 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               disabled={joiningRoom}
               onClick={handleJoinCloudRoom}
             >
-              <Globe size={15} /> 连接口令房间
+              <Globe size={15} /> {t.sync.joinBtn}
             </button>
           )}
         </div>
       </section>
 
-      {/* Local LAN Status & Extra Tools Bar */}
+      {/* Compact Local Device & QR Bar */}
       <section className="glass-card device-banner-card compact-bar">
         <div className="device-identity">
-          <Radio size={17} className="accent-icon" />
+          <Radio size={16} className="accent-icon" />
           <span className="compact-node-info">
-            本机：<strong>{profile?.device_name || "--"}</strong> · 物理局域网地址：
-            <code>{profile ? `${profile.local_ip}:${profile.http_port}` : "--"}</code>
-            {profile?.pin_code && (
-              <span className="pin-badge">
-                <Lock size={11} /> PIN 保护
+            {t.sync.localLabel}: <strong>{profile?.device_name || "--"}</strong>{" "}
+            · {t.sync.lanIpLabel}:{" "}
+            <code>
+              {profile ? `${profile.local_ip}:${profile.http_port}` : "--"}
+            </code>
+            {profile?.auto_sync_clipboard && (
+              <span className="autosync-pill">
+                <CheckCircle2 size={12} /> {t.sync.autoSyncBadge}
               </span>
             )}
           </span>
         </div>
 
         <div className="action-btn-group">
-          <button className="btn btn-sm btn-outline" onClick={openQrPortalModal}>
-            <QrCodeIcon size={14} /> 同Wi-Fi扫码免装页
-          </button>
+          {!platform.is_mobile && (
+            <button
+              className="btn btn-sm btn-outline"
+              onClick={openQrPortalModal}
+            >
+              <QrCodeIcon size={14} /> {t.sync.qrBtn}
+            </button>
+          )}
           <button className="btn btn-sm btn-outline" onClick={refreshStatus}>
-            <RefreshCw size={14} /> 刷新
-          </button>
-          <button
-            className={`btn btn-sm ${showSettings ? "btn-primary" : "btn-ghost"}`}
-            onClick={() => setShowSettings((s) => !s)}
-          >
-            <Settings size={14} /> 节点高级参数
+            <RefreshCw size={14} /> {t.sync.refreshBtn}
           </button>
         </div>
-
-        {showSettings && (
-          <div className="p2p-settings-drawer">
-            <div className="form-row-2col">
-              <label>
-                <span>本机显示名称</span>
-                <input
-                  type="text"
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                />
-              </label>
-              <label>
-                <span>局域网 PIN 验证 (仅对同网段直连生效，跨网由口令加密保护)</span>
-                <input
-                  type="text"
-                  placeholder="留空免密"
-                  value={editPin}
-                  onChange={(e) => setEditPin(e.target.value)}
-                />
-              </label>
-            </div>
-
-            <label>
-              <span>文件默认接收目录</span>
-              <div className="input-with-btn">
-                <input
-                  type="text"
-                  value={editSaveDir}
-                  onChange={(e) => setEditSaveDir(e.target.value)}
-                />
-                <button
-                  className="btn btn-sm btn-outline"
-                  onClick={async () => {
-                    const dir = await pickDirectoryDialog();
-                    if (dir) setEditSaveDir(dir);
-                  }}
-                >
-                  <FolderOpen size={14} /> 浏览
-                </button>
-              </div>
-            </label>
-
-            <div className="toggle-group-row">
-              <label className="checkbox-pill">
-                <input
-                  type="checkbox"
-                  checked={editAutoApply}
-                  onChange={(e) => setEditAutoApply(e.target.checked)}
-                />
-                <span>收到隔空文本/图像时自动写入本机内存剪贴板</span>
-              </label>
-
-              <label className="checkbox-pill">
-                <input
-                  type="checkbox"
-                  checked={editAutoSync}
-                  onChange={(e) => setEditAutoSync(e.target.checked)}
-                />
-                <span>后台自动同步复制文本至局域网设备</span>
-              </label>
-
-              <button className="btn btn-sm btn-primary" onClick={handleSaveSettings}>
-                <CheckCircle2 size={14} /> 保存
-              </button>
-            </div>
-          </div>
-        )}
       </section>
 
-      {/* QR Code Phone Connect Modal */}
+      {/* QR Code Modal (Desktop) */}
       {showQrModal && qrPortal && (
         <div className="modal-backdrop" onClick={() => setShowQrModal(false)}>
-          <div className="glass-card qr-modal-card" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="glass-card qr-modal-card"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="card-header-bar">
               <h3>
-                <Smartphone size={18} className="accent-icon" /> 同 Wi-Fi 手机扫码免装互联
+                <Smartphone size={18} className="accent-icon" /> {t.sync.qrBtn}
               </h3>
-              <button className="btn btn-sm btn-ghost" onClick={() => setShowQrModal(false)}>
+              <button
+                className="btn btn-sm btn-ghost"
+                onClick={() => setShowQrModal(false)}
+              >
                 <X size={16} />
               </button>
             </div>
@@ -714,7 +843,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               />
               <div className="qr-instructions">
                 <p>
-                  注：扫码网页端需手机与电脑处于<strong>互通的同一局域网</strong>；若你在公司使用隔离网线+隔离Wi-Fi，请直接使用上方<strong>「跨网加密口令互联」</strong>。
+                  {lang === "zh"
+                    ? "同一互通 Wi-Fi 下手机相机扫码即可免安装收发；跨网段请直接使用上方「跨网加密口令互联」。"
+                    : "Scan with your phone on the same Wi-Fi to transfer without an app, or use the Cross-Network Passphrase Room above across different networks."}
                 </p>
                 <div className="qr-url-pill">
                   <code>{qrPortal.url}</code>
@@ -722,10 +853,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     className="btn btn-sm btn-outline"
                     onClick={async () => {
                       await copyTextToClipboard(qrPortal.url);
-                      onToast("已复制手机访问链接", "info");
+                      onToast("URL copied", "info");
                     }}
                   >
-                    复制地址
+                    {t.sync.copy}
                   </button>
                 </div>
 
@@ -734,19 +865,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     className="btn btn-sm btn-secondary"
                     onClick={() => handleShareToPhonePortal("text")}
                   >
-                    <ClipboardPaste size={14} /> 推剪贴板文字
+                    <ClipboardPaste size={14} /> Text
                   </button>
                   <button
                     className="btn btn-sm btn-secondary"
                     onClick={() => handleShareToPhonePortal("image")}
                   >
-                    <ImageIcon size={14} /> 推截图到手机页
+                    <ImageIcon size={14} /> Image
                   </button>
                   <button
                     className="btn btn-sm btn-primary"
                     onClick={() => handleShareToPhonePortal("file")}
                   >
-                    <FileUp size={14} /> 选电脑文件供下载
+                    <FileUp size={14} /> File
                   </button>
                 </div>
               </div>
@@ -755,19 +886,36 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         </div>
       )}
 
-      {/* Live File Streaming Progress Bar */}
+      {/* Live File Streaming Progress Bar with Speed + Cancel */}
       {activeProgress && (
         <div className="glass-card transfer-progress-banner">
           <div className="prog-info">
-            <span>
-              {activeProgress.direction === "outgoing" ? "正在发送" : "正在接收"}：
-              <strong>{activeProgress.file_name}</strong>
+            <span className="prog-filename">
+              {activeProgress.direction === "outgoing"
+                ? t.sync.sendingProg
+                : t.sync.receivingProg}
+              : <strong>{activeProgress.file_name}</strong>
             </span>
-            <span>
-              {formatBytes(activeProgress.transferred_bytes)} /{" "}
-              {formatBytes(activeProgress.total_bytes)} (
-              {activeProgress.percent.toFixed(1)}%)
-            </span>
+            <div className="prog-metrics">
+              {formatSpeed(activeProgress.speed_bps) && (
+                <span className="speed-pill">
+                  {formatSpeed(activeProgress.speed_bps)}
+                </span>
+              )}
+              <span>
+                {formatBytes(activeProgress.transferred_bytes)} /{" "}
+                {formatBytes(activeProgress.total_bytes)} (
+                {activeProgress.percent.toFixed(1)}%)
+              </span>
+              {activeProgress.direction === "outgoing" && (
+                <button
+                  className="btn btn-sm btn-danger-outline"
+                  onClick={handleCancelCurrentTransfer}
+                >
+                  <XCircle size={13} /> {t.sync.cancelBtn}
+                </button>
+              )}
+            </div>
           </div>
           <div className="prog-track">
             <div
@@ -778,51 +926,83 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         </div>
       )}
 
+      {/* Retry Banner when transfer was interrupted or cancelled */}
+      {retryJob && !activeProgress && (
+        <div className="glass-card retry-banner">
+          <div className="retry-info">
+            <AlertTriangle size={16} className="warn-icon" />
+            <span>
+              <strong>{t.sync.failed}:</strong> {retryJob.errorMsg}
+            </span>
+          </div>
+          <div className="action-btn-group">
+            <button
+              className="btn btn-sm btn-primary"
+              disabled={sending}
+              onClick={handleRetryFailedJob}
+            >
+              <RotateCcw size={14} /> {t.sync.retryBtn}
+            </button>
+            <button
+              className="btn btn-sm btn-ghost"
+              onClick={() => setRetryJob(null)}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="airsync-columns">
-        {/* Left: Unified Cloud Room Peers + LAN Peers */}
+        {/* Left: Connected Cloud + LAN Peers */}
         <section className="glass-card peers-card">
           <div className="card-header-bar">
             <h3>
-              <Wifi size={17} className="accent-icon" /> 已发现目标设备 ({totalOnlineCount})
+              <Wifi size={17} className="accent-icon" /> {t.sync.peersTitle} (
+              {totalOnlineCount})
             </h3>
           </div>
 
           <div className="peer-list">
             {totalOnlineCount === 0 ? (
               <div className="empty-peers">
-                <p>暂无已配对在线设备</p>
-                <span>
-                  👉 <strong>跨网隔离环境</strong>：请在顶部与你的 iPhone 输入相同配对口令并点击「连接口令房间」，1 秒即自动出现！
-                </span>
+                <p>{t.sync.noPeersTitle}</p>
+                <span>{t.sync.noPeersHint}</span>
               </div>
             ) : (
               <>
-                {/* 1. Cross-network Encrypted Peers */}
                 {cloudStatus.peers.map((cp) => {
                   const isSelected = selectedCloudIds.includes(cp.device_id);
                   const isMobile = cp.os === "android" || cp.os === "ios";
                   return (
                     <div
                       key={`cloud-${cp.device_id}`}
-                      className={`peer-item cloud-peer ${isSelected ? "selected" : ""}`}
+                      className={`peer-item cloud-peer ${
+                        isSelected ? "selected" : ""
+                      }`}
                       onClick={() => toggleCloudPeer(cp.device_id)}
                     >
                       <div className="peer-icon cloud">
-                        {isMobile ? <Smartphone size={20} /> : <Laptop size={20} />}
+                        {isMobile ? (
+                          <Smartphone size={19} />
+                        ) : (
+                          <Laptop size={19} />
+                        )}
                       </div>
                       <div className="peer-meta">
                         <div className="peer-title">
                           <strong>{cp.device_name}</strong>
-                          <span className="net-tag cloud">🌐 跨网加密</span>
+                          <span className="net-tag cloud">
+                            {t.sync.cloudTag}
+                          </span>
                         </div>
-                        <span>AES-256 口令直通 · {cp.os.toUpperCase()}</span>
+                        <span>AES-256 · {cp.os.toUpperCase()}</span>
                       </div>
                       <input type="checkbox" checked={isSelected} readOnly />
                     </div>
                   );
                 })}
 
-                {/* 2. Local LAN Peers */}
                 {peers.map((peer) => {
                   const isSelected = selectedLanIds.includes(peer.device_id);
                   const isMobile = peer.os === "android" || peer.os === "ios";
@@ -833,13 +1013,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       onClick={() => toggleLanPeer(peer.device_id)}
                     >
                       <div className="peer-icon">
-                        {isMobile ? <Smartphone size={20} /> : <Laptop size={20} />}
+                        {isMobile ? (
+                          <Smartphone size={19} />
+                        ) : (
+                          <Laptop size={19} />
+                        )}
                       </div>
                       <div className="peer-meta">
                         <div className="peer-title">
                           <strong>{peer.device_name}</strong>
-                          <span className="net-tag lan">📶 局域网</span>
-                          {peer.pin_required && <Lock size={13} className="warn-icon" />}
+                          <span className="net-tag lan">{t.sync.lanTag}</span>
+                          {peer.pin_required && (
+                            <Lock size={12} className="warn-icon" />
+                          )}
                         </div>
                         <span>
                           {peer.ip}:{peer.http_port} · {peer.os.toUpperCase()}
@@ -856,13 +1042,16 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           <div className="manual-connect-box">
             <input
               type="text"
-              placeholder="同网段手动直连 IP(:端口)"
+              placeholder={t.sync.manualPlaceholder}
               value={manualAddr}
               onChange={(e) => setManualAddr(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleAddManualPeer()}
             />
-            <button className="btn btn-sm btn-secondary" onClick={handleAddManualPeer}>
-              <Plus size={15} /> 直连
+            <button
+              className="btn btn-sm btn-secondary"
+              onClick={handleAddManualPeer}
+            >
+              <Plus size={14} /> {t.sync.connectBtn}
             </button>
           </div>
 
@@ -871,7 +1060,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <Lock size={14} />
               <input
                 type="password"
-                placeholder="输入局域网设备验证 PIN 码"
+                placeholder="LAN PIN"
                 value={peerPinInput}
                 onChange={(e) => setPeerPinInput(e.target.value)}
               />
@@ -879,9 +1068,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           )}
         </section>
 
-        {/* Right: Quick Clipboard & File Beam Actions + History */}
+        {/* Right: Workbench & Transfer History */}
         <section className="glass-card beam-composer-card">
-          <h3>隔空投送工作台</h3>
+          <div className="card-header-bar" style={{ marginBottom: 4 }}>
+            <h3>{t.sync.workbenchTitle}</h3>
+          </div>
 
           {/* Quick Actions Row */}
           <div className="quick-beam-grid">
@@ -890,9 +1081,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               disabled={sending}
               onClick={() => handleSendText(true)}
             >
-              <ClipboardPaste size={22} />
-              <strong>推送本机剪贴板文本</strong>
-              <span>一键加密同步当前复制的文字</span>
+              <ClipboardPaste size={20} />
+              <strong>{t.sync.pushTextTitle}</strong>
+              <span>{t.sync.pushTextSub}</span>
             </button>
 
             <button
@@ -900,51 +1091,85 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               disabled={sending}
               onClick={() => handleSendImage(true)}
             >
-              <ImageIcon size={22} />
-              <strong>推送剪贴板内存图</strong>
-              <span>隔空复制粘贴截图位图</span>
+              <ImageIcon size={20} />
+              <strong>{t.sync.pushImgTitle}</strong>
+              <span>{t.sync.pushImgSub}</span>
             </button>
 
-            <button
-              className="beam-tile accent"
-              disabled={sending}
-              onClick={handleSendFiles}
-            >
-              <FileUp size={22} />
-              <strong>发送照片 / 文档 / 文件</strong>
-              <span>支持跨网口令加密传文件与同网满速直传</span>
-            </button>
+            {!platform.is_mobile ? (
+              <button
+                className="beam-tile accent"
+                disabled={sending}
+                onClick={handleDesktopPickAndSendFiles}
+              >
+                <FileUp size={20} />
+                <strong>{t.sync.sendFileTitle}</strong>
+                <span>{t.sync.sendFileSub}</span>
+              </button>
+            ) : (
+              <div className="beam-tile accent mobile-media-tile">
+                <div className="mobile-media-head">
+                  <Images size={19} />
+                  <strong>{t.sync.sendFileTitle}</strong>
+                </div>
+                <div className="mobile-media-btns">
+                  <button
+                    className="btn btn-sm btn-primary"
+                    disabled={sending}
+                    onClick={() => photoInputRef.current?.click()}
+                  >
+                    <Images size={14} /> {t.sync.albumMulti}
+                  </button>
+                  <button
+                    className="btn btn-sm btn-secondary"
+                    disabled={sending}
+                    onClick={() => cameraInputRef.current?.click()}
+                  >
+                    <Camera size={14} /> {t.sync.cameraShot}
+                  </button>
+                  <button
+                    className="btn btn-sm btn-outline"
+                    disabled={sending}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <FileUp size={14} /> {t.sync.browseFile}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
-          {/* Staged Image Preview if sent from Capture / Whiteboard */}
+          {/* Staged Image Bar */}
           {stagedImage && (
             <div className="staged-image-bar">
               <img src={stagedImage} alt="Staged screenshot" />
               <div className="staged-image-info">
-                <strong>已就绪的截图 / 白板画面</strong>
-                <span>点击右侧按钮立即加密推送至目标设备内存剪贴板</span>
+                <strong>{t.sync.stagedTitle}</strong>
+                <span>{t.sync.stagedSub}</span>
               </div>
-              <button
-                className="btn btn-sm btn-primary"
-                disabled={sending}
-                onClick={() => handleSendImage(false)}
-              >
-                <Send size={14} /> 立即投送此图
-              </button>
-              <button
-                className="btn btn-sm btn-ghost"
-                onClick={() => onSetStagedImage(null)}
-              >
-                移除
-              </button>
+              <div className="staged-image-actions">
+                <button
+                  className="btn btn-sm btn-primary"
+                  disabled={sending}
+                  onClick={() => handleSendImage(false)}
+                >
+                  <Send size={14} /> {t.sync.sendNow}
+                </button>
+                <button
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => onSetStagedImage(null)}
+                >
+                  {t.sync.remove}
+                </button>
+              </div>
             </div>
           )}
 
-          {/* Custom Text Snippet Box */}
+          {/* Multi-line Text Composer */}
           <div className="text-beam-box">
             <textarea
               rows={2}
-              placeholder="在此输入或粘贴要跨网/隔空发送的文字、链接、代码片段..."
+              placeholder={t.sync.textPlaceholder}
               value={stagedText}
               onChange={(e) => onSetStagedText(e.target.value)}
             />
@@ -953,16 +1178,18 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               disabled={sending || !stagedText.trim()}
               onClick={() => handleSendText(false)}
             >
-              <Send size={15} /> 发送文本
+              <Send size={15} /> {t.sync.sendTextBtn}
             </button>
           </div>
 
-          {/* Bidirectional Transfer Timeline */}
+          {/* Transfer History */}
           <div className="transfer-history-section">
-            <h4>收发与共享记录 ({history.length})</h4>
+            <h4>
+              {t.sync.historyTitle} ({history.length})
+            </h4>
             <div className="transfer-list">
               {history.length === 0 ? (
-                <p className="muted-text empty-hist">暂无收发记录</p>
+                <p className="muted-text empty-hist">{t.sync.emptyHistory}</p>
               ) : (
                 history.map((item) => (
                   <div key={item.id} className="transfer-row">
@@ -981,10 +1208,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       <div className="transfer-head">
                         <strong>
                           {item.direction === "incoming"
-                            ? `来自 ${item.peer_name}`
+                            ? `${t.sync.from} ${item.peer_name}`
                             : item.direction === "pc_shared"
-                            ? "已共享至手机扫码页"
-                            : `发往 ${item.peer_name}`}
+                            ? t.sync.sharedQr
+                            : `${t.sync.to} ${item.peer_name}`}
                         </strong>
                         <span className="meta-tag">
                           {item.timestamp} · {formatBytes(item.size_bytes)}
@@ -1017,58 +1244,89 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                           className="btn btn-sm btn-ghost"
                           onClick={async () => {
                             await copyTextToClipboard(item.text_content!);
-                            onToast("已复制到剪贴板", "success");
+                            onToast(
+                              lang === "zh"
+                                ? "已复制到剪贴板"
+                                : "Copied to clipboard",
+                              "success"
+                            );
                           }}
                         >
-                          <ClipboardCheck size={14} /> 复制
+                          <ClipboardCheck size={14} /> {t.sync.copy}
                         </button>
                       )}
+
                       {item.kind === "image" && item.image_base64 && (
                         <>
                           <button
                             className="btn btn-sm btn-ghost"
-                            title="写入内存剪贴板"
+                            title={t.sync.copy}
                             onClick={async () => {
                               await copyImageToClipboard(item.image_base64!);
-                              onToast("图像已写入内存剪贴板", "success");
+                              onToast(
+                                lang === "zh"
+                                  ? "图像已写入剪贴板"
+                                  : "Image copied",
+                                "success"
+                              );
                             }}
                           >
                             <ClipboardCheck size={14} />
                           </button>
                           <button
                             className="btn btn-sm btn-ghost"
-                            title="送入白板涂鸦"
-                            onClick={() => onOpenImageInWhiteboard(item.image_base64!)}
+                            title={t.capture.toBoard}
+                            onClick={() =>
+                              onOpenImageInWhiteboard(item.image_base64!)
+                            }
                           >
                             <Palette size={14} />
                           </button>
                           <button
                             className="btn btn-sm btn-ghost"
-                            title="OCR 提取文字"
+                            title={t.capture.toOcr}
                             onClick={() => onOpenImageInOcr(item.image_base64!)}
                           >
                             <ScanText size={14} />
                           </button>
                           <button
                             className="btn btn-sm btn-ghost"
-                            title="另存为文件"
-                            onClick={() => saveImageWithDialog(item.image_base64!)}
+                            title={t.capture.saveFile}
+                            onClick={() =>
+                              saveImageWithDialog(item.image_base64!)
+                            }
                           >
                             <Download size={14} />
                           </button>
                         </>
                       )}
-                      {item.kind === "file" && item.file_path && (
-                        <button
-                          className="btn btn-sm btn-ghost"
-                          onClick={async () => {
-                            await copyTextToClipboard(item.file_path!);
-                            onToast("已复制文件保存路径", "info");
-                          }}
-                        >
-                          复制路径
-                        </button>
-                      )}
+
+                      {item.kind === "file" &&
+                        item.file_path &&
+                        !platform.is_mobile && (
+                          <>
+                            <button
+                              className="btn btn-sm btn-outline"
+                              onClick={() =>
+                                openReceivedFile(item.file_path!).catch((e) =>
+                                  onToast(String(e), "error")
+                                )
+                              }
+                            >
+                              <ExternalLink size={13} /> {t.sync.openFile}
+                            </button>
+                            <button
+                              className="btn btn-sm btn-ghost"
+                              onClick={() =>
+                                openFileFolder(item.file_path!).catch((e) =>
+                                  onToast(String(e), "error")
+                                )
+                              }
+                            >
+                              <FolderOpen size={14} /> {t.sync.openFolder}
+                            </button>
+                          </>
+                        )}
                     </div>
                   </div>
                 ))

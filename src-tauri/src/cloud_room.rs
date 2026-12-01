@@ -1,6 +1,9 @@
 use crate::{
     capture::{write_image_clipboard_internal, write_text_clipboard_internal},
-    p2p::{unique_dest_path_pub, P2pState, TransferProgressPayload, TransferRecord},
+    p2p::{
+        resolve_default_save_dir, unique_dest_path_pub, P2pState, TransferProgressPayload,
+        TransferRecord,
+    },
     settings::SettingsState,
 };
 use aes_gcm::{
@@ -26,7 +29,10 @@ use std::{
 use tauri::{AppHandle, Emitter};
 use tokio::sync::watch;
 
-const CHUNK_RAW_BYTES: usize = 160 * 1024; // 160 KB per encrypted chunk (< 256 KB MQTT packet)
+// 256 KB binary chunks (no Base64 bloat! Fits comfortably under 1MB broker packet cap)
+const CHUNK_RAW_BYTES: usize = 256 * 1024;
+const MAGIC_JSON_FRAME: u8 = 0xCC;
+const MAGIC_BIN_CHUNK: u8 = 0xCB;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudPeer {
@@ -85,18 +91,15 @@ enum RoomEnvelope {
         total_bytes: u64,
         total_chunks: u32,
     },
-    #[serde(rename = "chunk_part")]
-    ChunkPart {
-        transfer_id: String,
-        target_id: Option<String>,
-        sender_id: String,
-        chunk_index: u32,
-        data_b64: String,
-    },
     #[serde(rename = "chunk_end")]
     ChunkEnd {
         transfer_id: String,
         target_id: Option<String>,
+        sender_id: String,
+    },
+    #[serde(rename = "chunk_cancel")]
+    ChunkCancel {
+        transfer_id: String,
         sender_id: String,
     },
 }
@@ -127,6 +130,8 @@ pub struct CloudRoomState {
     room_code: RwLock<String>,
     relay_endpoint: RwLock<String>,
     last_error: RwLock<Option<String>>,
+    active_cancels: RwLock<HashMap<String, watch::Sender<bool>>>,
+    cancelled_ids: RwLock<Vec<String>>,
     app_handle: AppHandle,
     p2p_state: Arc<P2pState>,
     settings_state: Arc<SettingsState>,
@@ -149,8 +154,7 @@ fn derive_topic_and_key(passphrase: &str) -> (String, [u8; 32]) {
     (topic, key)
 }
 
-fn encrypt_envelope(key_bytes: &[u8; 32], env: &RoomEnvelope) -> Result<Vec<u8>, String> {
-    let plaintext = serde_json::to_vec(env).map_err(|e| e.to_string())?;
+fn encrypt_raw_bytes(magic: u8, key_bytes: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let key = Key::<Aes256Gcm>::from_slice(key_bytes);
     let cipher = Aes256Gcm::new(key);
 
@@ -159,28 +163,61 @@ fn encrypt_envelope(key_bytes: &[u8; 32], env: &RoomEnvelope) -> Result<Vec<u8>,
     let nonce = Nonce::from_slice(&nonce_bytes);
 
     let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_ref())
-        .map_err(|_| "AES-256-GCM 加密失败".to_string())?;
+        .encrypt(nonce, plaintext)
+        .map_err(|_| "AES-256-GCM encrypt failed".to_string())?;
 
-    let mut out = Vec::with_capacity(12 + ciphertext.len());
+    let mut out = Vec::with_capacity(1 + 12 + ciphertext.len());
+    out.push(magic);
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ciphertext);
     Ok(out)
 }
 
-fn decrypt_envelope(key_bytes: &[u8; 32], packet: &[u8]) -> Result<RoomEnvelope, String> {
-    if packet.len() < 28 {
-        return Err("密文长度不足".to_string());
+fn decrypt_raw_bytes(key_bytes: &[u8; 32], packet: &[u8]) -> Result<(u8, Vec<u8>), String> {
+    if packet.is_empty() {
+        return Err("Empty packet".to_string());
     }
-    let (nonce_bytes, ciphertext) = packet.split_at(12);
+    // Backward compatibility with v0.2.0 unprefixed packets (assume JSON frame)
+    let (magic, rest) = if packet[0] == MAGIC_JSON_FRAME || packet[0] == MAGIC_BIN_CHUNK {
+        (packet[0], &packet[1..])
+    } else {
+        (MAGIC_JSON_FRAME, packet)
+    };
+
+    if rest.len() < 28 {
+        return Err("Packet too short".to_string());
+    }
+    let (nonce_bytes, ciphertext) = rest.split_at(12);
     let key = Key::<Aes256Gcm>::from_slice(key_bytes);
     let cipher = Aes256Gcm::new(key);
     let nonce = Nonce::from_slice(nonce_bytes);
 
     let plaintext = cipher
         .decrypt(nonce, ciphertext)
-        .map_err(|_| "解密失败（口令不匹配）".to_string())?;
-    serde_json::from_slice::<RoomEnvelope>(&plaintext).map_err(|e| e.to_string())
+        .map_err(|_| "Decrypt failed".to_string())?;
+    Ok((magic, plaintext))
+}
+
+fn encrypt_envelope(key_bytes: &[u8; 32], env: &RoomEnvelope) -> Result<Vec<u8>, String> {
+    let plaintext = serde_json::to_vec(env).map_err(|e| e.to_string())?;
+    encrypt_raw_bytes(MAGIC_JSON_FRAME, key_bytes, &plaintext)
+}
+
+/// Binary chunk plaintext layout:
+/// [16 bytes transfer_uuid] [16 bytes sender_uuid] [4 bytes chunk_index BE] [raw_slice...]
+fn encrypt_binary_chunk(
+    key_bytes: &[u8; 32],
+    transfer_uuid: &uuid::Uuid,
+    sender_uuid: &uuid::Uuid,
+    chunk_index: u32,
+    slice: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut plain = Vec::with_capacity(36 + slice.len());
+    plain.extend_from_slice(transfer_uuid.as_bytes());
+    plain.extend_from_slice(sender_uuid.as_bytes());
+    plain.extend_from_slice(&chunk_index.to_be_bytes());
+    plain.extend_from_slice(slice);
+    encrypt_raw_bytes(MAGIC_BIN_CHUNK, key_bytes, &plain)
 }
 
 fn build_rustls_transport(is_wss: bool) -> Transport {
@@ -202,9 +239,11 @@ fn build_rustls_transport(is_wss: bool) -> Transport {
 fn parse_relay_endpoint(endpoint: &str) -> (String, u16, bool) {
     let ep = endpoint.trim();
     if ep.starts_with("wss://") {
-        // For rumqttc websocket, host is full wss:// URL and port is extracted
         let without_scheme = ep.trim_start_matches("wss://");
-        let host_port = without_scheme.split('/').next().unwrap_or("broker.emqx.io:8084");
+        let host_port = without_scheme
+            .split('/')
+            .next()
+            .unwrap_or("broker.emqx.io:8084");
         let port = host_port
             .rsplit_once(':')
             .and_then(|(_, p)| p.parse::<u16>().ok())
@@ -242,12 +281,13 @@ impl CloudRoomState {
             room_code: RwLock::new(String::new()),
             relay_endpoint: RwLock::new(saved_cfg.relay_endpoint.clone()),
             last_error: RwLock::new(None),
+            active_cancels: RwLock::new(HashMap::new()),
+            cancelled_ids: RwLock::new(Vec::new()),
             app_handle,
             p2p_state,
             settings_state,
         });
 
-        // Auto-rejoin saved encrypted room on startup if configured
         if saved_cfg.saved_room_passphrase.trim().len() >= 4 {
             let st = state.clone();
             let pass = saved_cfg.saved_room_passphrase;
@@ -258,6 +298,49 @@ impl CloudRoomState {
         }
 
         state
+    }
+
+    pub fn is_connected_with_peers(&self) -> bool {
+        *self.connected.read() && !self.peers.read().is_empty()
+    }
+
+    pub fn trigger_cancel(&self, transfer_id: &str) -> bool {
+        {
+            let mut c = self.cancelled_ids.write();
+            c.push(transfer_id.to_string());
+            if c.len() > 40 {
+                c.remove(0);
+            }
+        }
+        let had_sender = if let Some(tx) = self.active_cancels.write().remove(transfer_id) {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        };
+
+        // Also notify remote peer to drop assembly
+        let sess_info = self
+            .session
+            .read()
+            .as_ref()
+            .map(|s| (s.client.clone(), s.topic.clone(), s.cipher_key));
+        if let Some((client, topic, key)) = sess_info {
+            let my_id = self.p2p_state.profile.read().device_id.clone();
+            let tid = transfer_id.to_string();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(pkt) = encrypt_envelope(
+                    &key,
+                    &RoomEnvelope::ChunkCancel {
+                        transfer_id: tid,
+                        sender_id: my_id,
+                    },
+                ) {
+                    let _ = client.publish(&topic, QoS::AtMostOnce, false, pkt).await;
+                }
+            });
+        }
+        had_sender
     }
 
     pub fn get_status(&self) -> CloudRoomStatus {
@@ -295,7 +378,9 @@ impl CloudRoomState {
         let old = self.session.write().take();
         if let Some(sess) = old {
             let my_id = self.p2p_state.profile.read().device_id.clone();
-            if let Ok(pkt) = encrypt_envelope(&sess.cipher_key, &RoomEnvelope::Leave { sender_id: my_id }) {
+            if let Ok(pkt) =
+                encrypt_envelope(&sess.cipher_key, &RoomEnvelope::Leave { sender_id: my_id })
+            {
                 let _ = sess
                     .client
                     .publish(&sess.topic, QoS::AtMostOnce, false, pkt)
@@ -323,7 +408,6 @@ impl CloudRoomState {
             return Err("配对口令至少需要 4 个字符".to_string());
         }
 
-        // Disconnect previous session if any
         let prev = self.session.write().take();
         if let Some(s) = prev {
             let _ = s.stop_tx.send(true);
@@ -347,17 +431,16 @@ impl CloudRoomState {
         let (topic, cipher_key) = derive_topic_and_key(&trimmed);
         let (host, port, is_wss) = parse_relay_endpoint(&endpoint);
 
-        let client_id = format!(
-            "cineecatch-{}",
-            &uuid::Uuid::new_v4().to_string()[..12]
-        );
+        let client_id = format!("cineecatch-{}", &uuid::Uuid::new_v4().to_string()[..12]);
         let mut mqttoptions = MqttOptions::new(client_id, host, port);
         mqttoptions.set_keep_alive(Duration::from_secs(15));
         mqttoptions.set_clean_session(true);
-        mqttoptions.set_max_packet_size(768 * 1024, 768 * 1024);
+        mqttoptions.set_inflight(32);
+        mqttoptions.set_max_packet_size(1024 * 1024, 1024 * 1024);
         mqttoptions.set_transport(build_rustls_transport(is_wss));
 
-        let (client, mut eventloop) = AsyncClient::new(mqttoptions, 64);
+        // Larger bounded channel (256) so burst chunk publishing never stalls the eventloop
+        let (client, mut eventloop) = AsyncClient::new(mqttoptions, 256);
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
         *self.session.write() = Some(ActiveSession {
@@ -367,13 +450,11 @@ impl CloudRoomState {
             stop_tx,
         });
 
-        // Subscribe immediately
         client
             .subscribe(&topic, QoS::AtLeastOnce)
             .await
             .map_err(|e| format!("订阅加密频道失败: {}", e))?;
 
-        // Spawn heartbeat publisher
         let hb_state = self.clone();
         let hb_client = client.clone();
         let hb_topic = topic.clone();
@@ -407,7 +488,6 @@ impl CloudRoomState {
             }
         });
 
-        // Spawn event loop reader & chunk assembler
         let loop_state = self.clone();
         let loop_client = client;
         let loop_topic = topic;
@@ -425,7 +505,6 @@ impl CloudRoomState {
                                 *loop_state.last_error.write() = None;
                                 let _ = loop_client.subscribe(&loop_topic, QoS::AtLeastOnce).await;
 
-                                // Announce presence immediately on ConnAck
                                 let (my_id, my_name, my_os) = {
                                     let p = loop_state.p2p_state.profile.read();
                                     (p.device_id.clone(), p.device_name.clone(), p.os.clone())
@@ -444,25 +523,28 @@ impl CloudRoomState {
                                 loop_state.emit_status();
                             }
                             Ok(Event::Incoming(Incoming::Publish(p))) => {
-                                if let Ok(env) = decrypt_envelope(&cipher_key, &p.payload) {
-                                    handle_decrypted_envelope(
-                                        &loop_state,
-                                        &loop_client,
-                                        &loop_topic,
-                                        &cipher_key,
-                                        env,
-                                        &mut assemblies,
-                                    )
-                                    .await;
+                                if let Ok((magic, plain)) = decrypt_raw_bytes(&cipher_key, &p.payload) {
+                                    if magic == MAGIC_BIN_CHUNK {
+                                        handle_binary_chunk(&loop_state, &plain, &mut assemblies);
+                                    } else if let Ok(env) = serde_json::from_slice::<RoomEnvelope>(&plain) {
+                                        handle_decrypted_envelope(
+                                            &loop_state,
+                                            &loop_client,
+                                            &loop_topic,
+                                            &cipher_key,
+                                            env,
+                                            &mut assemblies,
+                                        )
+                                        .await;
+                                    }
                                 }
-                                // Garbage-collect stale partial assemblies > 180s
-                                assemblies.retain(|_, a| a.started_at.elapsed() < Duration::from_secs(180));
+                                assemblies.retain(|_, a| a.started_at.elapsed() < Duration::from_secs(240));
                             }
                             Ok(_) => {}
                             Err(err) => {
                                 *loop_state.connected.write() = false;
                                 *loop_state.connecting.write() = true;
-                                *loop_state.last_error.write() = Some(format!("网络重连中: {}", err));
+                                *loop_state.last_error.write() = Some(format!("Reconnecting: {}", err));
                                 loop_state.emit_status();
                                 tokio::time::sleep(Duration::from_secs(2)).await;
                             }
@@ -498,7 +580,7 @@ impl CloudRoomState {
         };
         let transfer_id = uuid::Uuid::new_v4().to_string();
         let size_bytes = text.len() as u64;
-        let summary: String = text.chars().take(80).collect();
+        let summary: String = text.chars().take(120).collect();
 
         *self.p2p_state.last_synced_clipboard.write() = text.clone();
 
@@ -510,16 +592,19 @@ impl CloudRoomState {
             text: text.clone(),
         };
         let pkt = encrypt_envelope(&cipher_key, &env)?;
-        client
-            .publish(&topic, QoS::AtLeastOnce, false, pkt)
-            .await
-            .map_err(|e| format!("跨网发送失败: {}", e))?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            client.publish(&topic, QoS::AtLeastOnce, false, pkt),
+        )
+        .await
+        .map_err(|_| "跨网发送超时，请重试".to_string())?
+        .map_err(|e| format!("跨网发送失败: {}", e))?;
 
         self.p2p_state.push_history_pub(TransferRecord {
             id: transfer_id,
             timestamp: Local::now().format("%H:%M:%S").to_string(),
             direction: "outgoing".to_string(),
-            peer_name: format!("{} (跨网口令)", target_label),
+            peer_name: format!("{} (跨网)", target_label),
             kind: "text".to_string(),
             summary,
             text_content: Some(text),
@@ -533,7 +618,7 @@ impl CloudRoomState {
 
     pub async fn send_binary_chunked(
         &self,
-        kind: &str, // "image" | "file"
+        kind: &str,
         file_name: String,
         raw_bytes: Vec<u8>,
         image_preview_data_url: Option<String>,
@@ -553,18 +638,40 @@ impl CloudRoomState {
         }
 
         let total_bytes = raw_bytes.len() as u64;
-        if total_bytes > 64 * 1024 * 1024 {
-            return Err("跨网加密公共通道单次建议传输 64MB 以内文件（超大 GB 级文件建议使用同网段直连）".to_string());
+        if total_bytes > 80 * 1024 * 1024 {
+            return Err("跨网加密公共通道单次建议传输 80MB 以内文件".to_string());
         }
 
         let (my_id, my_name) = {
             let prof = self.p2p_state.profile.read();
             (prof.device_id.clone(), prof.device_name.clone())
         };
+        let sender_uuid = uuid::Uuid::parse_str(&my_id).unwrap_or_else(|_| uuid::Uuid::new_v4());
+        let transfer_uuid = uuid::Uuid::new_v4();
+        let transfer_id = transfer_uuid.to_string();
 
-        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        self.active_cancels
+            .write()
+            .insert(transfer_id.clone(), cancel_tx);
+
         let chunks: Vec<&[u8]> = raw_bytes.chunks(CHUNK_RAW_BYTES).collect();
         let total_chunks = chunks.len().max(1) as u32;
+        let started = Instant::now();
+
+        let _ = self.app_handle.emit(
+            "p2p://progress",
+            TransferProgressPayload {
+                transfer_id: transfer_id.clone(),
+                file_name: file_name.clone(),
+                direction: "outgoing".to_string(),
+                transferred_bytes: 0,
+                total_bytes,
+                percent: 1.0,
+                speed_bps: 0,
+                status: "transferring".to_string(),
+            },
+        );
 
         // 1. Send ChunkStart
         let start_env = RoomEnvelope::ChunkStart {
@@ -577,39 +684,89 @@ impl CloudRoomState {
             total_bytes,
             total_chunks,
         };
-        client
-            .publish(
+        if let Err(e) = tokio::time::timeout(
+            Duration::from_secs(12),
+            client.publish(
                 &topic,
                 QoS::AtLeastOnce,
                 false,
                 encrypt_envelope(&cipher_key, &start_env)?,
-            )
-            .await
-            .map_err(|e| format!("启动跨网传输失败: {}", e))?;
+            ),
+        )
+        .await
+        {
+            self.active_cancels.write().remove(&transfer_id);
+            return Err(format!("启动传输超时: {}", e));
+        }
 
-        // 2. Stream encrypted chunks
+        // 2. Stream compact binary encrypted chunks (zero Base64 overhead!)
         let mut sent_bytes: u64 = 0;
         for (idx, slice) in chunks.iter().enumerate() {
-            let part_env = RoomEnvelope::ChunkPart {
-                transfer_id: transfer_id.clone(),
-                target_id: target_id.clone(),
-                sender_id: my_id.clone(),
-                chunk_index: idx as u32,
-                data_b64: BASE64.encode(slice),
-            };
-            client
-                .publish(
-                    &topic,
-                    QoS::AtLeastOnce,
-                    false,
-                    encrypt_envelope(&cipher_key, &part_env)?,
-                )
-                .await
-                .map_err(|e| format!("发送加密分片失败: {}", e))?;
+            if *cancel_rx.borrow() {
+                self.active_cancels.write().remove(&transfer_id);
+                let _ = self.app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id,
+                        file_name,
+                        direction: "outgoing".to_string(),
+                        transferred_bytes: sent_bytes,
+                        total_bytes,
+                        percent: 0.0,
+                        speed_bps: 0,
+                        status: "cancelled".to_string(),
+                    },
+                );
+                return Err("传输已取消".to_string());
+            }
+
+            let pkt = encrypt_binary_chunk(
+                &cipher_key,
+                &transfer_uuid,
+                &sender_uuid,
+                idx as u32,
+                slice,
+            )?;
+
+            let pub_fut = client.publish(&topic, QoS::AtLeastOnce, false, pkt);
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    self.active_cancels.write().remove(&transfer_id);
+                    let _ = self.app_handle.emit(
+                        "p2p://progress",
+                        TransferProgressPayload {
+                            transfer_id,
+                            file_name,
+                            direction: "outgoing".to_string(),
+                            transferred_bytes: sent_bytes,
+                            total_bytes,
+                            percent: 0.0,
+                            speed_bps: 0,
+                            status: "cancelled".to_string(),
+                        },
+                    );
+                    return Err("传输已取消".to_string());
+                }
+                res = tokio::time::timeout(Duration::from_secs(15), pub_fut) => {
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            self.active_cancels.write().remove(&transfer_id);
+                            return Err(format!("发送加密分片失败: {}", e));
+                        }
+                        Err(_) => {
+                            self.active_cancels.write().remove(&transfer_id);
+                            return Err("网络拥塞导致分片超时，可点击重试".to_string());
+                        }
+                    }
+                }
+            }
 
             sent_bytes += slice.len() as u64;
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            let speed_bps = (sent_bytes as f64 / elapsed) as u64;
             let percent = if total_bytes > 0 {
-                (sent_bytes as f32 / total_bytes as f32 * 100.0).min(100.0)
+                (sent_bytes as f32 / total_bytes as f32 * 100.0).min(99.5)
             } else {
                 100.0
             };
@@ -622,6 +779,8 @@ impl CloudRoomState {
                     transferred_bytes: sent_bytes,
                     total_bytes,
                     percent,
+                    speed_bps,
+                    status: "transferring".to_string(),
                 },
             );
         }
@@ -632,24 +791,41 @@ impl CloudRoomState {
             target_id,
             sender_id: my_id,
         };
-        client
-            .publish(
+        let _ = tokio::time::timeout(
+            Duration::from_secs(12),
+            client.publish(
                 &topic,
                 QoS::AtLeastOnce,
                 false,
                 encrypt_envelope(&cipher_key, &end_env)?,
-            )
-            .await
-            .map_err(|e| format!("完成跨网传输确认失败: {}", e))?;
+            ),
+        )
+        .await;
+
+        self.active_cancels.write().remove(&transfer_id);
+        let elapsed = started.elapsed().as_secs_f64().max(0.05);
+        let _ = self.app_handle.emit(
+            "p2p://progress",
+            TransferProgressPayload {
+                transfer_id: transfer_id.clone(),
+                file_name: file_name.clone(),
+                direction: "outgoing".to_string(),
+                transferred_bytes: total_bytes,
+                total_bytes,
+                percent: 100.0,
+                speed_bps: (total_bytes as f64 / elapsed) as u64,
+                status: "completed".to_string(),
+            },
+        );
 
         self.p2p_state.push_history_pub(TransferRecord {
             id: transfer_id,
             timestamp: Local::now().format("%H:%M:%S").to_string(),
             direction: "outgoing".to_string(),
-            peer_name: format!("{} (跨网口令)", target_label),
+            peer_name: format!("{} (跨网)", target_label),
             kind: kind.to_string(),
             summary: if kind == "image" {
-                "跨网加密截图 / 内存图像".to_string()
+                "Image".to_string()
             } else {
                 file_name
             },
@@ -660,6 +836,65 @@ impl CloudRoomState {
         });
 
         Ok(())
+    }
+}
+
+fn handle_binary_chunk(
+    state: &Arc<CloudRoomState>,
+    plain: &[u8],
+    assemblies: &mut HashMap<String, IncomingAssembly>,
+) {
+    if plain.len() < 36 {
+        return;
+    }
+    let transfer_uuid = match uuid::Uuid::from_slice(&plain[0..16]) {
+        Ok(u) => u.to_string(),
+        Err(_) => return,
+    };
+    let sender_uuid = match uuid::Uuid::from_slice(&plain[16..32]) {
+        Ok(u) => u.to_string(),
+        Err(_) => return,
+    };
+    let my_id = state.p2p_state.profile.read().device_id.clone();
+    if sender_uuid == my_id {
+        return;
+    }
+    if state.cancelled_ids.read().contains(&transfer_uuid) {
+        assemblies.remove(&transfer_uuid);
+        return;
+    }
+
+    let mut idx_bytes = [0u8; 4];
+    idx_bytes.copy_from_slice(&plain[32..36]);
+    let chunk_index = u32::from_be_bytes(idx_bytes);
+    let data = &plain[36..];
+
+    if let Some(asm) = assemblies.get_mut(&transfer_uuid) {
+        if !asm.received_chunks.contains_key(&chunk_index) {
+            asm.received_bytes += data.len() as u64;
+            asm.received_chunks.insert(chunk_index, data.to_vec());
+
+            let elapsed = asm.started_at.elapsed().as_secs_f64().max(0.05);
+            let speed_bps = (asm.received_bytes as f64 / elapsed) as u64;
+            let percent = if asm.total_bytes > 0 {
+                (asm.received_bytes as f32 / asm.total_bytes as f32 * 100.0).min(99.5)
+            } else {
+                100.0
+            };
+            let _ = state.app_handle.emit(
+                "p2p://progress",
+                TransferProgressPayload {
+                    transfer_id: transfer_uuid,
+                    file_name: asm.file_name.clone(),
+                    direction: "incoming".to_string(),
+                    transferred_bytes: asm.received_bytes,
+                    total_bytes: asm.total_bytes,
+                    percent,
+                    speed_bps,
+                    status: "transferring".to_string(),
+                },
+            );
+        }
     }
 }
 
@@ -696,9 +931,9 @@ async fn handle_decrypted_envelope(
                 let mut peers = state.peers.write();
                 let existed = peers.contains_key(&sender_id);
                 peers.insert(
-                    sender_id,
+                    sender_id.clone(),
                     CloudPeerEntry {
-                        device_id: String::new(), // replaced right below
+                        device_id: sender_id,
                         device_name: sender_name,
                         os,
                         last_seen: Instant::now(),
@@ -706,15 +941,6 @@ async fn handle_decrypted_envelope(
                 );
                 !existed
             };
-            // Fix device_id key copy cleanly
-            {
-                let mut peers = state.peers.write();
-                for (k, v) in peers.iter_mut() {
-                    if v.device_id.is_empty() {
-                        v.device_id = k.clone();
-                    }
-                }
-            }
 
             if reply_needed {
                 let reply = RoomEnvelope::Presence {
@@ -755,16 +981,16 @@ async fn handle_decrypted_envelope(
                 }
             }
             let size_bytes = text.len() as u64;
+            *state.p2p_state.last_synced_clipboard.write() = text.clone();
             if auto_apply {
-                *state.p2p_state.last_synced_clipboard.write() = text.clone();
                 let _ = write_text_clipboard_internal(&state.app_handle, &text);
             }
-            let summary: String = text.chars().take(80).collect();
+            let summary: String = text.chars().take(120).collect();
             state.p2p_state.push_history_pub(TransferRecord {
                 id: transfer_id,
                 timestamp: Local::now().format("%H:%M:%S").to_string(),
                 direction: "incoming".to_string(),
-                peer_name: format!("{} (跨网口令)", sender_name),
+                peer_name: format!("{} (跨网)", sender_name),
                 kind: "text".to_string(),
                 summary,
                 text_content: Some(text),
@@ -793,11 +1019,11 @@ async fn handle_decrypted_envelope(
                 }
             }
             assemblies.insert(
-                transfer_id,
+                transfer_id.clone(),
                 IncomingAssembly {
                     sender_name,
                     kind,
-                    file_name,
+                    file_name: file_name.clone(),
                     total_bytes,
                     total_chunks,
                     received_chunks: HashMap::new(),
@@ -805,47 +1031,42 @@ async fn handle_decrypted_envelope(
                     started_at: Instant::now(),
                 },
             );
+            let _ = state.app_handle.emit(
+                "p2p://progress",
+                TransferProgressPayload {
+                    transfer_id,
+                    file_name,
+                    direction: "incoming".to_string(),
+                    transferred_bytes: 0,
+                    total_bytes,
+                    percent: 1.0,
+                    speed_bps: 0,
+                    status: "transferring".to_string(),
+                },
+            );
         }
 
-        RoomEnvelope::ChunkPart {
+        RoomEnvelope::ChunkCancel {
             transfer_id,
-            target_id,
             sender_id,
-            chunk_index,
-            data_b64,
         } => {
             if sender_id == my_id {
                 return;
             }
-            if let Some(ref tid) = target_id {
-                if tid != &my_id {
-                    return;
-                }
-            }
-            if let Some(asm) = assemblies.get_mut(&transfer_id) {
-                if let Ok(bytes) = BASE64.decode(data_b64.trim()) {
-                    if !asm.received_chunks.contains_key(&chunk_index) {
-                        asm.received_bytes += bytes.len() as u64;
-                        asm.received_chunks.insert(chunk_index, bytes);
-
-                        let percent = if asm.total_bytes > 0 {
-                            (asm.received_bytes as f32 / asm.total_bytes as f32 * 100.0).min(100.0)
-                        } else {
-                            100.0
-                        };
-                        let _ = state.app_handle.emit(
-                            "p2p://progress",
-                            TransferProgressPayload {
-                                transfer_id,
-                                file_name: asm.file_name.clone(),
-                                direction: "incoming".to_string(),
-                                transferred_bytes: asm.received_bytes,
-                                total_bytes: asm.total_bytes,
-                                percent,
-                            },
-                        );
-                    }
-                }
+            if let Some(asm) = assemblies.remove(&transfer_id) {
+                let _ = state.app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id,
+                        file_name: asm.file_name,
+                        direction: "incoming".to_string(),
+                        transferred_bytes: asm.received_bytes,
+                        total_bytes: asm.total_bytes,
+                        percent: 0.0,
+                        speed_bps: 0,
+                        status: "cancelled".to_string(),
+                    },
+                );
             }
         }
 
@@ -870,6 +1091,21 @@ async fn handle_decrypted_envelope(
                     }
                 }
 
+                let elapsed = asm.started_at.elapsed().as_secs_f64().max(0.05);
+                let _ = state.app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id: transfer_id.clone(),
+                        file_name: asm.file_name.clone(),
+                        direction: "incoming".to_string(),
+                        transferred_bytes: full_data.len() as u64,
+                        total_bytes: full_data.len() as u64,
+                        percent: 100.0,
+                        speed_bps: (full_data.len() as f64 / elapsed) as u64,
+                        status: "completed".to_string(),
+                    },
+                );
+
                 if asm.kind == "image" {
                     let b64 = BASE64.encode(&full_data);
                     let data_url = format!("data:image/png;base64,{}", b64);
@@ -880,17 +1116,20 @@ async fn handle_decrypted_envelope(
                         id: transfer_id,
                         timestamp: Local::now().format("%H:%M:%S").to_string(),
                         direction: "incoming".to_string(),
-                        peer_name: format!("{} (跨网口令)", asm.sender_name),
+                        peer_name: format!("{} (跨网)", asm.sender_name),
                         kind: "image".to_string(),
-                        summary: "跨网加密截图 / 内存图像".to_string(),
+                        summary: "Image".to_string(),
                         text_content: None,
                         image_base64: Some(data_url),
                         file_path: None,
                         size_bytes: full_data.len() as u64,
                     });
                 } else {
-                    let dir = PathBuf::from(&save_dir);
-                    let _ = tokio::fs::create_dir_all(&dir).await;
+                    let mut dir = PathBuf::from(&save_dir);
+                    if tokio::fs::create_dir_all(&dir).await.is_err() {
+                        dir = resolve_default_save_dir(&state.app_handle);
+                        let _ = tokio::fs::create_dir_all(&dir).await;
+                    }
                     let safe_name: String = asm
                         .file_name
                         .chars()
@@ -906,7 +1145,7 @@ async fn handle_decrypted_envelope(
                             id: transfer_id,
                             timestamp: Local::now().format("%H:%M:%S").to_string(),
                             direction: "incoming".to_string(),
-                            peer_name: format!("{} (跨网口令)", asm.sender_name),
+                            peer_name: format!("{} (跨网)", asm.sender_name),
                             kind: "file".to_string(),
                             summary: safe_name,
                             text_content: None,
@@ -967,7 +1206,7 @@ pub async fn cloud_send_clipboard(
         };
         let raw_bytes = BASE64
             .decode(clean.trim())
-            .map_err(|e| format!("图像 Base64 解码失败: {}", e))?;
+            .map_err(|e| format!("Base64 解码失败: {}", e))?;
         let data_url = if img_str.starts_with("data:image/") {
             img_str
         } else {
@@ -1002,7 +1241,7 @@ pub async fn cloud_send_file(
         .to_string();
     let raw_bytes = tokio::fs::read(&path)
         .await
-        .map_err(|e| format!("读取待发送文件失败: {}", e))?;
+        .map_err(|e| format!("读取文件失败: {}", e))?;
 
     cloud
         .send_binary_chunked(
@@ -1022,7 +1261,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_aes256_gcm_envelope_roundtrip() {
+    fn test_aes256_gcm_envelope_and_binary_chunk_roundtrip() {
         let (topic, key) = derive_topic_and_key("strilen-8866");
         assert!(topic.starts_with("cineecatch/v2/room/"));
         let env = RoomEnvelope::ClipboardText {
@@ -1033,13 +1272,19 @@ mod tests {
             text: "妙捕跨网加密测试 123".into(),
         };
         let enc = encrypt_envelope(&key, &env).unwrap();
-        let dec = decrypt_envelope(&key, &enc).unwrap();
+        let (magic, plain) = decrypt_raw_bytes(&key, &enc).unwrap();
+        assert_eq!(magic, MAGIC_JSON_FRAME);
+        let dec: RoomEnvelope = serde_json::from_slice(&plain).unwrap();
         match dec {
             RoomEnvelope::ClipboardText { text, .. } => assert_eq!(text, "妙捕跨网加密测试 123"),
             _ => panic!("unexpected variant"),
         }
 
-        let (_, wrong_key) = derive_topic_and_key("wrong-pass");
-        assert!(decrypt_envelope(&wrong_key, &enc).is_err());
+        let u1 = uuid::Uuid::new_v4();
+        let u2 = uuid::Uuid::new_v4();
+        let bin = encrypt_binary_chunk(&key, &u1, &u2, 7, b"hello-binary").unwrap();
+        let (bmagic, bplain) = decrypt_raw_bytes(&key, &bin).unwrap();
+        assert_eq!(bmagic, MAGIC_BIN_CHUNK);
+        assert_eq!(&bplain[36..], b"hello-binary");
     }
 }

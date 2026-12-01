@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "CineeCatch",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "identifier": "com.strilen.cineecatch",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -13,11 +13,11 @@
     "windows": [
       {
         "label": "main",
-        "title": "CineeCatch 妙捕",
-        "width": 1180,
-        "height": 780,
+        "title": "CineeCatch v0.3.0",
+        "width": 1160,
+        "height": 760,
         "minWidth": 820,
-        "minHeight": 600,
+        "minHeight": 580,
         "resizable": true,
         "center": true
       }
@@ -29,6 +29,10 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "license": "GPL-3.0-only",
+    "macOS": {
+      "minimumSystemVersion": "10.15"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -36,7 +40,7 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "shortDescription": "妙捕 CineeCatch — 截图、白板涂鸦、OCR图转文与跨设备隔空剪贴板",
-    "longDescription": "CineeCatch (妙捕) 是一款跨平台轻量级屏幕截图、白板标注、离线/AI混合OCR提取与局域网P2P隔空剪贴板及文件快传工具，支持 Windows、macOS、Linux、iOS 与 Android。"
+    "shortDescription": "CineeCatch (妙捕) — Screen Capture, Whiteboard, OCR & Cross-Network Clipboard",
+    "longDescription": "CineeCatch (妙捕) is a lightweight cross-platform screen capture, whiteboard annotation, hybrid offline/AI OCR, and encrypted cross-network shared clipboard & file drop tool for Windows, macOS (Apple Silicon & Intel), Linux, iOS, and Android."
   }
 }

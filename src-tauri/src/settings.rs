@@ -13,6 +13,10 @@ pub struct AppSettings {
     pub hide_main_on_capture: bool,
     /// "png" | "jpg" | "webp"
     pub default_image_format: String,
+    /// "zh" | "en"
+    pub language: String,
+    /// "dark" | "light" | "system"
+    pub theme: String,
     /// Saved cross-network passphrase room (auto-rejoin if non-empty)
     pub saved_room_passphrase: String,
     /// Default: "mqtts://broker.emqx.io:8883"
@@ -27,6 +31,8 @@ impl Default for AppSettings {
             capture_shortcut: "Alt+S".to_string(),
             hide_main_on_capture: true,
             default_image_format: "png".to_string(),
+            language: "zh".to_string(),
+            theme: "dark".to_string(),
             saved_room_passphrase: String::new(),
             relay_endpoint: "mqtts://broker.emqx.io:8883".to_string(),
         }
@@ -43,11 +49,15 @@ impl SettingsState {
         let dir = app
             .path()
             .app_config_dir()
-            .unwrap_or_else(|_| PathBuf::from("."));
+            .or_else(|_| app.path().app_data_dir())
+            .unwrap_or_else(|_| std::env::temp_dir().join("cineecatch_cfg"));
         let _ = std::fs::create_dir_all(&dir);
-        let config_file = dir.join("settings_v2.json");
+        let config_file = dir.join("settings_v3.json");
 
+        // Migrate from v2 if v3 doesn't exist yet
+        let v2_file = dir.join("settings_v2.json");
         let loaded = std::fs::read_to_string(&config_file)
+            .or_else(|_| std::fs::read_to_string(&v2_file))
             .ok()
             .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
             .unwrap_or_default();
@@ -63,8 +73,8 @@ impl SettingsState {
     }
 
     pub fn update(&self, next: AppSettings) -> Result<AppSettings, String> {
-        let json = serde_json::to_string_pretty(&next)
-            .map_err(|e| format!("序列化配置失败: {}", e))?;
+        let json =
+            serde_json::to_string_pretty(&next).map_err(|e| format!("序列化配置失败: {}", e))?;
         if let Some(parent) = self.config_file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

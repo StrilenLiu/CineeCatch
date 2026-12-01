@@ -1,4 +1,4 @@
-name: Build & Release Multi-Platform (Win / macOS / Linux / Android / iOS)
+name: Build & Release Multi-Platform (Win / macOS Universal & Intel / Linux / Android / iOS)
 
 on:
   push:
@@ -12,7 +12,7 @@ permissions:
   contents: write
 
 jobs:
-  # 1. Desktop Matrix: Windows (.msi / .exe), macOS Universal (.dmg), Linux (.deb / .AppImage)
+  # 1. Desktop Matrix: Windows (.msi / .exe), macOS Universal & Legacy Intel (.dmg), Linux (.deb / .AppImage)
   build-desktop:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
@@ -21,10 +21,16 @@ jobs:
         include:
           - platform: windows-latest
             args: ""
+            rust_targets: ""
           - platform: macos-latest
             args: "--target universal-apple-darwin"
+            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+          - platform: macos-latest
+            args: "--target x86_64-apple-darwin"
+            rust_targets: "x86_64-apple-darwin"
           - platform: ubuntu-24.04
             args: ""
+            rust_targets: ""
 
     runs-on: ${{ matrix.platform }}
 
@@ -64,7 +70,7 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Rust Cargo Cache
         uses: swatinem/rust-cache@v2
@@ -78,10 +84,11 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MACOSX_DEPLOYMENT_TARGET: "10.15"
         with:
           tagName: v__VERSION__
           releaseName: "CineeCatch (妙捕) v__VERSION__"
-          releaseBody: "Cross-platform Screen Capture, Whiteboard, Hybrid OCR & LAN P2P Shared Clipboard."
+          releaseBody: "Cross-platform Screen Capture, Whiteboard, Hybrid OCR & Zero-Click Cross-Network Clipboard/File AirSync."
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
@@ -111,7 +118,13 @@ jobs:
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" --install "ndk;27.0.12077973" "platforms;android-35" "build-tools;35.0.0"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> $GITHUB_ENV
+          NDK_DIR="$ANDROID_HOME/ndk/27.0.12077973"
+          LLVM_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          echo "CC_aarch64_linux_android=$LLVM_BIN/aarch64-linux-android24-clang" >> $GITHUB_ENV
+          echo "AR_aarch64_linux_android=$LLVM_BIN/llvm-ar" >> $GITHUB_ENV
+          echo "$LLVM_BIN" >> $GITHUB_PATH
 
       - name: Setup Rust for Android
         uses: dtolnay/rust-toolchain@stable
@@ -133,21 +146,21 @@ jobs:
           npx tauri android init --ci
           npx tauri android build --apk --target aarch64
           APK_PATH=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
-          cp "$APK_PATH" CineeCatch_0.2.0_android_arm64.apk
+          cp "$APK_PATH" CineeCatch_0.3.0_android_arm64.apk
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: CineeCatch-Android-APK
-          path: CineeCatch_0.2.0_android_arm64.apk
+          path: CineeCatch_0.3.0_android_arm64.apk
 
-      - name: Attach Android APK to GitHub Release v0.2.0
+      - name: Attach Android APK to GitHub Release v0.3.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           for i in 1 2 3 4 5; do
-            if gh release view v0.2.0 >/dev/null 2>&1; then
-              gh release upload v0.2.0 CineeCatch_0.2.0_android_arm64.apk --clobber
+            if gh release view v0.3.0 >/dev/null 2>&1; then
+              gh release upload v0.3.0 CineeCatch_0.3.0_android_arm64.apk --clobber
               break
             fi
             sleep 10
@@ -181,7 +194,7 @@ jobs:
           npm ci
           npm run build
 
-      - name: Initialize iOS Project, Configure LAN Permissions & Package Unsigned IPA
+      - name: Initialize iOS Project, Configure Sandbox/Photo/Camera Permissions & Package Unsigned IPA
         run: |
           npx tauri ios init --ci
 
@@ -200,15 +213,21 @@ jobs:
           perl -pi -e 's|npm run -- tauri ios xcode-script.*|echo "Using prebuilt libapp.a"|g' src-tauri/gen/apple/project.yml
           xcodegen generate --spec src-tauri/gen/apple/project.yml --project src-tauri/gen/apple
 
-          # 4. Configure iOS Local Network & ATS permissions for LAN P2P HTTP communication
+          # 4. Configure iOS Local Network, Photo Library, Camera, Files App Sharing & ATS permissions
           for PLIST in src-tauri/gen/apple/*/Info.plist; do
             if [ -f "$PLIST" ]; then
               /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string '妙捕需要访问本地局域网，以自动发现同一 Wi-Fi 下的电脑与手机并互传剪贴板及文件。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 'CineeCatch 妙捕需要访问本地局域网以发现同网设备并高速互传剪贴板与文件。'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string '妙捕需要访问相册以导入截图进行标注、OCR 提取或隔空发送。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string 'CineeCatch 妙捕需要访问相册以多选导入照片或视频进行白板涂鸦、OCR 图转文字及隔空投送。'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryAddUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string '妙捕需要保存处理后的图片到系统相册。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string 'CineeCatch 妙捕需要保存图像至系统相册。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'CineeCatch 妙捕需要调用相机拍照并直接隔空快传或提取文字。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Delete :LSSupportsOpeningDocumentsInPlace" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST" 2>/dev/null || true
               /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST"
@@ -239,22 +258,22 @@ jobs:
           echo "Packaged iOS app bundle found at: $APP_DIR"
           mkdir -p ipa_stage/Payload
           cp -R "$APP_DIR" ipa_stage/Payload/
-          (cd ipa_stage && zip -qry ../CineeCatch_0.2.0_ios_unsigned.ipa Payload)
-          ls -lh CineeCatch_0.2.0_ios_unsigned.ipa
+          (cd ipa_stage && zip -qry ../CineeCatch_0.3.0_ios_unsigned.ipa Payload)
+          ls -lh CineeCatch_0.3.0_ios_unsigned.ipa
 
       - name: Upload Unsigned iOS IPA Artifact
         uses: actions/upload-artifact@v4
         with:
           name: CineeCatch-iOS-Unsigned-IPA
-          path: CineeCatch_0.2.0_ios_unsigned.ipa
+          path: CineeCatch_0.3.0_ios_unsigned.ipa
 
-      - name: Attach Unsigned iOS IPA to GitHub Release v0.2.0
+      - name: Attach Unsigned iOS IPA to GitHub Release v0.3.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           for i in 1 2 3 4 5; do
-            if gh release view v0.2.0 >/dev/null 2>&1; then
-              gh release upload v0.2.0 CineeCatch_0.2.0_ios_unsigned.ipa --clobber
+            if gh release view v0.3.0 >/dev/null 2>&1; then
+              gh release upload v0.3.0 CineeCatch_0.3.0_ios_unsigned.ipa --clobber
               break
             fi
             sleep 10

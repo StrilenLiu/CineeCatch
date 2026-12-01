@@ -1,4 +1,6 @@
 export type TabKey = "capture" | "whiteboard" | "ocr" | "airsync";
+export type LangCode = "zh" | "en";
+export type ThemeMode = "dark" | "light" | "system";
 
 export interface PlatformInfo {
   os: string;
@@ -14,6 +16,8 @@ export interface AppSettings {
   capture_shortcut: string;
   hide_main_on_capture: boolean;
   default_image_format: "png" | "jpg" | "webp";
+  language: LangCode;
+  theme: ThemeMode;
   saved_room_passphrase: string;
   relay_endpoint: string;
 }
@@ -144,6 +148,8 @@ export interface TransferProgressPayload {
   transferred_bytes: number;
   total_bytes: number;
   percent: number;
+  speed_bps: number;
+  status: "transferring" | "completed" | "cancelled" | "error";
 }
 
 export type DrawTool =

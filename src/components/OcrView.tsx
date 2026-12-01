@@ -13,7 +13,12 @@ import {
   Settings2,
   WrapText,
 } from "lucide-react";
-import type { AiOcrConfig, OcrCapabilities, OcrResultPayload } from "../types";
+import type {
+  AiOcrConfig,
+  LangCode,
+  OcrCapabilities,
+  OcrResultPayload,
+} from "../types";
 import {
   copyTextToClipboard,
   getOcrCapabilities,
@@ -24,8 +29,10 @@ import {
   readImageFromClipboard,
   saveTextWithDialog,
 } from "../services/tauriBridge";
+import { getText } from "../i18n";
 
 interface OcrViewProps {
+  lang: LangCode;
   sourceImage: string | null;
   autoRunTrigger: number;
   onSetSourceImage: (dataUrl: string) => void;
@@ -38,12 +45,14 @@ type OcrEngineMode = "native" | "wasm" | "ai";
 const AI_STORAGE_KEY = "cineecatch_ai_ocr_cfg_v1";
 
 export const OcrView: React.FC<OcrViewProps> = ({
+  lang,
   sourceImage,
   autoRunTrigger,
   onSetSourceImage,
   onSendTextToAirSync,
   onToast,
 }) => {
+  const t = getText(lang);
   const [caps, setCaps] = useState<OcrCapabilities | null>(null);
   const [engineMode, setEngineMode] = useState<OcrEngineMode>("wasm");
   const [wasmLang, setWasmLang] = useState("chi_sim+eng");
@@ -98,11 +107,14 @@ export const OcrView: React.FC<OcrViewProps> = ({
 
   const runOcr = async (imgToProcess = sourceImage) => {
     if (!imgToProcess) {
-      onToast("请先载入或粘贴需要提取文字的图像", "info");
+      onToast(
+        lang === "zh" ? "请先载入待识别图像" : "Please load an image first",
+        "info"
+      );
       return;
     }
     setRunning(true);
-    setProgressMsg("正在初始化识别引擎...");
+    setProgressMsg(t.ocr.recognizing);
     try {
       let res: OcrResultPayload;
       if (engineMode === "native") {
@@ -112,7 +124,6 @@ export const OcrView: React.FC<OcrViewProps> = ({
           setProgressMsg(`${status} (${pct}%)`);
         });
       } else {
-        setProgressMsg("正在请求 AI 视觉大模型...");
         res = await ocrRecognizeAi({
           imageBase64: imgToProcess,
           apiBase: aiCfg.apiBase,
@@ -124,10 +135,17 @@ export const OcrView: React.FC<OcrViewProps> = ({
       setOcrResult(res);
       setEditableText(res.text);
       if (!res.text.trim()) {
-        onToast("未在图像中检测到清晰的文字内容", "info");
+        onToast(
+          lang === "zh"
+            ? "未检测到清晰文字内容"
+            : "No clear text detected in image",
+          "info"
+        );
       } else {
         onToast(
-          `识别完成 (${res.elapsed_ms}ms)，共提取 ${res.text.length} 个字符`,
+          lang === "zh"
+            ? `识别完成 (${res.elapsed_ms}ms)，共 ${res.text.length} 字`
+            : `OCR completed (${res.elapsed_ms}ms), ${res.text.length} chars`,
           "success"
         );
       }
@@ -162,60 +180,68 @@ export const OcrView: React.FC<OcrViewProps> = ({
       .replace(/([^\n。！？.!?:：；;])\n(?=[^\n])/g, "$1 ")
       .replace(/([\u4e00-\u9fa5]) ([\u4e00-\u9fa5])/g, "$1$2");
     setEditableText(merged);
-    onToast("已智能合并段落断行", "info");
+    onToast(lang === "zh" ? "已合并断行" : "Merged line breaks", "info");
   };
 
   const handleCopyResult = async () => {
     if (!editableText.trim()) return;
     await copyTextToClipboard(editableText);
-    onToast("识别文本已复制到系统剪贴板", "success");
+    onToast(
+      lang === "zh" ? "已复制到系统剪贴板" : "Copied text to clipboard",
+      "success"
+    );
   };
 
   const handleExportTxt = async () => {
     if (!editableText.trim()) return;
     const path = await saveTextWithDialog(editableText);
-    if (path) onToast(`文本已导出至：${path}`, "success");
+    if (path)
+      onToast(
+        lang === "zh" ? `已导出至：${path}` : `Exported to: ${path}`,
+        "success"
+      );
   };
 
   return (
     <div className="ocr-split-layout">
-      {/* Left Column: Image Source & Engine Controls */}
       <section className="glass-card ocr-pane">
         <div className="card-header-bar">
           <h3>
-            <ScanText size={18} className="accent-icon" /> 待识别图像源
+            <ScanText size={18} className="accent-icon" /> {t.ocr.sourceTitle}
           </h3>
           <div className="action-btn-group">
             <button className="btn btn-sm btn-outline" onClick={handlePasteImg}>
-              <ClipboardPaste size={14} /> 粘贴剪贴板图
+              <ClipboardPaste size={14} /> {t.ocr.pasteImg}
             </button>
-            <button className="btn btn-sm btn-outline" onClick={handleImportImg}>
-              <FolderOpen size={14} /> 选择图片
+            <button
+              className="btn btn-sm btn-outline"
+              onClick={handleImportImg}
+            >
+              <FolderOpen size={14} /> {t.ocr.pickImg}
             </button>
           </div>
         </div>
 
-        {/* Engine Switcher */}
         <div className="engine-selector-bar">
           {caps?.native_offline_available && (
             <button
               className={`engine-chip ${engineMode === "native" ? "active" : ""}`}
               onClick={() => setEngineMode("native")}
             >
-              <Cpu size={14} /> 系统原生离线 (极速)
+              <Cpu size={14} /> {t.ocr.nativeEngine}
             </button>
           )}
           <button
             className={`engine-chip ${engineMode === "wasm" ? "active" : ""}`}
             onClick={() => setEngineMode("wasm")}
           >
-            <Globe size={14} /> 跨平台 WASM 离线
+            <Globe size={14} /> {t.ocr.wasmEngine}
           </button>
           <button
             className={`engine-chip ${engineMode === "ai" ? "active" : ""}`}
             onClick={() => setEngineMode("ai")}
           >
-            <Bot size={14} /> AI 视觉大模型
+            <Bot size={14} /> {t.ocr.aiEngine}
           </button>
 
           {engineMode === "wasm" && (
@@ -224,9 +250,9 @@ export const OcrView: React.FC<OcrViewProps> = ({
               value={wasmLang}
               onChange={(e) => setWasmLang(e.target.value)}
             >
-              <option value="chi_sim+eng">中英混合 (chi_sim+eng)</option>
-              <option value="eng">纯英文 (eng)</option>
-              <option value="chi_tra+eng">繁中+英文 (chi_tra+eng)</option>
+              <option value="chi_sim+eng">中文+EN (chi_sim+eng)</option>
+              <option value="eng">English (eng)</option>
+              <option value="chi_tra+eng">繁中+EN (chi_tra+eng)</option>
             </select>
           )}
 
@@ -235,41 +261,46 @@ export const OcrView: React.FC<OcrViewProps> = ({
               className="btn btn-sm btn-ghost"
               onClick={() => setShowAiConfig((v) => !v)}
             >
-              <Settings2 size={15} /> 接口设置
+              <Settings2 size={15} /> {t.ocr.apiConfig}
             </button>
           )}
         </div>
 
-        {/* Optional AI Config Drawer */}
         {engineMode === "ai" && showAiConfig && (
           <div className="ai-config-box">
             <div className="form-row-2col">
               <label>
-                <span>OpenAI 兼容 API Base URL</span>
+                <span>OpenAI API Base URL</span>
                 <input
                   type="text"
-                  placeholder="https://api.openai.com/v1 或本地 Ollama"
+                  placeholder="https://api.openai.com/v1"
                   value={aiCfg.apiBase}
-                  onChange={(e) => saveAiCfg({ ...aiCfg, apiBase: e.target.value })}
+                  onChange={(e) =>
+                    saveAiCfg({ ...aiCfg, apiBase: e.target.value })
+                  }
                 />
               </label>
               <label>
-                <span>视觉模型名称 (Model)</span>
+                <span>Vision Model</span>
                 <input
                   type="text"
-                  placeholder="gpt-4o-mini / gemini-2.5-flash / qwen-vl-max"
+                  placeholder="gpt-4o-mini / gemini-2.5-flash"
                   value={aiCfg.model}
-                  onChange={(e) => saveAiCfg({ ...aiCfg, model: e.target.value })}
+                  onChange={(e) =>
+                    saveAiCfg({ ...aiCfg, model: e.target.value })
+                  }
                 />
               </label>
             </div>
             <label>
-              <span>API Key (仅保存在本机本地存储)</span>
+              <span>API Key</span>
               <input
                 type="password"
                 placeholder="sk-..."
                 value={aiCfg.apiKey}
-                onChange={(e) => saveAiCfg({ ...aiCfg, apiKey: e.target.value })}
+                onChange={(e) =>
+                  saveAiCfg({ ...aiCfg, apiKey: e.target.value })
+                }
               />
             </label>
           </div>
@@ -281,8 +312,8 @@ export const OcrView: React.FC<OcrViewProps> = ({
           ) : (
             <div className="empty-placeholder">
               <ScanText size={40} strokeWidth={1.4} />
-              <p>从截图、白板或剪贴板载入图片</p>
-              <span>支持离线中英文混排提取与可选 AI 视觉高精度识别</span>
+              <p>{t.ocr.emptyTitle}</p>
+              <span>{t.ocr.emptySub}</span>
             </div>
           )}
         </div>
@@ -295,25 +326,25 @@ export const OcrView: React.FC<OcrViewProps> = ({
           {running ? (
             <>
               <Loader2 size={17} className="spin" />
-              <span>{progressMsg || "正在识别文字..."}</span>
+              <span>{progressMsg || t.ocr.recognizing}</span>
             </>
           ) : (
             <>
               <ScanText size={17} />
-              <span>立即开始图转文字识别</span>
+              <span>{t.ocr.startBtn}</span>
             </>
           )}
         </button>
       </section>
 
-      {/* Right Column: Editable Text Output */}
       <section className="glass-card ocr-pane">
         <div className="card-header-bar">
           <div>
-            <h3>识别结果编辑区</h3>
+            <h3>{t.ocr.resultTitle}</h3>
             {ocrResult && (
               <span className="meta-tag">
-                {ocrResult.engine} · {ocrResult.elapsed_ms}ms · {editableText.length} 字
+                {ocrResult.engine} · {ocrResult.elapsed_ms}ms ·{" "}
+                {editableText.length} {t.ocr.chars}
               </span>
             )}
           </div>
@@ -322,37 +353,36 @@ export const OcrView: React.FC<OcrViewProps> = ({
               className="btn btn-sm btn-ghost"
               disabled={!editableText}
               onClick={handleMergeLines}
-              title="智能合并多余换行"
             >
-              <WrapText size={15} /> 合并断行
+              <WrapText size={15} /> {t.ocr.mergeLines}
             </button>
             <button
               className="btn btn-sm btn-outline"
               disabled={!editableText}
               onClick={() => onSendTextToAirSync(editableText)}
             >
-              <Send size={14} /> 隔空发送
+              <Send size={14} /> {t.ocr.beamText}
             </button>
             <button
               className="btn btn-sm btn-secondary"
               disabled={!editableText}
               onClick={handleExportTxt}
             >
-              <Download size={14} /> 导出文档
+              <Download size={14} /> {t.ocr.exportDoc}
             </button>
             <button
               className="btn btn-sm btn-primary"
               disabled={!editableText}
               onClick={handleCopyResult}
             >
-              <ClipboardCheck size={15} /> 复制全文
+              <ClipboardCheck size={15} /> {t.ocr.copyAll}
             </button>
           </div>
         </div>
 
         <textarea
           className="ocr-result-textarea"
-          placeholder="识别出的文字将显示在这里，你可以直接编辑校对、一键复制或隔空投送到其他设备..."
+          placeholder={t.ocr.placeholder}
           value={editableText}
           onChange={(e) => setEditableText(e.target.value)}
         />

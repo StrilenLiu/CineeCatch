@@ -21,7 +21,13 @@ import {
   Type,
   Undo2,
 } from "lucide-react";
-import type { AnnotationShape, BoardBackground, DrawTool, Point } from "../types";
+import type {
+  AnnotationShape,
+  BoardBackground,
+  DrawTool,
+  LangCode,
+  Point,
+} from "../types";
 import {
   copyImageToClipboard,
   pickLocalImageAsDataUrl,
@@ -34,8 +40,10 @@ import {
   hitTestShape,
   translateShape,
 } from "../utils/canvasEngine";
+import { getText } from "../i18n";
 
 interface WhiteboardStudioViewProps {
+  lang: LangCode;
   baseImage: string | null;
   onClearBaseImage: () => void;
   onSetBaseImage: (dataUrl: string) => void;
@@ -58,6 +66,7 @@ const PALETTE = [
 ];
 
 export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
+  lang,
   baseImage,
   onClearBaseImage,
   onSetBaseImage,
@@ -65,6 +74,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   onSendToAirSync,
   onToast,
 }) => {
+  const t = getText(lang);
   const [tool, setTool] = useState<DrawTool>("pen");
   const [color, setColor] = useState("#ef4444");
   const [strokeWidth, setStrokeWidth] = useState(4);
@@ -90,7 +100,6 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Load base image when switched from screenshot or imported
   useEffect(() => {
     if (!baseImage) {
       setBgImgEl(null);
@@ -112,7 +121,6 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     img.src = baseImage;
   }, [baseImage]);
 
-  // Keyboard shortcuts for Undo / Redo / Delete selected
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (textEditor) return;
@@ -132,7 +140,6 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     return () => window.removeEventListener("keydown", handler);
   });
 
-  // Render Canvas
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -190,7 +197,6 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   };
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
     if (textEditor) {
       commitText();
       return;
@@ -201,6 +207,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     if (tool === "select") {
       for (let i = shapes.length - 1; i >= 0; i--) {
         if (hitTestShape(shapes[i], pt)) {
+          e.currentTarget.setPointerCapture(e.pointerId);
           setSelectedId(shapes[i].id);
           setDragMoveLast(pt);
           setUndoStack((prev) => [...prev.slice(-39), shapes]);
@@ -212,6 +219,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
       return;
     }
 
+    e.currentTarget.setPointerCapture(e.pointerId);
     setSelectedId(null);
 
     if (tool === "badge") {
@@ -339,7 +347,12 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     if (!dataUrl) return;
     try {
       await copyImageToClipboard(dataUrl);
-      onToast("白板画面已写入内存剪贴板，可直接 Ctrl+V 粘贴", "success");
+      onToast(
+        lang === "zh"
+          ? "白板画面已写入剪贴板 (Ctrl+V 粘贴)"
+          : "Whiteboard copied to clipboard",
+        "success"
+      );
     } catch (err) {
       onToast(String(err), "error");
     }
@@ -353,7 +366,11 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
         dataUrl,
         `CineeCatch_Board_${Date.now()}.png`
       );
-      if (saved) onToast(`已导出图像至：${saved}`, "success");
+      if (saved)
+        onToast(
+          lang === "zh" ? `已导出图像：${saved}` : `Saved: ${saved}`,
+          "success"
+        );
     } catch (err) {
       onToast(String(err), "error");
     }
@@ -365,14 +382,22 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     setUndoStack([]);
     setRedoStack([]);
     setBadgeSeq(1);
-    onToast("已切换至全新空白白板", "info");
+    onToast(
+      lang === "zh" ? "已切换至新建空白白板" : "Switched to new blank board",
+      "info"
+    );
   };
 
   const handleImportBackground = async () => {
     const picked = await pickLocalImageAsDataUrl();
     if (picked) {
       onSetBaseImage(picked.dataUrl);
-      onToast(`已载入标注底图：${picked.name}`, "success");
+      onToast(
+        lang === "zh"
+          ? `已载入底图：${picked.name}`
+          : `Loaded image: ${picked.name}`,
+        "success"
+      );
     }
   };
 
@@ -380,126 +405,137 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     try {
       const dataUrl = await readImageFromClipboard();
       onSetBaseImage(dataUrl);
-      onToast("已从剪贴板载入底图", "success");
+      onToast(
+        lang === "zh" ? "已从剪贴板载入底图" : "Pasted image onto board",
+        "success"
+      );
     } catch (err) {
       onToast(String(err), "error");
     }
   };
 
+  const toolButtons: readonly [DrawTool, React.FC<{ size?: number }>, string][] =
+    [
+      ["select", MousePointer, t.board.select],
+      ["pen", Pencil, t.board.pen],
+      ["highlighter", Highlighter, t.board.highlighter],
+      ["line", Minus, t.board.line],
+      ["arrow", ArrowUpRight, t.board.arrow],
+      ["rect", Square, t.board.rect],
+      ["ellipse", Circle, t.board.ellipse],
+      ["mosaic", Grid, t.board.mosaic],
+      ["badge", Hash, t.board.badge],
+      ["text", Type, t.board.text],
+    ];
+
   return (
     <div className="whiteboard-layout">
-      {/* Top Studio Toolbar */}
+      {/* Compact Studio Toolbar */}
       <div className="glass-card studio-toolbar">
         <div className="tool-cluster">
-          {(
-            [
-              ["select", MousePointer, "选择移动"],
-              ["pen", Pencil, "自由画笔"],
-              ["highlighter", Highlighter, "荧光笔"],
-              ["line", Minus, "直线"],
-              ["arrow", ArrowUpRight, "箭头"],
-              ["rect", Square, "矩形"],
-              ["ellipse", Circle, "椭圆"],
-              ["mosaic", Grid, "马赛克"],
-              ["badge", Hash, "序号标贴"],
-              ["text", Type, "文字批注"],
-            ] as const
-          ).map(([id, Icon, label]) => (
+          {toolButtons.map(([id, Icon, label]) => (
             <button
               key={id}
               title={label}
               className={`tool-icon-btn ${tool === id ? "active" : ""}`}
               onClick={() => setTool(id)}
             >
-              <Icon size={17} />
-              <span className="tool-label-mini">{label.slice(0, 2)}</span>
+              <Icon size={16} />
+              <span className="tool-label-mini">{label}</span>
             </button>
           ))}
         </div>
 
         <div className="toolbar-sep" />
 
-        <div className="palette-cluster">
-          {PALETTE.map((c) => (
-            <button
-              key={c}
-              className={`swatch-btn ${color === c ? "active" : ""}`}
-              style={{ backgroundColor: c }}
-              onClick={() => setColor(c)}
+        <div className="palette-and-history-row">
+          <div className="palette-cluster">
+            {PALETTE.map((c) => (
+              <button
+                key={c}
+                className={`swatch-btn ${color === c ? "active" : ""}`}
+                style={{ backgroundColor: c }}
+                onClick={() => setColor(c)}
+              />
+            ))}
+            <input
+              type="color"
+              value={color}
+              onChange={(e) => setColor(e.target.value)}
+              className="custom-color-input"
             />
-          ))}
-          <input
-            type="color"
-            title="自定义颜色"
-            value={color}
-            onChange={(e) => setColor(e.target.value)}
-            className="custom-color-input"
-          />
-          <input
-            type="range"
-            min={2}
-            max={14}
-            value={strokeWidth}
-            onChange={(e) => setStrokeWidth(Number(e.target.value))}
-            title={`笔触粗细: ${strokeWidth}px`}
-            className="stroke-slider"
-          />
-        </div>
+            <input
+              type="range"
+              min={2}
+              max={14}
+              value={strokeWidth}
+              onChange={(e) => setStrokeWidth(Number(e.target.value))}
+              title={`${strokeWidth}px`}
+              className="stroke-slider"
+            />
+          </div>
 
-        <div className="toolbar-sep" />
-
-        <div className="action-btn-group">
-          <button
-            className="btn btn-sm btn-ghost"
-            disabled={undoStack.length === 0}
-            onClick={handleUndo}
-            title="撤销 (Ctrl+Z)"
-          >
-            <Undo2 size={16} />
-          </button>
-          <button
-            className="btn btn-sm btn-ghost"
-            disabled={redoStack.length === 0}
-            onClick={handleRedo}
-            title="重做 (Ctrl+Y)"
-          >
-            <Redo2 size={16} />
-          </button>
-          <button
-            className="btn btn-sm btn-ghost"
-            disabled={shapes.length === 0}
-            onClick={() => {
-              pushHistory([]);
-              setBadgeSeq(1);
-            }}
-            title="清空涂鸦层（保留底图）"
-          >
-            <Eraser size={16} /> 清涂鸦
-          </button>
+          <div className="action-btn-group history-btns">
+            <button
+              className="btn btn-sm btn-ghost"
+              disabled={undoStack.length === 0}
+              onClick={handleUndo}
+              title="Ctrl+Z"
+            >
+              <Undo2 size={15} />
+            </button>
+            <button
+              className="btn btn-sm btn-ghost"
+              disabled={redoStack.length === 0}
+              onClick={handleRedo}
+              title="Ctrl+Y"
+            >
+              <Redo2 size={15} />
+            </button>
+            <button
+              className="btn btn-sm btn-ghost"
+              disabled={shapes.length === 0}
+              onClick={() => {
+                pushHistory([]);
+                setBadgeSeq(1);
+              }}
+            >
+              <Eraser size={15} /> {t.board.clear}
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Sub-bar: Background Mode & Export */}
+      {/* Sub-bar: Background & Export */}
       <div className="glass-card studio-subbar">
         <div className="action-btn-group">
-          <button className="btn btn-sm btn-outline" onClick={handleNewBlankBoard}>
-            <FilePlus2 size={15} /> 新建纯白板
+          <button
+            className="btn btn-sm btn-outline"
+            onClick={handleNewBlankBoard}
+          >
+            <FilePlus2 size={14} /> {t.board.newBoard}
           </button>
-          <button className="btn btn-sm btn-outline" onClick={handlePasteBackground}>
-            <ClipboardPaste size={15} /> 粘贴底图
+          <button
+            className="btn btn-sm btn-outline"
+            onClick={handlePasteBackground}
+          >
+            <ClipboardPaste size={14} /> {t.board.pasteBg}
           </button>
-          <button className="btn btn-sm btn-outline" onClick={handleImportBackground}>
-            <FolderOpen size={15} /> 导入底图
+          <button
+            className="btn btn-sm btn-outline"
+            onClick={handleImportBackground}
+          >
+            <FolderOpen size={14} /> {t.board.importBg}
           </button>
 
           {!bgImgEl && (
             <div className="bg-style-pills">
               {(
                 [
-                  ["white", "纯白"],
-                  ["grid", "方格"],
-                  ["dots", "点阵"],
-                  ["dark", "黑板"],
+                  ["white", t.board.bgWhite],
+                  ["grid", t.board.bgGrid],
+                  ["dots", t.board.bgDots],
+                  ["dark", t.board.bgDark],
                 ] as const
               ).map(([bgKey, label]) => (
                 <button
@@ -527,7 +563,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
               if (out) onSendToOcr(out);
             }}
           >
-            <ScanText size={15} /> 图转文
+            <ScanText size={14} /> {t.board.toOcr}
           </button>
           <button
             className="btn btn-sm btn-outline"
@@ -536,13 +572,16 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
               if (out) onSendToAirSync(out);
             }}
           >
-            <Send size={15} /> 隔空投送
+            <Send size={14} /> {t.board.toSync}
           </button>
-          <button className="btn btn-sm btn-secondary" onClick={handleSaveBoard}>
-            <Download size={15} /> 导出图像
+          <button
+            className="btn btn-sm btn-secondary"
+            onClick={handleSaveBoard}
+          >
+            <Download size={14} /> {t.board.exportImg}
           </button>
           <button className="btn btn-sm btn-primary" onClick={handleCopyBoard}>
-            <ClipboardCheck size={15} /> 复制到剪贴板
+            <ClipboardCheck size={14} /> {t.board.copyImg}
           </button>
         </div>
       </div>
@@ -552,7 +591,9 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
         <div className="canvas-frame">
           <canvas
             ref={canvasRef}
-            className="whiteboard-canvas"
+            className={`whiteboard-canvas ${
+              tool === "select" && !selectedId ? "scroll-friendly" : ""
+            }`}
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
@@ -566,7 +607,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
                 top: textEditor.cssPt.y,
                 color,
               }}
-              placeholder="输入文字 (Enter 确认, Shift+Enter 换行)"
+              placeholder={t.board.inputPlaceholder}
               value={textEditor.value}
               onChange={(e) =>
                 setTextEditor({ ...textEditor, value: e.target.value })

@@ -9,6 +9,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::Local;
 use futures_util::StreamExt;
 use parking_lot::RwLock;
@@ -23,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, sync::watch};
 use tower_http::cors::CorsLayer;
 
 const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
@@ -113,6 +114,9 @@ pub struct TransferProgressPayload {
     pub transferred_bytes: u64,
     pub total_bytes: u64,
     pub percent: f32,
+    pub speed_bps: u64,
+    /// "transferring" | "completed" | "cancelled" | "error"
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +153,7 @@ pub struct P2pState {
     peers: RwLock<HashMap<String, PeerEntry>>,
     pub history: RwLock<Vec<TransferRecord>>,
     pub last_synced_clipboard: RwLock<String>,
+    pub active_cancels: RwLock<HashMap<String, watch::Sender<bool>>>,
     pub app_handle: AppHandle,
 }
 
@@ -162,7 +167,6 @@ fn detect_best_physical_lan_ip() -> String {
                 }
                 let ip_s = v4.to_string();
                 let lower = name.to_lowercase();
-                // Skip common VPN / TUN / VM virtual adapters (Clash Meta 198.18.*, SSTAP, VMware, VirtualBox, WSL)
                 let is_virtual = ip_s.starts_with("198.18.")
                     || lower.contains("meta")
                     || lower.contains("clash")
@@ -191,31 +195,65 @@ fn detect_best_physical_lan_ip() -> String {
         .unwrap_or_else(|_| "127.0.0.1".to_string())
 }
 
+pub fn resolve_default_save_dir(app_handle: &AppHandle) -> PathBuf {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let candidates = [
+            app_handle.path().document_dir().ok().map(|d| d.join("Received")),
+            app_handle.path().app_data_dir().ok().map(|d| d.join("Received")),
+            Some(std::env::temp_dir().join("CineeCatch_Received")),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            if std::fs::create_dir_all(&cand).is_ok() {
+                return cand;
+            }
+        }
+        std::env::temp_dir()
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let candidates = [
+            dirs::download_dir().map(|d| d.join("CineeCatch")),
+            app_handle.path().document_dir().ok().map(|d| d.join("CineeCatch")),
+            app_handle.path().app_data_dir().ok().map(|d| d.join("Received")),
+            Some(std::env::temp_dir().join("CineeCatch_Received")),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            if std::fs::create_dir_all(&cand).is_ok() {
+                return cand;
+            }
+        }
+        std::env::temp_dir()
+    }
+}
+
 impl P2pState {
     pub fn new(app_handle: AppHandle) -> Arc<Self> {
         let host = hostname::get()
             .ok()
             .and_then(|h| h.into_string().ok())
-            .unwrap_or_else(|| "CineeCatch-Device".to_string());
+            .unwrap_or_else(|| "CineeCatch".to_string());
         let os = std::env::consts::OS.to_string();
         let ip = detect_best_physical_lan_ip();
+        let default_save_dir = resolve_default_save_dir(&app_handle);
 
-        let default_save_dir = dirs::download_dir()
-            .map(|d| d.join("CineeCatch"))
-            .or_else(|| app_handle.path().app_data_dir().ok().map(|d| d.join("Received")))
-            .unwrap_or_else(|| PathBuf::from("./CineeCatch_Received"));
-
-        let _ = std::fs::create_dir_all(&default_save_dir);
+        // Initialize last_synced_clipboard with current clipboard text so startup doesn't re-broadcast old text
+        let initial_clip = read_text_clipboard_internal(&app_handle).unwrap_or_default();
 
         let profile = LocalDeviceProfile {
             device_id: uuid::Uuid::new_v4().to_string(),
-            device_name: format!("{} ({})", host, os),
+            device_name: if host == "localhost" {
+                format!("CineeCatch ({})", os)
+            } else {
+                format!("{} ({})", host, os)
+            },
             os,
             local_ip: ip,
             http_port: DEFAULT_HTTP_PORT,
             pin_code: String::new(),
             auto_apply_clipboard: true,
-            auto_sync_clipboard: false,
+            auto_sync_clipboard: true, // Default ON per v0.3.0 requirement #3!
             save_dir: default_save_dir.to_string_lossy().to_string(),
         };
 
@@ -223,9 +261,31 @@ impl P2pState {
             profile: RwLock::new(profile),
             peers: RwLock::new(HashMap::new()),
             history: RwLock::new(Vec::new()),
-            last_synced_clipboard: RwLock::new(String::new()),
+            last_synced_clipboard: RwLock::new(initial_clip),
+            active_cancels: RwLock::new(HashMap::new()),
             app_handle,
         })
+    }
+
+    pub fn register_cancel_token(&self, transfer_id: &str) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        self.active_cancels
+            .write()
+            .insert(transfer_id.to_string(), tx);
+        rx
+    }
+
+    pub fn remove_cancel_token(&self, transfer_id: &str) {
+        self.active_cancels.write().remove(transfer_id);
+    }
+
+    pub fn trigger_cancel(&self, transfer_id: &str) -> bool {
+        if let Some(tx) = self.active_cancels.write().remove(transfer_id) {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn list_peers(&self) -> Vec<PeerDevice> {
@@ -266,7 +326,10 @@ impl P2pState {
     }
 }
 
-pub fn spawn_p2p_services(state: Arc<P2pState>) {
+pub fn spawn_p2p_services(
+    state: Arc<P2pState>,
+    cloud_state: Arc<crate::cloud_room::CloudRoomState>,
+) {
     let http_state = state.clone();
     tauri::async_runtime::spawn(async move {
         start_http_server(http_state).await;
@@ -279,7 +342,7 @@ pub fn spawn_p2p_services(state: Arc<P2pState>) {
 
     let watcher_state = state;
     tauri::async_runtime::spawn(async move {
-        start_clipboard_auto_sync(watcher_state).await;
+        start_clipboard_auto_sync(watcher_state, cloud_state).await;
     });
 }
 
@@ -353,7 +416,7 @@ fn verify_pin_or_query(
         query_pin.unwrap_or("")
     };
     if provided != expected_pin {
-        Err((StatusCode::UNAUTHORIZED, "配对 PIN 码不匹配".to_string()))
+        Err((StatusCode::UNAUTHORIZED, "PIN mismatch".to_string()))
     } else {
         Ok(())
     }
@@ -411,11 +474,11 @@ async fn handle_file_download(
             .and_then(|r| r.file_path.clone())
     };
 
-    let path_str = file_path_opt.ok_or((StatusCode::NOT_FOUND, "文件记录不存在".to_string()))?;
+    let path_str = file_path_opt.ok_or((StatusCode::NOT_FOUND, "File not found".to_string()))?;
     let path = PathBuf::from(&path_str);
     let meta = tokio::fs::metadata(&path)
         .await
-        .map_err(|_| (StatusCode::NOT_FOUND, "本机文件已被移动或删除".to_string()))?;
+        .map_err(|_| (StatusCode::NOT_FOUND, "File moved or deleted".to_string()))?;
 
     let filename = path
         .file_name()
@@ -427,7 +490,7 @@ async fn handle_file_download(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
+    let stream = tokio_util::io::ReaderStream::with_capacity(file, 128 * 1024);
     let body = Body::from_stream(stream);
 
     let mut resp = body.into_response();
@@ -465,11 +528,11 @@ async fn handle_clipboard_push(
         "text" => {
             let text = payload.text.unwrap_or_default();
             let size_bytes = text.len() as u64;
+            *state.last_synced_clipboard.write() = text.clone();
             if auto_apply {
-                *state.last_synced_clipboard.write() = text.clone();
                 let _ = write_text_clipboard_internal(&state.app_handle, &text);
             }
-            let preview: String = text.chars().take(80).collect();
+            let preview: String = text.chars().take(120).collect();
             state.push_history(TransferRecord {
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp: Local::now().format("%H:%M:%S").to_string(),
@@ -500,7 +563,7 @@ async fn handle_clipboard_push(
                 direction: "incoming".to_string(),
                 peer_name: payload.sender_name,
                 kind: "image".to_string(),
-                summary: "隔空截图 / 内存图像".to_string(),
+                summary: "Image".to_string(),
                 text_content: None,
                 image_base64: Some(data_url),
                 file_path: None,
@@ -510,7 +573,7 @@ async fn handle_clipboard_push(
         other => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                format!("不支持的剪贴板类型: {}", other),
+                format!("Unsupported clipboard kind: {}", other),
             ));
         }
     }
@@ -586,7 +649,7 @@ async fn handle_file_upload(
         .get("x-sender-name")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| urlencoding::decode(s).ok().map(|d| d.into_owned()))
-        .unwrap_or_else(|| "局域网设备".to_string());
+        .unwrap_or_else(|| "LAN Peer".to_string());
 
     let raw_file_name = headers
         .get("x-file-name")
@@ -600,68 +663,99 @@ async fn handle_file_upload(
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
-    let save_dir = PathBuf::from(&save_dir_str);
-    tokio::fs::create_dir_all(&save_dir).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("创建保存目录失败: {}", e),
-        )
-    })?;
+    let mut save_dir = PathBuf::from(&save_dir_str);
+    if tokio::fs::create_dir_all(&save_dir).await.is_err() {
+        save_dir = resolve_default_save_dir(&state.app_handle);
+        let _ = tokio::fs::create_dir_all(&save_dir).await;
+    }
 
     let dest_path = unique_dest_path(&save_dir, &safe_name);
     let mut out_file = tokio::fs::File::create(&dest_path).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("创建目标文件失败: {}", e),
+            format!("Create file failed: {}", e),
         )
     })?;
 
     let transfer_id = uuid::Uuid::new_v4().to_string();
+    let mut cancel_rx = state.register_cancel_token(&transfer_id);
     let mut stream = body.into_data_stream();
     let mut written: u64 = 0;
+    let started = Instant::now();
     let mut last_emit = Instant::now();
 
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("接收文件数据块中断: {}", e),
-            )
-        })?;
-        out_file.write_all(&chunk).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("写入磁盘失败: {}", e),
-            )
-        })?;
-        written += chunk.len() as u64;
+    loop {
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                drop(out_file);
+                let _ = tokio::fs::remove_file(&dest_path).await;
+                state.remove_cancel_token(&transfer_id);
+                let _ = state.app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id,
+                        file_name: safe_name,
+                        direction: "incoming".to_string(),
+                        transferred_bytes: written,
+                        total_bytes,
+                        percent: 0.0,
+                        speed_bps: 0,
+                        status: "cancelled".to_string(),
+                    },
+                );
+                return Err((StatusCode::GONE, "Cancelled by receiver".to_string()));
+            }
+            next_chunk = stream.next() => {
+                match next_chunk {
+                    Some(Ok(chunk)) => {
+                        out_file.write_all(&chunk).await.map_err(|e| {
+                            state.remove_cancel_token(&transfer_id);
+                            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                        })?;
+                        written += chunk.len() as u64;
 
-        if last_emit.elapsed() >= Duration::from_millis(120) {
-            let percent = if total_bytes > 0 {
-                (written as f32 / total_bytes as f32 * 100.0).min(100.0)
-            } else {
-                0.0
-            };
-            let _ = state.app_handle.emit(
-                "p2p://progress",
-                TransferProgressPayload {
-                    transfer_id: transfer_id.clone(),
-                    file_name: safe_name.clone(),
-                    direction: "incoming".to_string(),
-                    transferred_bytes: written,
-                    total_bytes,
-                    percent,
-                },
-            );
-            last_emit = Instant::now();
+                        if last_emit.elapsed() >= Duration::from_millis(120) {
+                            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                            let speed_bps = (written as f64 / elapsed) as u64;
+                            let percent = if total_bytes > 0 {
+                                (written as f32 / total_bytes as f32 * 100.0).min(100.0)
+                            } else {
+                                0.0
+                            };
+                            let _ = state.app_handle.emit(
+                                "p2p://progress",
+                                TransferProgressPayload {
+                                    transfer_id: transfer_id.clone(),
+                                    file_name: safe_name.clone(),
+                                    direction: "incoming".to_string(),
+                                    transferred_bytes: written,
+                                    total_bytes,
+                                    percent,
+                                    speed_bps,
+                                    status: "transferring".to_string(),
+                                },
+                            );
+                            last_emit = Instant::now();
+                        }
+                    }
+                    Some(Err(e)) => {
+                        state.remove_cancel_token(&transfer_id);
+                        let _ = tokio::fs::remove_file(&dest_path).await;
+                        return Err((StatusCode::BAD_REQUEST, format!("Stream interrupted: {}", e)));
+                    }
+                    None => break,
+                }
+            }
         }
     }
 
+    state.remove_cancel_token(&transfer_id);
     out_file
         .flush()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    let elapsed = started.elapsed().as_secs_f64().max(0.05);
     let _ = state.app_handle.emit(
         "p2p://progress",
         TransferProgressPayload {
@@ -671,6 +765,8 @@ async fn handle_file_upload(
             transferred_bytes: written,
             total_bytes: written.max(total_bytes),
             percent: 100.0,
+            speed_bps: (written as f64 / elapsed) as u64,
+            status: "completed".to_string(),
         },
     );
 
@@ -718,9 +814,7 @@ fn create_discovery_udp_socket() -> Result<tokio::net::UdpSocket, String> {
 pub async fn broadcast_presence_once(sock: &tokio::net::UdpSocket, state: &Arc<P2pState>) {
     let packet = {
         let mut prof = state.profile.write();
-        if let Ok(ip) = local_ip_address::local_ip() {
-            prof.local_ip = ip.to_string();
-        }
+        prof.local_ip = detect_best_physical_lan_ip();
         DiscoveryPacket {
             magic: MAGIC_HEADER.to_string(),
             device_id: prof.device_id.clone(),
@@ -798,8 +892,12 @@ async fn start_discovery_service(state: Arc<P2pState>) {
     }
 }
 
-async fn start_clipboard_auto_sync(state: Arc<P2pState>) {
-    let mut interval = tokio::time::interval(Duration::from_millis(1500));
+/// Real-time automatic clipboard text sync across BOTH LAN Peers AND Cross-Network Encrypted Room!
+async fn start_clipboard_auto_sync(
+    state: Arc<P2pState>,
+    cloud_state: Arc<crate::cloud_room::CloudRoomState>,
+) {
+    let mut interval = tokio::time::interval(Duration::from_millis(900));
     loop {
         interval.tick().await;
         let enabled = state.profile.read().auto_sync_clipboard;
@@ -807,9 +905,14 @@ async fn start_clipboard_auto_sync(state: Arc<P2pState>) {
             continue;
         }
 
+        let lan_peers = state.list_peers();
+        let cloud_connected = cloud_state.is_connected_with_peers();
+        if lan_peers.is_empty() && !cloud_connected {
+            continue;
+        }
+
         if let Ok(text) = read_text_clipboard_internal(&state.app_handle) {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
+            if text.trim().is_empty() {
                 continue;
             }
             let changed = {
@@ -822,8 +925,7 @@ async fn start_clipboard_auto_sync(state: Arc<P2pState>) {
                 }
             };
             if changed {
-                let peers = state.list_peers();
-                for p in peers {
+                for p in &lan_peers {
                     let _ = send_clipboard_to_peer_inner(
                         &state,
                         &p.ip,
@@ -835,6 +937,11 @@ async fn start_clipboard_auto_sync(state: Arc<P2pState>) {
                         None,
                     )
                     .await;
+                }
+                if cloud_connected {
+                    let _ = cloud_state
+                        .send_text(text, None, "Auto-Sync".to_string())
+                        .await;
                 }
             }
         }
@@ -913,10 +1020,10 @@ async fn send_clipboard_to_peer_inner(
         text.as_deref()
             .unwrap_or("")
             .chars()
-            .take(80)
+            .take(120)
             .collect::<String>()
     } else {
-        "隔空截图 / 内存图像".to_string()
+        "Image".to_string()
     };
 
     state.push_history(TransferRecord {
@@ -962,7 +1069,7 @@ pub fn p2p_get_qr_portal(p2p: tauri::State<'_, Arc<P2pState>>) -> Result<QrPorta
         )
     };
 
-    let code = QrCode::new(url.as_bytes()).map_err(|e| format!("生成二维码失败: {}", e))?;
+    let code = QrCode::new(url.as_bytes()).map_err(|e| format!("QR error: {}", e))?;
     let svg_qr = code
         .render::<svg::Color>()
         .min_dimensions(210, 210)
@@ -990,15 +1097,15 @@ pub fn p2p_share_to_portal(
         "text" => {
             let t = text.unwrap_or_default();
             if t.trim().is_empty() {
-                return Err("文本内容为空".to_string());
+                return Err("Empty text".to_string());
             }
-            let summary: String = t.chars().take(80).collect();
+            let summary: String = t.chars().take(120).collect();
             let size = t.len() as u64;
             p2p.push_history(TransferRecord {
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp: Local::now().format("%H:%M:%S").to_string(),
                 direction: "pc_shared".to_string(),
-                peer_name: "手机扫码端".to_string(),
+                peer_name: "QR Web".to_string(),
                 kind: "text".to_string(),
                 summary,
                 text_content: Some(t),
@@ -1010,7 +1117,7 @@ pub fn p2p_share_to_portal(
         "image" => {
             let img = image_base64.unwrap_or_default();
             if img.is_empty() {
-                return Err("图像内容为空".to_string());
+                return Err("Empty image".to_string());
             }
             let data_url = if img.starts_with("data:image/") {
                 img
@@ -1022,9 +1129,9 @@ pub fn p2p_share_to_portal(
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp: Local::now().format("%H:%M:%S").to_string(),
                 direction: "pc_shared".to_string(),
-                peer_name: "手机扫码端".to_string(),
+                peer_name: "QR Web".to_string(),
                 kind: "image".to_string(),
-                summary: "共享给手机的高清图像".to_string(),
+                summary: "Image".to_string(),
                 text_content: None,
                 image_base64: Some(data_url),
                 file_path: None,
@@ -1034,7 +1141,7 @@ pub fn p2p_share_to_portal(
         "file" => {
             let fp = file_path.unwrap_or_default();
             let path = PathBuf::from(&fp);
-            let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取文件: {}", e))?;
+            let meta = std::fs::metadata(&path).map_err(|e| format!("Read file failed: {}", e))?;
             let fname = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1044,7 +1151,7 @@ pub fn p2p_share_to_portal(
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp: Local::now().format("%H:%M:%S").to_string(),
                 direction: "pc_shared".to_string(),
-                peer_name: "手机扫码端".to_string(),
+                peer_name: "QR Web".to_string(),
                 kind: "file".to_string(),
                 summary: fname,
                 text_content: None,
@@ -1053,7 +1160,7 @@ pub fn p2p_share_to_portal(
                 size_bytes: meta.len(),
             });
         }
-        other => return Err(format!("不支持的共享类型: {}", other)),
+        other => return Err(format!("Unsupported kind: {}", other)),
     }
     Ok(())
 }
@@ -1067,10 +1174,33 @@ pub fn p2p_update_settings(
     auto_sync_clipboard: bool,
     save_dir: String,
 ) -> Result<LocalDeviceProfile, String> {
-    if !save_dir.trim().is_empty() {
-        std::fs::create_dir_all(save_dir.trim())
-            .map_err(|e| format!("无法创建接收目录: {}", e))?;
-    }
+    // On mobile (iOS/Android), sandbox directories outside app container are read-only;
+    // gracefully fall back to the verified app Documents/Received sandbox directory!
+    let resolved_dir = {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let trimmed = save_dir.trim();
+            if !trimmed.is_empty() && std::fs::create_dir_all(trimmed).is_ok() {
+                trimmed.to_string()
+            } else {
+                resolve_default_save_dir(&p2p.app_handle)
+                    .to_string_lossy()
+                    .to_string()
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let trimmed = save_dir.trim();
+            if !trimmed.is_empty() {
+                std::fs::create_dir_all(trimmed)
+                    .map_err(|e| format!("无法创建接收目录: {}", e))?;
+                trimmed.to_string()
+            } else {
+                p2p.profile.read().save_dir.clone()
+            }
+        }
+    };
+
     let mut prof = p2p.profile.write();
     if !device_name.trim().is_empty() {
         prof.device_name = device_name.trim().to_string();
@@ -1078,9 +1208,7 @@ pub fn p2p_update_settings(
     prof.pin_code = pin_code.trim().to_string();
     prof.auto_apply_clipboard = auto_apply_clipboard;
     prof.auto_sync_clipboard = auto_sync_clipboard;
-    if !save_dir.trim().is_empty() {
-        prof.save_dir = save_dir.trim().to_string();
-    }
+    prof.save_dir = resolved_dir;
     Ok(prof.clone())
 }
 
@@ -1098,7 +1226,7 @@ pub async fn p2p_add_manual_peer(
     let (ip, port) = if let Some((h, p)) = trimmed.rsplit_once(':') {
         let parsed_port = p
             .parse::<u16>()
-            .map_err(|_| "端口号格式无效".to_string())?;
+            .map_err(|_| "Invalid port".to_string())?;
         (h.to_string(), parsed_port)
     } else {
         (trimmed.to_string(), DEFAULT_HTTP_PORT)
@@ -1118,7 +1246,7 @@ pub async fn p2p_add_manual_peer(
         .map_err(|e| format!("无法连接到 {}:{} ({})", ip, port, e))?
         .json()
         .await
-        .map_err(|e| format!("目标不是有效的妙捕客户端: {}", e))?;
+        .map_err(|e| format!("目标不是有效的 CineeCatch 客户端: {}", e))?;
 
     if info.magic != MAGIC_HEADER {
         return Err("协议版本不匹配".to_string());
@@ -1215,17 +1343,21 @@ pub async fn p2p_send_file(
         .map_err(|e| format!("打开文件失败: {}", e))?;
 
     let transfer_id = uuid::Uuid::new_v4().to_string();
+    let mut cancel_rx = p2p.register_cancel_token(&transfer_id);
     let progress_id = transfer_id.clone();
     let progress_name = file_name.clone();
     let app_handle = p2p.app_handle.clone();
 
     let mut sent_bytes: u64 = 0;
+    let started = Instant::now();
     let mut last_emit = Instant::now();
     let reader_stream =
-        tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024).inspect(move |res| {
+        tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024).inspect(move |res| {
             if let Ok(bytes) = res {
                 sent_bytes += bytes.len() as u64;
                 if last_emit.elapsed() >= Duration::from_millis(120) || sent_bytes >= total_bytes {
+                    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                    let speed_bps = (sent_bytes as f64 / elapsed) as u64;
                     let percent = if total_bytes > 0 {
                         (sent_bytes as f32 / total_bytes as f32 * 100.0).min(100.0)
                     } else {
@@ -1240,6 +1372,8 @@ pub async fn p2p_send_file(
                             transferred_bytes: sent_bytes,
                             total_bytes,
                             percent,
+                            speed_bps,
+                            status: "transferring".to_string(),
                         },
                     );
                     last_emit = Instant::now();
@@ -1265,16 +1399,53 @@ pub async fn p2p_send_file(
         req = req.header("x-cineecatch-pin", pin_to_use);
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("文件传输失败: {}", e))?;
+    let send_fut = req.send();
+    let resp = tokio::select! {
+        _ = cancel_rx.changed() => {
+            p2p.remove_cancel_token(&transfer_id);
+            let _ = p2p.app_handle.emit(
+                "p2p://progress",
+                TransferProgressPayload {
+                    transfer_id,
+                    file_name,
+                    direction: "outgoing".to_string(),
+                    transferred_bytes: 0,
+                    total_bytes,
+                    percent: 0.0,
+                    speed_bps: 0,
+                    status: "cancelled".to_string(),
+                },
+            );
+            return Err("传输已取消".to_string());
+        }
+        r = send_fut => r.map_err(|e| {
+            p2p.remove_cancel_token(&transfer_id);
+            format!("文件传输失败: {}", e)
+        })?,
+    };
+
+    p2p.remove_cancel_token(&transfer_id);
 
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         return Err(format!("对方拒绝接收文件 ({}): {}", status, text));
     }
+
+    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+    let _ = p2p.app_handle.emit(
+        "p2p://progress",
+        TransferProgressPayload {
+            transfer_id: transfer_id.clone(),
+            file_name: file_name.clone(),
+            direction: "outgoing".to_string(),
+            transferred_bytes: total_bytes,
+            total_bytes,
+            percent: 100.0,
+            speed_bps: (total_bytes as f64 / elapsed) as u64,
+            status: "completed".to_string(),
+        },
+    );
 
     p2p.push_history(TransferRecord {
         id: transfer_id,
@@ -1290,6 +1461,131 @@ pub async fn p2p_send_file(
     });
 
     Ok(())
+}
+
+/// Stage uploaded bytes from mobile Photo Library / Camera / File input into writable sandbox temp dir
+#[tauri::command]
+pub async fn stage_temp_upload_file(
+    file_name: String,
+    base64_data: String,
+) -> Result<String, String> {
+    let clean = if let Some(idx) = base64_data.find("base64,") {
+        &base64_data[idx + 7..]
+    } else {
+        base64_data.as_str()
+    };
+    let bytes = BASE64
+        .decode(clean.trim())
+        .map_err(|e| format!("Base64 decode failed: {}", e))?;
+
+    let dir = std::env::temp_dir().join("cineecatch_staged");
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| format!("Create temp dir failed: {}", e))?;
+
+    let safe = sanitize_filename(&file_name);
+    let dest = unique_dest_path(&dir, &safe);
+    tokio::fs::write(&dest, &bytes)
+        .await
+        .map_err(|e| format!("Write temp file failed: {}", e))?;
+
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn cancel_active_transfer(
+    p2p: tauri::State<'_, Arc<P2pState>>,
+    cloud: tauri::State<'_, Arc<crate::cloud_room::CloudRoomState>>,
+    transfer_id: String,
+) -> bool {
+    let a = p2p.trigger_cancel(&transfer_id);
+    let b = cloud.trigger_cancel(&transfer_id);
+    a || b
+}
+
+#[tauri::command]
+pub fn open_received_file(file_path: String) -> Result<(), String> {
+    let path = PathBuf::from(&file_path);
+    if !path.exists() {
+        return Err("文件不存在或已被移动".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &file_path])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("打开文件失败: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&file_path)
+            .spawn()
+            .map_err(|e| format!("打开文件失败: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&file_path)
+            .spawn()
+            .map_err(|e| format!("打开文件失败: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Err("请在系统「文件 (Files)」App -> CineeCatch -> Received 目录中查看打开".to_string())
+    }
+}
+
+#[tauri::command]
+pub fn open_file_folder(file_path: String) -> Result<(), String> {
+    let path = PathBuf::from(&file_path);
+    if !path.exists() {
+        return Err("文件不存在或已被移动".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let norm = file_path.replace('/', "\\");
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", norm))
+            .spawn()
+            .map_err(|e| format!("打开目录失败: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-R", &file_path])
+            .spawn()
+            .map_err(|e| format!("打开目录失败: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
+    {
+        let dir = path.parent().unwrap_or(std::path::Path::new("."));
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("打开目录失败: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Err("iOS/Android 请在系统「文件」App 中浏览".to_string())
+    }
 }
 
 #[cfg(test)]

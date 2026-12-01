@@ -52,18 +52,19 @@ pub fn run() {
             app.manage(settings_state.clone());
             app.manage(cap_state.clone());
             app.manage(p2p_state.clone());
-            app.manage(cloud_state);
+            app.manage(cloud_state.clone());
 
-            // Launch LAN P2P discovery & transfer HTTP service
-            spawn_p2p_services(p2p_state);
+            // Launch LAN P2P + Auto-Clipboard Sync across LAN & Cloud Room
+            spawn_p2p_services(p2p_state, cloud_state);
 
-            // Desktop-only: System Tray, start-minimized & Global Shortcut
+            // Desktop-only: System Tray, window title, start-minimized & Global Shortcut
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 let initial_cfg = settings_state.get();
                 setup_desktop_features(app, cap_state, &initial_cfg.capture_shortcut)?;
-                if initial_cfg.start_minimized {
-                    if let Some(main_win) = app.get_webview_window("main") {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.set_title("CineeCatch v0.3.0");
+                    if initial_cfg.start_minimized {
                         let _ = main_win.hide();
                     }
                 }
@@ -93,6 +94,10 @@ pub fn run() {
             p2p::p2p_add_manual_peer,
             p2p::p2p_send_clipboard,
             p2p::p2p_send_file,
+            p2p::stage_temp_upload_file,
+            p2p::cancel_active_transfer,
+            p2p::open_received_file,
+            p2p::open_file_folder,
             cloud_room::cloud_get_status,
             cloud_room::cloud_join_room,
             cloud_room::cloud_leave_room,
@@ -111,7 +116,9 @@ pub fn register_desktop_capture_shortcut(
     shortcut_str: &str,
     cap_state: Arc<CaptureState>,
 ) -> Result<(), String> {
-    use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+    use tauri_plugin_global_shortcut::{
+        Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
+    };
 
     let _ = app_handle.global_shortcut().unregister_all();
 
@@ -153,18 +160,18 @@ fn setup_desktop_features(
         Emitter,
     };
 
-    let capture_i = MenuItem::with_id(app, "capture", "框选截图", true, None::<&str>)?;
-    let board_i = MenuItem::with_id(app, "whiteboard", "打开白板涂鸦", true, None::<&str>)?;
-    let settings_i = MenuItem::with_id(app, "settings", "软件设置", true, None::<&str>)?;
-    let show_i = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-    let quit_i = MenuItem::with_id(app, "quit", "彻底退出妙捕", true, None::<&str>)?;
+    let capture_i = MenuItem::with_id(app, "capture", "Capture Screen / 截图", true, None::<&str>)?;
+    let board_i = MenuItem::with_id(app, "whiteboard", "Whiteboard / 白板", true, None::<&str>)?;
+    let settings_i = MenuItem::with_id(app, "settings", "Settings / 设置", true, None::<&str>)?;
+    let show_i = MenuItem::with_id(app, "show", "Show CineeCatch / 主界面", true, None::<&str>)?;
+    let quit_i = MenuItem::with_id(app, "quit", "Quit / 退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&capture_i, &board_i, &settings_i, &show_i, &quit_i])?;
 
     let tray_cap_state = cap_state.clone();
     if let Some(default_icon) = app.default_window_icon().cloned() {
         let _tray = TrayIconBuilder::new()
             .icon(default_icon)
-            .tooltip("CineeCatch 妙捕 — 点击打开主界面")
+            .tooltip("CineeCatch v0.3.0")
             .menu(&menu)
             .on_menu_event(move |app_handle, event| match event.id.as_ref() {
                 "capture" => {

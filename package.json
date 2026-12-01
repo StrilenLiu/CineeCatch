@@ -1,7 +1,8 @@
 {
   "name": "cineecatch",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
+  "license": "GPL-3.0-only",
   "description": "CineeCatch (妙捕) — Cross-platform Screen Capture, Whiteboard, OCR & LAN P2P Shared Clipboard",
   "type": "module",
   "scripts": {

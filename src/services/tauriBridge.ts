@@ -32,7 +32,6 @@ export async function getPlatformInfo(): Promise<PlatformInfo> {
   return invoke<PlatformInfo>("get_platform_info");
 }
 
-// App Settings Commands
 export async function getAppSettings(): Promise<AppSettings> {
   if (!isTauriRuntime()) {
     return {
@@ -41,6 +40,8 @@ export async function getAppSettings(): Promise<AppSettings> {
       capture_shortcut: "Alt+S",
       hide_main_on_capture: true,
       default_image_format: "png",
+      language: "zh",
+      theme: "dark",
       saved_room_passphrase: "",
       relay_endpoint: "mqtts://broker.emqx.io:8883",
     };
@@ -142,9 +143,9 @@ export async function saveImageWithDialog(
   const filePath = await save({
     defaultPath: defaultName,
     filters: [
-      { name: "PNG 高清无损图像", extensions: ["png"] },
-      { name: "JPEG 压缩图像", extensions: ["jpg", "jpeg"] },
-      { name: "WebP 现代图像", extensions: ["webp"] },
+      { name: "PNG Image", extensions: ["png"] },
+      { name: "JPEG Image", extensions: ["jpg", "jpeg"] },
+      { name: "WebP Image", extensions: ["webp"] },
     ],
   });
   if (!filePath) return null;
@@ -159,7 +160,7 @@ export async function saveTextWithDialog(
   defaultName = `CineeCatch_OCR_${Date.now()}.txt`
 ): Promise<string | null> {
   if (!isTauriRuntime()) {
-    const blob = new Blob([content], { type: "text/plain;charset-utf-8" });
+    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -171,8 +172,8 @@ export async function saveTextWithDialog(
   const filePath = await save({
     defaultPath: defaultName,
     filters: [
-      { name: "文本文件", extensions: ["txt"] },
-      { name: "Markdown 文档", extensions: ["md"] },
+      { name: "Text File", extensions: ["txt"] },
+      { name: "Markdown", extensions: ["md"] },
     ],
   });
   if (!filePath) return null;
@@ -184,7 +185,9 @@ export async function pickLocalImageAsDataUrl(): Promise<{
   dataUrl: string;
   name: string;
 } | null> {
-  if (!isTauriRuntime()) {
+  // On mobile or web, HTML input[type=file] allows picking directly from iOS/Android Photo Library or Camera!
+  const isMobileEnv = /Android|iPhone|iPad/i.test(navigator.userAgent);
+  if (!isTauriRuntime() || isMobileEnv) {
     return new Promise((resolve) => {
       const input = document.createElement("input");
       input.type = "file";
@@ -205,7 +208,7 @@ export async function pickLocalImageAsDataUrl(): Promise<{
     multiple: false,
     filters: [
       {
-        name: "图像文件",
+        name: "Images",
         extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif"],
       },
     ],
@@ -244,6 +247,38 @@ export async function pickFilesForTransfer(): Promise<string[]> {
   return Array.isArray(selected) ? selected : [selected];
 }
 
+export async function stageBrowserFilesToTemp(files: FileList | File[]): Promise<string[]> {
+  const arr = Array.from(files);
+  const paths: string[] = [];
+  for (const f of arr) {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(new Error("Read file failed"));
+      reader.readAsDataURL(f);
+    });
+    const stagedPath = await invoke<string>("stage_temp_upload_file", {
+      fileName: f.name || `photo_${Date.now()}.jpg`,
+      base64Data: dataUrl,
+    });
+    paths.push(stagedPath);
+  }
+  return paths;
+}
+
+export async function cancelActiveTransfer(transferId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("cancel_active_transfer", { transferId });
+}
+
+export async function openReceivedFile(filePath: string): Promise<void> {
+  return invoke<void>("open_received_file", { filePath });
+}
+
+export async function openFileFolder(filePath: string): Promise<void> {
+  return invoke<void>("open_file_folder", { filePath });
+}
+
 export async function pickDirectoryDialog(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const selected = await open({
@@ -259,7 +294,7 @@ export async function getOcrCapabilities(): Promise<OcrCapabilities> {
   if (!isTauriRuntime()) {
     return {
       native_offline_available: false,
-      native_engine_name: "Tesseract WASM (内置离线)",
+      native_engine_name: "Tesseract WASM",
       wasm_offline_available: true,
       ai_vision_available: true,
     };
@@ -299,7 +334,7 @@ export async function ocrRecognizeWasm(
   const result = await Tesseract.recognize(imageBase64, lang, {
     logger: (m) => {
       if (onProgress && typeof m.progress === "number") {
-        onProgress(Math.round(m.progress * 100), m.status || "识别中...");
+        onProgress(Math.round(m.progress * 100), m.status || "Recognizing...");
       }
     },
   });
@@ -335,7 +370,7 @@ export async function p2pGetStatus(): Promise<{
         http_port: 53319,
         pin_code: "",
         auto_apply_clipboard: true,
-        auto_sync_clipboard: false,
+        auto_sync_clipboard: true,
         save_dir: "./Downloads/CineeCatch",
       },
       peers: [],

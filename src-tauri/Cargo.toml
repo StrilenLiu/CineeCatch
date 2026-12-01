@@ -1,6 +1,7 @@
 [package]
 name = "cineecatch"
-version = "0.2.0"
+version = "0.3.0"
+license = "GPL-3.0-only"
 description = "CineeCatch (妙捕) — Cross-platform Screen Capture, Whiteboard, OCR & Cross-Network Encrypted Shared Clipboard"
 authors = ["StrilenLiu"]
 edition = "2021"
