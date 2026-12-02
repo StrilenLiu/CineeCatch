@@ -1,8 +1,8 @@
 [package]
 name = "cineecatch"
-version = "0.3.0"
+version = "0.4.0"
 license = "GPL-3.0-only"
-description = "CineeCatch (妙捕) — Cross-platform Screen Capture, Whiteboard, OCR & Cross-Network Encrypted Shared Clipboard"
+description = "CineeCatch — Cross-platform Screen Capture, Whiteboard, OCR & Real-Time Encrypted Shared Clipboard"
 authors = ["StrilenLiu"]
 edition = "2021"
 
@@ -51,8 +51,11 @@ webpki-roots = "0.26"
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-global-shortcut = "2"
-xcap = "0.9"
 arboard = "3.4"
+
+# Use xcap only on Windows & Linux; macOS uses native AppKit/screencapture so macOS 10.15+ Intel Macs never fail with missing ScreenCaptureKit.framework!
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+xcap = "0.9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", features = [
@@ -64,3 +67,10 @@ windows = { version = "0.58", features = [
     "Foundation_Collections",
     "Globalization"
 ] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

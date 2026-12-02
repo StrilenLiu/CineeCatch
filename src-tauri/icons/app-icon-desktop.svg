@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bgGradDesktop" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3898EC" />
+      <stop offset="48%" stop-color="#5374F7" />
+      <stop offset="100%" stop-color="#7B4DFF" />
+    </linearGradient>
+    <filter id="softGlowDesktop" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="#1E293B" flood-opacity="0.18" />
+    </filter>
+  </defs>
+
+  <!-- Rounded Squircle for Desktop Taskbar / Dock -->
+  <rect x="52" y="52" width="920" height="920" rx="216" ry="216" fill="url(#bgGradDesktop)" />
+
+  <g filter="url(#softGlowDesktop)">
+    <path d="M256 400 V288 A28 28 0 0 1 284 260 H396 V324 H320 V400 Z" fill="#FFFFFF" />
+    <path d="M628 260 H740 A28 28 0 0 1 768 288 V400 H704 V324 H628 Z" fill="#FFFFFF" />
+    <path d="M256 624 V736 A28 28 0 0 0 284 764 H396 V700 H320 V624 Z" fill="#FFFFFF" />
+    <path d="M768 624 V736 A28 28 0 0 1 740 764 H628 V700 H704 V624 Z" fill="#FFFFFF" />
+    <circle cx="512" cy="512" r="130" fill="none" stroke="#FFFFFF" stroke-width="58" />
+    <circle cx="618" cy="402" r="35" fill="#2EE5B5" />
+  </g>
+</svg>

@@ -6,21 +6,32 @@ use tauri::{AppHandle, Manager};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
-    /// "minimize_to_tray" | "quit"
+    /// "minimize_to_tray" | "quit" (Default: "minimize_to_tray")
     pub close_action: String,
+    /// Default: false
     pub start_minimized: bool,
+    /// Default: "Alt+S"
     pub capture_shortcut: String,
+    /// Default: true
     pub hide_main_on_capture: bool,
-    /// "png" | "jpg" | "webp"
+    /// "png" | "jpg" | "webp" (Default: "png")
     pub default_image_format: String,
-    /// "zh" | "en"
+    /// "dots" | "grid" | "white" | "dark" (Default: "dots" per v0.4.0 standard)
+    pub default_board_bg: String,
+    /// "zh" | "en" (Default: "zh")
     pub language: String,
-    /// "dark" | "light" | "system"
+    /// "dark" | "light" | "system" (Default: "dark")
     pub theme: String,
     /// Saved cross-network passphrase room (auto-rejoin if non-empty)
     pub saved_room_passphrase: String,
     /// Default: "mqtts://broker.emqx.io:8883"
     pub relay_endpoint: String,
+    /// Persisted AirSync node preferences
+    pub device_name: String,
+    pub pin_code: String,
+    pub save_dir: String,
+    pub auto_apply_clipboard: bool,
+    pub auto_sync_clipboard: bool,
 }
 
 impl Default for AppSettings {
@@ -31,10 +42,16 @@ impl Default for AppSettings {
             capture_shortcut: "Alt+S".to_string(),
             hide_main_on_capture: true,
             default_image_format: "png".to_string(),
+            default_board_bg: "dots".to_string(),
             language: "zh".to_string(),
             theme: "dark".to_string(),
             saved_room_passphrase: String::new(),
             relay_endpoint: "mqtts://broker.emqx.io:8883".to_string(),
+            device_name: String::new(),
+            pin_code: String::new(),
+            save_dir: String::new(),
+            auto_apply_clipboard: true,
+            auto_sync_clipboard: true,
         }
     }
 }
@@ -52,15 +69,40 @@ impl SettingsState {
             .or_else(|_| app.path().app_data_dir())
             .unwrap_or_else(|_| std::env::temp_dir().join("cineecatch_cfg"));
         let _ = std::fs::create_dir_all(&dir);
-        let config_file = dir.join("settings_v3.json");
+        let config_file = dir.join("settings_v4.json");
 
-        // Migrate from v2 if v3 doesn't exist yet
+        // Seamless migration from v3 or v2 if v4 doesn't exist yet
+        let v3_file = dir.join("settings_v3.json");
         let v2_file = dir.join("settings_v2.json");
-        let loaded = std::fs::read_to_string(&config_file)
+        let mut loaded = std::fs::read_to_string(&config_file)
+            .or_else(|_| std::fs::read_to_string(&v3_file))
             .or_else(|_| std::fs::read_to_string(&v2_file))
             .ok()
             .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
             .unwrap_or_default();
+
+        // Normalize invalid/empty values to standard defaults
+        if loaded.language != "zh" && loaded.language != "en" {
+            loaded.language = "zh".to_string();
+        }
+        if loaded.theme != "dark" && loaded.theme != "light" && loaded.theme != "system" {
+            loaded.theme = "dark".to_string();
+        }
+        if loaded.default_board_bg.trim().is_empty() {
+            loaded.default_board_bg = "dots".to_string();
+        }
+        if loaded.default_image_format != "png"
+            && loaded.default_image_format != "jpg"
+            && loaded.default_image_format != "webp"
+        {
+            loaded.default_image_format = "png".to_string();
+        }
+        if loaded.capture_shortcut.trim().is_empty() {
+            loaded.capture_shortcut = "Alt+S".to_string();
+        }
+        if loaded.relay_endpoint.trim().is_empty() {
+            loaded.relay_endpoint = "mqtts://broker.emqx.io:8883".to_string();
+        }
 
         Arc::new(Self {
             inner: RwLock::new(loaded),
@@ -82,6 +124,23 @@ impl SettingsState {
             .map_err(|e| format!("写入配置文件失败: {}", e))?;
         *self.inner.write() = next.clone();
         Ok(next)
+    }
+
+    pub fn sync_p2p_fields(
+        &self,
+        device_name: &str,
+        pin_code: &str,
+        save_dir: &str,
+        auto_apply: bool,
+        auto_sync: bool,
+    ) {
+        let mut cur = self.get();
+        cur.device_name = device_name.to_string();
+        cur.pin_code = pin_code.to_string();
+        cur.save_dir = save_dir.to_string();
+        cur.auto_apply_clipboard = auto_apply;
+        cur.auto_sync_clipboard = auto_sync;
+        let _ = self.update(cur);
     }
 
     pub fn set_room_passphrase(&self, passphrase: &str, endpoint: Option<&str>) {
@@ -109,7 +168,16 @@ pub fn save_app_settings(
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     let prev = state.get();
-    let saved = state.update(settings.clone())?;
+    let mut merged = settings;
+    // Preserve P2P fields if caller didn't populate them
+    if merged.device_name.trim().is_empty() && !prev.device_name.trim().is_empty() {
+        merged.device_name = prev.device_name.clone();
+    }
+    if merged.save_dir.trim().is_empty() && !prev.save_dir.trim().is_empty() {
+        merged.save_dir = prev.save_dir.clone();
+    }
+
+    let saved = state.update(merged)?;
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if prev.capture_shortcut != saved.capture_shortcut {

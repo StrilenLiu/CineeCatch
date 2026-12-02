@@ -1,4 +1,4 @@
-name: Build & Release Multi-Platform (Win / macOS Universal & Intel / Linux / Android / iOS)
+name: Build & Release Multi-Platform (Win / macOS Universal & Legacy Intel / Linux / Android / iOS)
 
 on:
   push:
@@ -12,7 +12,7 @@ permissions:
   contents: write
 
 jobs:
-  # 1. Desktop Matrix: Windows (.msi / .exe), macOS Universal & Legacy Intel (.dmg), Linux (.deb / .AppImage)
+  # 1. Desktop Matrix: Windows (.msi / .exe), macOS Universal & Legacy Intel 10.15+ (.dmg), Linux (.deb / .AppImage)
   build-desktop:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
@@ -34,9 +34,19 @@ jobs:
 
     runs-on: ${{ matrix.platform }}
 
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "10.15"
+      CMAKE_OSX_DEPLOYMENT_TARGET: "10.15"
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Configure macOS 10.15 Catalina C/C++ deployment flags for legacy Intel Macs
+        if: matrix.platform == 'macos-latest'
+        run: |
+          echo "CFLAGS=-mmacosx-version-min=10.15" >> $GITHUB_ENV
+          echo "CXXFLAGS=-mmacosx-version-min=10.15" >> $GITHUB_ENV
 
       - name: Install Linux system dependencies (Tauri + xcap + arboard)
         if: matrix.platform == 'ubuntu-24.04'
@@ -85,15 +95,31 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MACOSX_DEPLOYMENT_TARGET: "10.15"
+          CMAKE_OSX_DEPLOYMENT_TARGET: "10.15"
         with:
           tagName: v__VERSION__
           releaseName: "CineeCatch (妙捕) v__VERSION__"
-          releaseBody: "Cross-platform Screen Capture, Whiteboard, Hybrid OCR & Zero-Click Cross-Network Clipboard/File AirSync."
+          releaseBody: "Cross-platform Screen Capture, Whiteboard, Hybrid OCR & Real-Time Multi-Format Shared Clipboard."
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
 
-  # 2. Mobile Build: Android (.apk) & Upload to Release
+      - name: Verify macOS binary compatibility (no ScreenCaptureKit, minos 10.15, ad-hoc signed)
+        if: matrix.platform == 'macos-latest'
+        run: |
+          APP_BIN=$(find src-tauri/target -path "*.app/Contents/MacOS/cineecatch" | head -n 1)
+          if [ -n "$APP_BIN" ]; then
+            echo "=== Linked Libraries ($APP_BIN) ==="
+            otool -L "$APP_BIN"
+            if otool -L "$APP_BIN" | grep -q "ScreenCaptureKit"; then
+              echo "ERROR: ScreenCaptureKit must not be linked for macOS 10.15 compatibility!"
+              exit 1
+            fi
+            echo "=== Code Signature ==="
+            codesign -dv --verbose=2 "$(dirname "$(dirname "$APP_BIN")")" || true
+          fi
+
+  # 2. Mobile Build: Android (.apk) with Vector SVG Icon & Upload to Release
   build-android:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
@@ -141,7 +167,7 @@ jobs:
           npm ci
           npm run build
 
-      - name: Initialize & Build Tauri Android APK
+      - name: Initialize, Apply Vector SVG Icon & Build Tauri Android APK
         run: |
           mkdir -p ~/.gradle/init.d
           cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
@@ -160,29 +186,30 @@ jobs:
           }
           EOF
           npx tauri android init --ci
+          npx tauri icon src-tauri/icons/app-icon-mobile.svg
           npx tauri android build --apk --target aarch64
           APK_PATH=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
-          cp "$APK_PATH" CineeCatch_0.3.0_android_arm64.apk
+          cp "$APK_PATH" CineeCatch_0.4.0_android_arm64.apk
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: CineeCatch-Android-APK
-          path: CineeCatch_0.3.0_android_arm64.apk
+          path: CineeCatch_0.4.0_android_arm64.apk
 
-      - name: Attach Android APK to GitHub Release v0.3.0
+      - name: Attach Android APK to GitHub Release v0.4.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           for i in 1 2 3 4 5; do
-            if gh release view v0.3.0 >/dev/null 2>&1; then
-              gh release upload v0.3.0 CineeCatch_0.3.0_android_arm64.apk --clobber
+            if gh release view v0.4.0 >/dev/null 2>&1; then
+              gh release upload v0.4.0 CineeCatch_0.4.0_android_arm64.apk --clobber
               break
             fi
             sleep 10
           done
 
-  # 3. Mobile Build: Unsigned iOS (.ipa) for Sideloadly / AltStore & Upload to Release
+  # 3. Mobile Build: Unsigned iOS (.ipa) with Vector SVG Icon & Upload to Release
   build-ios:
     runs-on: macos-latest
     steps:
@@ -210,9 +237,15 @@ jobs:
           npm ci
           npm run build
 
-      - name: Initialize iOS Project, Configure Sandbox/Photo/Camera Permissions & Package Unsigned IPA
+      - name: Initialize iOS Project, Apply Vector SVG Icon, Configure Permissions & Package Unsigned IPA
         run: |
           npx tauri ios init --ci
+
+          # Apply blue-purple focus vector SVG icon directly into iOS Assets.xcassets!
+          npx tauri icon src-tauri/icons/app-icon-mobile.svg
+          if [ -d "src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset" ]; then
+            cp -f src-tauri/icons/ios/*.png src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/ || true
+          fi
 
           # 1. Compile iOS arm64 static library with embedded web assets (custom-protocol)
           cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --release --features custom-protocol
@@ -233,9 +266,9 @@ jobs:
           for PLIST in src-tauri/gen/apple/*/Info.plist; do
             if [ -f "$PLIST" ]; then
               /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 'CineeCatch 妙捕需要访问本地局域网以发现同网设备并高速互传剪贴板与文件。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 'CineeCatch 妙捕需要访问本地局域网以发现同网设备并高速同步剪贴板与文件。'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string 'CineeCatch 妙捕需要访问相册以多选导入照片或视频进行白板涂鸦、OCR 图转文字及隔空投送。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string 'CineeCatch 妙捕需要访问相册以多选照片或视频进行白板涂鸦、OCR 图转文字及隔空快传。'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryAddUsageDescription" "$PLIST" 2>/dev/null || true
               /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string 'CineeCatch 妙捕需要保存图像至系统相册。'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$PLIST" 2>/dev/null || true
@@ -274,22 +307,22 @@ jobs:
           echo "Packaged iOS app bundle found at: $APP_DIR"
           mkdir -p ipa_stage/Payload
           cp -R "$APP_DIR" ipa_stage/Payload/
-          (cd ipa_stage && zip -qry ../CineeCatch_0.3.0_ios_unsigned.ipa Payload)
-          ls -lh CineeCatch_0.3.0_ios_unsigned.ipa
+          (cd ipa_stage && zip -qry ../CineeCatch_0.4.0_ios_unsigned.ipa Payload)
+          ls -lh CineeCatch_0.4.0_ios_unsigned.ipa
 
       - name: Upload Unsigned iOS IPA Artifact
         uses: actions/upload-artifact@v4
         with:
           name: CineeCatch-iOS-Unsigned-IPA
-          path: CineeCatch_0.3.0_ios_unsigned.ipa
+          path: CineeCatch_0.4.0_ios_unsigned.ipa
 
-      - name: Attach Unsigned iOS IPA to GitHub Release v0.3.0
+      - name: Attach Unsigned iOS IPA to GitHub Release v0.4.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           for i in 1 2 3 4 5; do
-            if gh release view v0.3.0 >/dev/null 2>&1; then
-              gh release upload v0.3.0 CineeCatch_0.3.0_ios_unsigned.ipa --clobber
+            if gh release view v0.4.0 >/dev/null 2>&1; then
+              gh release upload v0.4.0 CineeCatch_0.4.0_ios_unsigned.ipa --clobber
               break
             fi
             sleep 10

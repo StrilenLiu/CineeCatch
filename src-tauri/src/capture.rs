@@ -1,8 +1,10 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chrono::Local;
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::{io::Cursor, sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{io::Cursor, path::PathBuf, sync::Arc, time::Duration};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +36,159 @@ pub struct CaptureCompletedEvent {
     pub height: u32,
 }
 
+/// Real-time clipboard state displayed in the exclusive top zone of AirSync Workbench
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveClipboardState {
+    /// "empty" | "text" | "html" | "image" | "files"
+    pub kind: String,
+    /// "local" | peer device name
+    pub source_device: String,
+    /// "local" | "auto_synced" | "received" | "pushed"
+    pub sync_state: String,
+    pub summary: String,
+    pub text_preview: Option<String>,
+    pub html_content: Option<String>,
+    pub image_base64: Option<String>,
+    pub file_names: Vec<String>,
+    pub file_paths: Vec<String>,
+    pub size_bytes: u64,
+    pub updated_at: String,
+}
+
+impl Default for LiveClipboardState {
+    fn default() -> Self {
+        Self {
+            kind: "empty".to_string(),
+            source_device: String::new(),
+            sync_state: "local".to_string(),
+            summary: String::new(),
+            text_preview: None,
+            html_content: None,
+            image_base64: None,
+            file_names: Vec::new(),
+            file_paths: Vec::new(),
+            size_bytes: 0,
+            updated_at: String::new(),
+        }
+    }
+}
+
+/// Internal detected clipboard item across all OS formats
+#[derive(Debug, Clone)]
+pub enum DetectedClipboard {
+    Files {
+        paths: Vec<PathBuf>,
+        names: Vec<String>,
+        total_bytes: u64,
+        fingerprint: String,
+    },
+    RichText {
+        text: String,
+        html: String,
+        fingerprint: String,
+    },
+    Text {
+        text: String,
+        fingerprint: String,
+    },
+    Image {
+        image_base64: String,
+        width: u32,
+        height: u32,
+        size_bytes: u64,
+        fingerprint: String,
+    },
+}
+
+impl DetectedClipboard {
+    pub fn fingerprint(&self) -> &str {
+        match self {
+            Self::Files { fingerprint, .. }
+            | Self::RichText { fingerprint, .. }
+            | Self::Text { fingerprint, .. }
+            | Self::Image { fingerprint, .. } => fingerprint,
+        }
+    }
+
+    pub fn to_live_state(&self, source_device: &str, sync_state: &str) -> LiveClipboardState {
+        let now = Local::now().format("%H:%M:%S").to_string();
+        match self {
+            Self::Files {
+                paths,
+                names,
+                total_bytes,
+                ..
+            } => LiveClipboardState {
+                kind: "files".to_string(),
+                source_device: source_device.to_string(),
+                sync_state: sync_state.to_string(),
+                summary: names.join(", "),
+                text_preview: None,
+                html_content: None,
+                image_base64: None,
+                file_names: names.clone(),
+                file_paths: paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect(),
+                size_bytes: *total_bytes,
+                updated_at: now,
+            },
+            Self::RichText { text, html, .. } => {
+                let preview: String = text.chars().take(240).collect();
+                LiveClipboardState {
+                    kind: "html".to_string(),
+                    source_device: source_device.to_string(),
+                    sync_state: sync_state.to_string(),
+                    summary: preview.clone(),
+                    text_preview: Some(text.clone()),
+                    html_content: Some(html.clone()),
+                    image_base64: None,
+                    file_names: Vec::new(),
+                    file_paths: Vec::new(),
+                    size_bytes: (html.len() + text.len()) as u64,
+                    updated_at: now,
+                }
+            }
+            Self::Text { text, .. } => {
+                let preview: String = text.chars().take(240).collect();
+                LiveClipboardState {
+                    kind: "text".to_string(),
+                    source_device: source_device.to_string(),
+                    sync_state: sync_state.to_string(),
+                    summary: preview,
+                    text_preview: Some(text.clone()),
+                    html_content: None,
+                    image_base64: None,
+                    file_names: Vec::new(),
+                    file_paths: Vec::new(),
+                    size_bytes: text.len() as u64,
+                    updated_at: now,
+                }
+            }
+            Self::Image {
+                image_base64,
+                width,
+                height,
+                size_bytes,
+                ..
+            } => LiveClipboardState {
+                kind: "image".to_string(),
+                source_device: source_device.to_string(),
+                sync_state: sync_state.to_string(),
+                summary: format!("{}×{}", width, height),
+                text_preview: None,
+                html_content: None,
+                image_base64: Some(image_base64.clone()),
+                file_names: Vec::new(),
+                file_paths: Vec::new(),
+                size_bytes: *size_bytes,
+                updated_at: now,
+            },
+        }
+    }
+}
+
 pub struct CaptureState {
     pub latest_snapshot: RwLock<Option<CapturedScreenPayload>>,
     pub restore_main_on_close: RwLock<bool>,
@@ -48,6 +203,12 @@ impl CaptureState {
     }
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex::encode(h.finalize())
+}
+
 fn strip_data_url(input: &str) -> &str {
     if let Some(idx) = input.find("base64,") {
         &input[idx + 7..]
@@ -56,11 +217,19 @@ fn strip_data_url(input: &str) -> &str {
     }
 }
 
+pub fn decode_base64_bytes_clean(input: &str) -> Result<Vec<u8>, String> {
+    let raw = strip_data_url(input);
+    let filtered: Vec<u8> = raw
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    BASE64
+        .decode(&filtered)
+        .map_err(|e| format!("Base64 解码失败: {}", e))
+}
+
 pub fn decode_base64_image(image_base64: &str) -> Result<DynamicImage, String> {
-    let clean = strip_data_url(image_base64).trim();
-    let bytes = BASE64
-        .decode(clean)
-        .map_err(|e| format!("Base64 解码失败: {}", e))?;
+    let bytes = decode_base64_bytes_clean(image_base64)?;
     image::load_from_memory(&bytes).map_err(|e| format!("解析图像格式失败: {}", e))
 }
 
@@ -75,6 +244,157 @@ pub fn encode_rgba_to_png_data_url(img: &RgbaImage) -> Result<String, String> {
     ))
 }
 
+/// Fast multi-format clipboard detector:
+/// Checks File List -> Rich Text / HTML -> Plain Text -> Image/Screenshot.
+/// If `skip_if_matches` equals the computed fingerprint, skips heavy PNG encoding and returns `Ok(None)`.
+pub fn detect_clipboard_change(
+    app: &AppHandle,
+    skip_if_matches: Option<&str>,
+) -> Option<DetectedClipboard> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        let mut cb = arboard::Clipboard::new().ok()?;
+
+        // 1. Check copied files in Explorer / Finder / File Manager
+        if let Ok(paths) = cb.get().file_list() {
+            let valid_files: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+            if !valid_files.is_empty() {
+                let mut hasher = Sha256::new();
+                let mut names = Vec::with_capacity(valid_files.len());
+                let mut total_bytes = 0u64;
+                for p in &valid_files {
+                    hasher.update(p.to_string_lossy().as_bytes());
+                    if let Ok(meta) = std::fs::metadata(p) {
+                        total_bytes += meta.len();
+                        hasher.update(meta.len().to_le_bytes());
+                    }
+                    if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                        names.push(n.to_string());
+                    }
+                }
+                let fp = format!("files:{}", hex::encode(hasher.finalize()));
+                if skip_if_matches == Some(fp.as_str()) {
+                    return None;
+                }
+                return Some(DetectedClipboard::Files {
+                    paths: valid_files,
+                    names,
+                    total_bytes,
+                    fingerprint: fp,
+                });
+            }
+        }
+
+        // 2. Check Rich Text (HTML) + Plain Text
+        if let Ok(text) = cb.get_text() {
+            if !text.trim().is_empty() {
+                if let Ok(html) = cb.get().html() {
+                    let trimmed_html = html.trim();
+                    if !trimmed_html.is_empty() && trimmed_html.contains('<') && trimmed_html != text.trim() {
+                        let mut h = Sha256::new();
+                        h.update(text.as_bytes());
+                        h.update(b"|html|");
+                        h.update(trimmed_html.as_bytes());
+                        let fp = format!("html:{}", hex::encode(h.finalize()));
+                        if skip_if_matches == Some(fp.as_str()) {
+                            return None;
+                        }
+                        return Some(DetectedClipboard::RichText {
+                            text,
+                            html,
+                            fingerprint: fp,
+                        });
+                    }
+                }
+
+                let fp = format!("text:{}", sha256_hex(text.as_bytes()));
+                if skip_if_matches == Some(fp.as_str()) {
+                    return None;
+                }
+                return Some(DetectedClipboard::Text {
+                    text,
+                    fingerprint: fp,
+                });
+            }
+        }
+
+        // 3. Check Bitmap Image / Screenshot
+        if let Ok(img_data) = cb.get_image() {
+            let w = img_data.width as u32;
+            let h = img_data.height as u32;
+            if w > 0 && h > 0 && !img_data.bytes.is_empty() {
+                let mut hasher = Sha256::new();
+                hasher.update(w.to_le_bytes());
+                hasher.update(h.to_le_bytes());
+                hasher.update(img_data.bytes.as_ref());
+                let fp = format!("img:{}", hex::encode(hasher.finalize()));
+                if skip_if_matches == Some(fp.as_str()) {
+                    return None;
+                }
+                let rgba = RgbaImage::from_raw(w, h, img_data.bytes.into_owned())?;
+                let data_url = encode_rgba_to_png_data_url(&rgba).ok()?;
+                let size_bytes = (data_url.len() * 3 / 4) as u64;
+                return Some(DetectedClipboard::Image {
+                    image_base64: data_url,
+                    width: w,
+                    height: h,
+                    size_bytes,
+                    fingerprint: fp,
+                });
+            }
+        }
+
+        None
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri_plugin_clipboard_manager::ClipboardExt;
+
+        if let Ok(text) = app.clipboard().read_text() {
+            if !text.trim().is_empty() {
+                let fp = format!("text:{}", sha256_hex(text.as_bytes()));
+                if skip_if_matches == Some(fp.as_str()) {
+                    return None;
+                }
+                return Some(DetectedClipboard::Text {
+                    text,
+                    fingerprint: fp,
+                });
+            }
+        }
+
+        if let Ok(img) = app.clipboard().read_image() {
+            let w = img.width();
+            let h = img.height();
+            let raw = img.rgba();
+            if w > 0 && h > 0 && !raw.is_empty() {
+                let mut hasher = Sha256::new();
+                hasher.update(w.to_le_bytes());
+                hasher.update(h.to_le_bytes());
+                hasher.update(raw);
+                let fp = format!("img:{}", hex::encode(hasher.finalize()));
+                if skip_if_matches == Some(fp.as_str()) {
+                    return None;
+                }
+                let rgba = RgbaImage::from_raw(w, h, raw.to_vec())?;
+                let data_url = encode_rgba_to_png_data_url(&rgba).ok()?;
+                let size_bytes = (data_url.len() * 3 / 4) as u64;
+                return Some(DetectedClipboard::Image {
+                    image_base64: data_url,
+                    width: w,
+                    height: h,
+                    size_bytes,
+                    fingerprint: fp,
+                });
+            }
+        }
+
+        None
+    }
+}
+
 pub fn write_image_clipboard_internal(app: &AppHandle, image_base64: &str) -> Result<(), String> {
     let dyn_img = decode_base64_image(image_base64)?;
     let rgba = dyn_img.to_rgba8();
@@ -84,7 +404,8 @@ pub fn write_image_clipboard_internal(app: &AppHandle, image_base64: &str) -> Re
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let _ = app;
-        let mut cb = arboard::Clipboard::new().map_err(|e| format!("访问系统剪贴板失败: {}", e))?;
+        let mut cb =
+            arboard::Clipboard::new().map_err(|e| format!("访问系统剪贴板失败: {}", e))?;
         cb.set_image(arboard::ImageData {
             width: w as usize,
             height: h as usize,
@@ -109,7 +430,8 @@ pub fn read_image_clipboard_internal(app: &AppHandle) -> Result<String, String> 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let _ = app;
-        let mut cb = arboard::Clipboard::new().map_err(|e| format!("访问系统剪贴板失败: {}", e))?;
+        let mut cb =
+            arboard::Clipboard::new().map_err(|e| format!("访问系统剪贴板失败: {}", e))?;
         let img_data = cb
             .get_image()
             .map_err(|_| "当前剪贴板中没有图像内容".to_string())?;
@@ -153,6 +475,45 @@ pub fn write_text_clipboard_internal(app: &AppHandle, text: &str) -> Result<(), 
     }
 }
 
+pub fn write_html_clipboard_internal(
+    app: &AppHandle,
+    html: &str,
+    alt_text: &str,
+) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        let mut cb = arboard::Clipboard::new().map_err(|e| format!("访问剪贴板失败: {}", e))?;
+        cb.set_html(html.to_string(), Some(alt_text.to_string()))
+            .map_err(|e| format!("写入富文本剪贴板失败: {}", e))
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        write_text_clipboard_internal(app, alt_text)
+    }
+}
+
+pub fn write_files_clipboard_internal(app: &AppHandle, paths: &[PathBuf]) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut cb = arboard::Clipboard::new().map_err(|e| format!("访问剪贴板失败: {}", e))?;
+        cb.set()
+            .file_list(paths)
+            .map_err(|e| format!("写入文件到剪贴板失败: {}", e))
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, paths);
+        Ok(())
+    }
+}
+
 pub fn read_text_clipboard_internal(app: &AppHandle) -> Result<String, String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -185,9 +546,10 @@ pub fn get_platform_info() -> serde_json::Value {
 }
 
 #[tauri::command]
-pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn list_monitors(app: AppHandle) -> Result<Vec<MonitorInfo>, String> {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
+        let _ = app;
         let monitors = xcap::Monitor::all().map_err(|e| format!("枚举显示器失败: {}", e))?;
         let list = monitors
             .into_iter()
@@ -205,14 +567,55 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
         Ok(list)
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        let primary_name = app
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .and_then(|m| m.name().cloned());
+        let monitors = app
+            .available_monitors()
+            .map_err(|e| format!("枚举显示器失败: {}", e))?;
+        let list = monitors
+            .into_iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let name = m
+                    .name()
+                    .cloned()
+                    .unwrap_or_else(|| format!("Display {}", idx + 1));
+                let is_primary = primary_name
+                    .as_ref()
+                    .map(|pn| pn == &name)
+                    .unwrap_or(idx == 0);
+                let size = m.size();
+                let pos = m.position();
+                MonitorInfo {
+                    // 1-based display index matching `/usr/sbin/screencapture -D <idx>`
+                    id: (idx + 1) as u32,
+                    name,
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                    scale_factor: m.scale_factor() as f32,
+                    is_primary,
+                }
+            })
+            .collect();
+        Ok(list)
+    }
+
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
+        let _ = app;
         Ok(Vec::new())
     }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn capture_monitor_snapshot(monitor_id: Option<u32>) -> Result<CapturedScreenPayload, String> {
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn capture_monitor_snapshot(_app: &AppHandle, monitor_id: Option<u32>) -> Result<CapturedScreenPayload, String> {
     let monitors = xcap::Monitor::all().map_err(|e| format!("获取屏幕列表失败: {}", e))?;
     if monitors.is_empty() {
         return Err("未检测到可用显示器".to_string());
@@ -238,8 +641,8 @@ fn capture_monitor_snapshot(monitor_id: Option<u32>) -> Result<CapturedScreenPay
     let w = xcap_img.width();
     let h = xcap_img.height();
     let raw = xcap_img.into_raw();
-    let rgba = RgbaImage::from_raw(w, h, raw)
-        .ok_or_else(|| "转换屏幕像素缓冲区失败".to_string())?;
+    let rgba =
+        RgbaImage::from_raw(w, h, raw).ok_or_else(|| "转换屏幕像素缓冲区失败".to_string())?;
 
     let data_url = encode_rgba_to_png_data_url(&rgba)?;
     Ok(CapturedScreenPayload {
@@ -248,6 +651,52 @@ fn capture_monitor_snapshot(monitor_id: Option<u32>) -> Result<CapturedScreenPay
         height: h,
         scale_factor: target.scale_factor().unwrap_or(1.0),
         monitor_name: target.name().unwrap_or_else(|_| "Display".to_string()),
+    })
+}
+
+/// Native macOS 10.15+ (Intel & Apple Silicon) screen snapshot using `/usr/sbin/screencapture -x`
+/// Avoids linking macOS 12.3+ `ScreenCaptureKit.framework` so legacy Intel Macs launch cleanly!
+#[cfg(target_os = "macos")]
+fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<u32>) -> Result<CapturedScreenPayload, String> {
+    let display_idx = monitor_id.unwrap_or(1).max(1);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "cineecatch_snap_{}.png",
+        uuid::Uuid::new_v4()
+    ));
+    let tmp_str = tmp_path.to_string_lossy().to_string();
+
+    let status = std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-t", "png", "-D", &display_idx.to_string(), &tmp_str])
+        .status()
+        .map_err(|e| format!("调用 macOS 截屏组件失败: {}", e))?;
+
+    if !status.success() || !tmp_path.exists() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("macOS 截屏失败，请在「系统设置 → 隐私与安全性 → 录屏」中勾选允许 CineeCatch".to_string());
+    }
+
+    let png_bytes = std::fs::read(&tmp_path).map_err(|e| format!("读取截屏缓存失败: {}", e))?;
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let dyn_img = image::load_from_memory(&png_bytes)
+        .map_err(|e| format!("解码截屏图像失败: {}", e))?;
+    let w = dyn_img.width();
+    let h = dyn_img.height();
+
+    let scale_factor = app
+        .available_monitors()
+        .ok()
+        .and_then(|ms| ms.into_iter().nth((display_idx - 1) as usize))
+        .map(|m| m.scale_factor() as f32)
+        .unwrap_or(2.0);
+
+    let data_url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
+    Ok(CapturedScreenPayload {
+        image_base64: data_url,
+        width: w,
+        height: h,
+        scale_factor,
+        monitor_name: format!("Display {}", display_idx),
     })
 }
 
@@ -271,7 +720,8 @@ pub async fn capture_fullscreen(
             }
         }
 
-        let res = tokio::task::spawn_blocking(move || capture_monitor_snapshot(monitor_id))
+        let app_for_snap = app.clone();
+        let res = tokio::task::spawn_blocking(move || capture_monitor_snapshot(&app_for_snap, monitor_id))
             .await
             .map_err(|e| format!("截图任务异常: {}", e))?;
 
@@ -311,7 +761,9 @@ pub async fn trigger_region_capture_flow(
         let mut restore_main = false;
         if hide_main {
             if let Some(main_win) = app.get_webview_window("main") {
-                if main_win.is_visible().unwrap_or(false) && !main_win.is_minimized().unwrap_or(false) {
+                if main_win.is_visible().unwrap_or(false)
+                    && !main_win.is_minimized().unwrap_or(false)
+                {
                     let _ = main_win.hide();
                     restore_main = true;
                     tokio::time::sleep(Duration::from_millis(180)).await;
@@ -319,9 +771,11 @@ pub async fn trigger_region_capture_flow(
             }
         }
 
-        let snapshot = tokio::task::spawn_blocking(move || capture_monitor_snapshot(monitor_id))
-            .await
-            .map_err(|e| format!("截图线程异常: {}", e))??;
+        let app_for_snap = app.clone();
+        let snapshot =
+            tokio::task::spawn_blocking(move || capture_monitor_snapshot(&app_for_snap, monitor_id))
+                .await
+                .map_err(|e| format!("截图线程异常: {}", e))??;
 
         *cap_state.latest_snapshot.write() = Some(snapshot);
         *cap_state.restore_main_on_close.write() = restore_main;
@@ -331,7 +785,7 @@ pub async fn trigger_region_capture_flow(
             "capture-overlay",
             tauri::WebviewUrl::App("index.html?window=capture".into()),
         )
-        .title("CineeCatch 框选截图")
+        .title("CineeCatch Capture")
         .decorations(false)
         .fullscreen(true)
         .always_on_top(true)
@@ -408,7 +862,6 @@ pub fn finish_region_capture(
                 }
             }
         } else {
-            // For "whiteboard", "ocr", "p2p", "preview", always bring up the main window on desktop
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.unminimize();
@@ -467,7 +920,6 @@ pub fn save_image_file(image_base64: String, file_path: String) -> Result<String
 
     match ext.as_str() {
         "jpg" | "jpeg" => {
-            // Composite alpha onto white background before JPEG encoding
             let rgba = dyn_img.to_rgba8();
             let (w, h) = rgba.dimensions();
             let mut rgb = image::RgbImage::new(w, h);

@@ -6,6 +6,7 @@ import type {
   AppSettings,
   CapturedScreenPayload,
   CloudRoomStatus,
+  LiveClipboardState,
   LocalDeviceProfile,
   MonitorInfo,
   OcrCapabilities,
@@ -18,6 +19,19 @@ import type {
 
 export const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  close_action: "minimize_to_tray",
+  start_minimized: false,
+  capture_shortcut: "Alt+S",
+  hide_main_on_capture: true,
+  default_image_format: "png",
+  default_board_bg: "dots",
+  language: "zh",
+  theme: "dark",
+  saved_room_passphrase: "",
+  relay_endpoint: "mqtts://broker.emqx.io:8883",
+};
 
 export async function getPlatformInfo(): Promise<PlatformInfo> {
   if (!isTauriRuntime()) {
@@ -34,17 +48,7 @@ export async function getPlatformInfo(): Promise<PlatformInfo> {
 
 export async function getAppSettings(): Promise<AppSettings> {
   if (!isTauriRuntime()) {
-    return {
-      close_action: "minimize_to_tray",
-      start_minimized: false,
-      capture_shortcut: "Alt+S",
-      hide_main_on_capture: true,
-      default_image_format: "png",
-      language: "zh",
-      theme: "dark",
-      saved_room_passphrase: "",
-      relay_endpoint: "mqtts://broker.emqx.io:8883",
-    };
+    return { ...DEFAULT_APP_SETTINGS };
   }
   return invoke<AppSettings>("get_app_settings");
 }
@@ -185,7 +189,6 @@ export async function pickLocalImageAsDataUrl(): Promise<{
   dataUrl: string;
   name: string;
 } | null> {
-  // On mobile or web, HTML input[type=file] allows picking directly from iOS/Android Photo Library or Camera!
   const isMobileEnv = /Android|iPhone|iPad/i.test(navigator.userAgent);
   if (!isTauriRuntime() || isMobileEnv) {
     return new Promise((resolve) => {
@@ -247,19 +250,24 @@ export async function pickFilesForTransfer(): Promise<string[]> {
   return Array.isArray(selected) ? selected : [selected];
 }
 
-export async function stageBrowserFilesToTemp(files: FileList | File[]): Promise<string[]> {
+export async function stageBrowserFilesToTemp(
+  files: FileList | File[]
+): Promise<string[]> {
   const arr = Array.from(files);
   const paths: string[] = [];
   for (const f of arr) {
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(new Error("Read file failed"));
-      reader.readAsDataURL(f);
-    });
+    // Convert via ArrayBuffer in clean 32KB slices so huge photos/videos never corrupt Base64!
+    const buf = await f.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const parts: string[] = [];
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+    }
+    const b64 = btoa(parts.join(""));
     const stagedPath = await invoke<string>("stage_temp_upload_file", {
       fileName: f.name || `photo_${Date.now()}.jpg`,
-      base64Data: dataUrl,
+      base64Data: b64,
     });
     paths.push(stagedPath);
   }
@@ -354,17 +362,18 @@ export async function ocrRecognizeWasm(
   };
 }
 
-// LAN P2P Commands
+// LAN P2P & Live Clipboard Commands
 export async function p2pGetStatus(): Promise<{
   profile: LocalDeviceProfile;
   peers: PeerDevice[];
   history: TransferRecord[];
+  liveClipboard: LiveClipboardState;
 }> {
   if (!isTauriRuntime()) {
     return {
       profile: {
         device_id: "web-preview",
-        device_name: "Web Preview Device",
+        device_name: "Web Preview",
         os: "web",
         local_ip: "127.0.0.1",
         http_port: 53319,
@@ -375,12 +384,46 @@ export async function p2pGetStatus(): Promise<{
       },
       peers: [],
       history: [],
+      liveClipboard: {
+        kind: "empty",
+        source_device: "",
+        sync_state: "local",
+        summary: "",
+        file_names: [],
+        file_paths: [],
+        size_bytes: 0,
+        updated_at: "",
+      },
     };
   }
-  const [profile, peers, history] = await invoke<
-    [LocalDeviceProfile, PeerDevice[], TransferRecord[]]
+  const [profile, peers, history, liveClipboard] = await invoke<
+    [LocalDeviceProfile, PeerDevice[], TransferRecord[], LiveClipboardState]
   >("p2p_get_status");
-  return { profile, peers, history };
+  return { profile, peers, history, liveClipboard };
+}
+
+export async function p2pDeleteHistoryItem(
+  id: string
+): Promise<TransferRecord[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<TransferRecord[]>("p2p_delete_history_item", { id });
+}
+
+export async function p2pClearHistory(): Promise<TransferRecord[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<TransferRecord[]>("p2p_clear_history");
+}
+
+export async function pushCurrentClipboardAll(params: {
+  targetLanIds: string[];
+  targetCloudIds: string[];
+  pinCode?: string;
+}): Promise<LiveClipboardState> {
+  return invoke<LiveClipboardState>("push_current_clipboard_all", {
+    targetLanIds: params.targetLanIds,
+    targetCloudIds: params.targetCloudIds,
+    pinCode: params.pinCode ?? null,
+  });
 }
 
 export async function p2pGetQrPortal(): Promise<QrPortalInfo> {

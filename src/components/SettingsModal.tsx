@@ -6,11 +6,13 @@ import {
   Keyboard,
   Palette,
   Power,
+  RotateCcw,
   Settings,
   X,
 } from "lucide-react";
 import type {
   AppSettings,
+  BoardBackground,
   LangCode,
   LocalDeviceProfile,
   PlatformInfo,
@@ -28,6 +30,7 @@ interface SettingsModalProps {
   open: boolean;
   platform: PlatformInfo;
   settings: AppSettings;
+  onPreviewAppearance: (lang: LangCode, theme: ThemeMode) => void;
   onClose: () => void;
   onSaved: (next: AppSettings) => void;
   onToast: (msg: string, kind?: "success" | "error" | "info") => void;
@@ -37,6 +40,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   platform,
   settings,
+  onPreviewAppearance,
   onClose,
   onSaved,
   onToast,
@@ -69,22 +73,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!open) return null;
 
+  // Cancel / Backdrop / [×] -> revert live language & theme preview back to saved settings!
+  const handleCancelAndRevert = () => {
+    onPreviewAppearance(settings.language, settings.theme);
+    onClose();
+  };
+
+  const handleLanguageChange = (nextLang: LangCode) => {
+    setForm((prev) => {
+      onPreviewAppearance(nextLang, prev.theme);
+      return { ...prev, language: nextLang };
+    });
+  };
+
+  const handleThemeChange = (nextTheme: ThemeMode) => {
+    setForm((prev) => {
+      onPreviewAppearance(prev.language, nextTheme);
+      return { ...prev, theme: nextTheme };
+    });
+  };
+
   const handleSaveAll = async () => {
     setSaving(true);
     try {
-      const savedSettings = await saveAppSettings(form);
+      let updatedSaveDir = saveDir;
       if (profile) {
-        await p2pUpdateSettings({
+        const updatedProf = await p2pUpdateSettings({
           deviceName,
           pinCode,
           autoApplyClipboard: autoApply,
           autoSyncClipboard: autoSync,
-          saveDir: platform.is_mobile ? "" : saveDir,
+          saveDir,
         });
+        updatedSaveDir = updatedProf.save_dir;
       }
+      const savedSettings = await saveAppSettings({
+        ...form,
+        device_name: deviceName,
+        pin_code: pinCode,
+        save_dir: updatedSaveDir,
+        auto_apply_clipboard: autoApply,
+        auto_sync_clipboard: autoSync,
+      });
       onSaved(savedSettings);
       onToast(
-        form.language === "zh" ? "设置已保存并立即生效" : "Settings saved",
+        form.language === "zh" ? "设置已保存并生效" : "Settings saved",
         "success"
       );
       onClose();
@@ -96,22 +129,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={handleCancelAndRevert}>
       <div
         className="glass-card settings-modal-card"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="card-header-bar settings-modal-header">
           <h3>
-            <Settings size={19} className="accent-icon" /> {t.settings.title} (v0.3.0)
+            <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
+            (v0.4.0)
           </h3>
-          <button className="btn btn-sm btn-ghost" onClick={onClose}>
+          <button
+            className="btn btn-sm btn-ghost"
+            onClick={handleCancelAndRevert}
+          >
             <X size={17} />
           </button>
         </div>
 
         <div className="settings-modal-body">
-          {/* Section 1: Language, Theme & Window Behavior */}
+          {/* Section 1: Live Language & Theme + Window Behavior */}
           <div className="settings-section">
             <h4>
               <Palette size={15} /> {t.settings.generalSection}
@@ -124,11 +161,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="settings-select"
                   value={form.language}
                   onChange={(e) =>
-                    setForm({ ...form, language: e.target.value as LangCode })
+                    handleLanguageChange(e.target.value as LangCode)
                   }
                 >
-                  <option value="zh">简体中文 (Chinese)</option>
-                  <option value="en">English</option>
+                  <option value="zh">{t.settings.langZhOption}</option>
+                  <option value="en">{t.settings.langEnOption}</option>
                 </select>
               </label>
 
@@ -138,7 +175,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="settings-select"
                   value={form.theme}
                   onChange={(e) =>
-                    setForm({ ...form, theme: e.target.value as ThemeMode })
+                    handleThemeChange(e.target.value as ThemeMode)
                   }
                 >
                   <option value="dark">{t.settings.themeDark}</option>
@@ -150,7 +187,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {!platform.is_mobile && (
               <>
-                <div style={{ marginTop: 12, marginBottom: 6, fontSize: 12 }}>
+                <div style={{ marginTop: 11, marginBottom: 5, fontSize: 12 }}>
                   <span>{t.settings.closeBehaviorLabel}</span>
                 </div>
                 <div className="close-behavior-grid">
@@ -215,7 +252,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </div>
 
-          {/* Section 2: Capture & Format Preferences */}
+          {/* Section 2: Capture & Whiteboard Defaults */}
           <div className="settings-section">
             <h4>
               <Keyboard size={15} /> {t.settings.captureSection}
@@ -231,7 +268,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       setForm({ ...form, capture_shortcut: e.target.value })
                     }
                   >
-                    <option value="Alt+S">Alt + S</option>
+                    <option value="Alt+S">Alt + S (Default)</option>
                     <option value="Alt+A">Alt + A</option>
                     <option value="Ctrl+Shift+S">Ctrl + Shift + S</option>
                     <option value="Ctrl+Alt+A">Ctrl + Alt + A</option>
@@ -255,9 +292,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     })
                   }
                 >
-                  <option value="png">PNG</option>
+                  <option value="png">PNG (Default)</option>
                   <option value="jpg">JPEG</option>
                   <option value="webp">WebP</option>
+                </select>
+              </label>
+
+              <label>
+                <span>{t.settings.boardBgLabel}</span>
+                <select
+                  className="settings-select"
+                  value={form.default_board_bg || "dots"}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      default_board_bg: e.target.value as BoardBackground,
+                    })
+                  }
+                >
+                  <option value="dots">{t.settings.boardBgDots}</option>
+                  <option value="grid">{t.settings.boardBgGrid}</option>
+                  <option value="white">{t.settings.boardBgWhite}</option>
+                  <option value="dark">{t.settings.boardBgDark}</option>
                 </select>
               </label>
             </div>
@@ -276,7 +332,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </div>
 
-          {/* Section 3: Cross-Network & Auto-Sync Settings */}
+          {/* Section 3: Cross-Network & Default Save Directory (Both Desktop & Mobile!) */}
           <div className="settings-section">
             <h4>
               <Globe size={15} /> {t.settings.syncSection}
@@ -314,15 +370,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </label>
             </div>
 
-            {!platform.is_mobile && (
-              <label style={{ marginTop: 8 }}>
-                <span>{t.settings.saveDirLabel}</span>
-                <div className="input-with-btn">
-                  <input
-                    type="text"
-                    value={saveDir}
-                    onChange={(e) => setSaveDir(e.target.value)}
-                  />
+            <label style={{ marginTop: 9 }}>
+              <span>{t.settings.saveDirLabel}</span>
+              <div className="input-with-btn">
+                <input
+                  type="text"
+                  placeholder="CineeCatch"
+                  value={saveDir}
+                  onChange={(e) => setSaveDir(e.target.value)}
+                />
+                {!platform.is_mobile ? (
                   <button
                     className="btn btn-sm btn-outline"
                     onClick={async () => {
@@ -330,11 +387,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       if (d) setSaveDir(d);
                     }}
                   >
-                    <FolderOpen size={14} /> {t.settings.browseBtn}
+                    <FolderOpen size={13} /> {t.settings.browseBtn}
                   </button>
-                </div>
-              </label>
-            )}
+                ) : (
+                  <button
+                    className="btn btn-sm btn-outline"
+                    onClick={() => setSaveDir("CineeCatch")}
+                  >
+                    <RotateCcw size={13} /> {t.settings.resetDefaultBtn}
+                  </button>
+                )}
+              </div>
+              {platform.is_mobile && (
+                <span className="field-hint-mini">
+                  {t.settings.saveDirMobileHint}
+                </span>
+              )}
+            </label>
 
             <div className="toggle-stack" style={{ marginTop: 10 }}>
               <label className="checkbox-pill">
@@ -359,7 +428,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <div className="settings-modal-footer">
-          <button className="btn btn-outline" onClick={onClose}>
+          <button className="btn btn-outline" onClick={handleCancelAndRevert}>
             {t.settings.cancel}
           </button>
           <button
@@ -367,7 +436,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             disabled={saving}
             onClick={handleSaveAll}
           >
-            <CheckCircle2 size={16} />{" "}
+            <CheckCircle2 size={15} />{" "}
             {saving ? t.settings.saving : t.settings.save}
           </button>
         </div>

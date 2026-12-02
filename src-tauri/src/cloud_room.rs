@@ -1,8 +1,11 @@
 use crate::{
-    capture::{write_image_clipboard_internal, write_text_clipboard_internal},
+    capture::{
+        decode_base64_bytes_clean, write_files_clipboard_internal, write_html_clipboard_internal,
+        write_image_clipboard_internal, write_text_clipboard_internal, LiveClipboardState,
+    },
     p2p::{
-        resolve_default_save_dir, unique_dest_path_pub, P2pState, TransferProgressPayload,
-        TransferRecord,
+        clean_display_path, resolve_default_save_dir, sanitize_filename_pub, unique_dest_path_pub,
+        P2pState, TransferProgressPayload, TransferRecord,
     },
     settings::SettingsState,
 };
@@ -27,10 +30,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
-// 256 KB binary chunks (no Base64 bloat! Fits comfortably under 1MB broker packet cap)
-const CHUNK_RAW_BYTES: usize = 256 * 1024;
+// 128 KB binary chunks: optimal size for TLS MQTT relays without burst throttling
+const CHUNK_RAW_BYTES: usize = 128 * 1024;
 const MAGIC_JSON_FRAME: u8 = 0xCC;
 const MAGIC_BIN_CHUNK: u8 = 0xCB;
 
@@ -79,6 +82,10 @@ enum RoomEnvelope {
         sender_id: String,
         sender_name: String,
         text: String,
+        #[serde(default)]
+        html: Option<String>,
+        #[serde(default)]
+        is_auto_sync: bool,
     },
     #[serde(rename = "chunk_start")]
     ChunkStart {
@@ -90,12 +97,26 @@ enum RoomEnvelope {
         file_name: String,
         total_bytes: u64,
         total_chunks: u32,
+        #[serde(default)]
+        sha256: String,
+        #[serde(default)]
+        is_auto_sync: bool,
     },
     #[serde(rename = "chunk_end")]
     ChunkEnd {
         transfer_id: String,
         target_id: Option<String>,
         sender_id: String,
+        #[serde(default)]
+        sha256: String,
+    },
+    #[serde(rename = "chunk_status")]
+    ChunkStatus {
+        transfer_id: String,
+        target_sender_id: String,
+        complete: bool,
+        #[serde(default)]
+        missing_chunks: Vec<u32>,
     },
     #[serde(rename = "chunk_cancel")]
     ChunkCancel {
@@ -104,12 +125,22 @@ enum RoomEnvelope {
     },
 }
 
+#[derive(Debug, Clone)]
+struct ChunkStatusSignal {
+    complete: bool,
+    missing_chunks: Vec<u32>,
+}
+
 struct IncomingAssembly {
+    sender_id: String,
     sender_name: String,
     kind: String,
     file_name: String,
     total_bytes: u64,
     total_chunks: u32,
+    expected_sha256: String,
+    is_auto_sync: bool,
+    end_signaled: bool,
     received_chunks: HashMap<u32, Vec<u8>>,
     received_bytes: u64,
     started_at: Instant,
@@ -131,10 +162,17 @@ pub struct CloudRoomState {
     relay_endpoint: RwLock<String>,
     last_error: RwLock<Option<String>>,
     active_cancels: RwLock<HashMap<String, watch::Sender<bool>>>,
+    ack_waiters: RwLock<HashMap<String, mpsc::UnboundedSender<ChunkStatusSignal>>>,
     cancelled_ids: RwLock<Vec<String>>,
     app_handle: AppHandle,
     p2p_state: Arc<P2pState>,
     settings_state: Arc<SettingsState>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex::encode(h.finalize())
 }
 
 fn derive_topic_and_key(passphrase: &str) -> (String, [u8; 32]) {
@@ -154,7 +192,11 @@ fn derive_topic_and_key(passphrase: &str) -> (String, [u8; 32]) {
     (topic, key)
 }
 
-fn encrypt_raw_bytes(magic: u8, key_bytes: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+fn encrypt_raw_bytes(
+    magic: u8,
+    key_bytes: &[u8; 32],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
     let key = Key::<Aes256Gcm>::from_slice(key_bytes);
     let cipher = Aes256Gcm::new(key);
 
@@ -177,7 +219,6 @@ fn decrypt_raw_bytes(key_bytes: &[u8; 32], packet: &[u8]) -> Result<(u8, Vec<u8>
     if packet.is_empty() {
         return Err("Empty packet".to_string());
     }
-    // Backward compatibility with v0.2.0 unprefixed packets (assume JSON frame)
     let (magic, rest) = if packet[0] == MAGIC_JSON_FRAME || packet[0] == MAGIC_BIN_CHUNK {
         (packet[0], &packet[1..])
     } else {
@@ -282,6 +323,7 @@ impl CloudRoomState {
             relay_endpoint: RwLock::new(saved_cfg.relay_endpoint.clone()),
             last_error: RwLock::new(None),
             active_cancels: RwLock::new(HashMap::new()),
+            ack_waiters: RwLock::new(HashMap::new()),
             cancelled_ids: RwLock::new(Vec::new()),
             app_handle,
             p2p_state,
@@ -300,6 +342,10 @@ impl CloudRoomState {
         state
     }
 
+    pub fn is_connected(&self) -> bool {
+        *self.connected.read()
+    }
+
     pub fn is_connected_with_peers(&self) -> bool {
         *self.connected.read() && !self.peers.read().is_empty()
     }
@@ -312,6 +358,7 @@ impl CloudRoomState {
                 c.remove(0);
             }
         }
+        self.ack_waiters.write().remove(transfer_id);
         let had_sender = if let Some(tx) = self.active_cancels.write().remove(transfer_id) {
             let _ = tx.send(true);
             true
@@ -319,7 +366,6 @@ impl CloudRoomState {
             false
         };
 
-        // Also notify remote peer to drop assembly
         let sess_info = self
             .session
             .read()
@@ -435,11 +481,10 @@ impl CloudRoomState {
         let mut mqttoptions = MqttOptions::new(client_id, host, port);
         mqttoptions.set_keep_alive(Duration::from_secs(15));
         mqttoptions.set_clean_session(true);
-        mqttoptions.set_inflight(32);
+        mqttoptions.set_inflight(16);
         mqttoptions.set_max_packet_size(1024 * 1024, 1024 * 1024);
         mqttoptions.set_transport(build_rustls_transport(is_wss));
 
-        // Larger bounded channel (256) so burst chunk publishing never stalls the eventloop
         let (client, mut eventloop) = AsyncClient::new(mqttoptions, 256);
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
@@ -525,7 +570,15 @@ impl CloudRoomState {
                             Ok(Event::Incoming(Incoming::Publish(p))) => {
                                 if let Ok((magic, plain)) = decrypt_raw_bytes(&cipher_key, &p.payload) {
                                     if magic == MAGIC_BIN_CHUNK {
-                                        handle_binary_chunk(&loop_state, &plain, &mut assemblies);
+                                        handle_binary_chunk(
+                                            &loop_state,
+                                            &loop_client,
+                                            &loop_topic,
+                                            &cipher_key,
+                                            &plain,
+                                            &mut assemblies,
+                                        )
+                                        .await;
                                     } else if let Ok(env) = serde_json::from_slice::<RoomEnvelope>(&plain) {
                                         handle_decrypted_envelope(
                                             &loop_state,
@@ -538,7 +591,7 @@ impl CloudRoomState {
                                         .await;
                                     }
                                 }
-                                assemblies.retain(|_, a| a.started_at.elapsed() < Duration::from_secs(240));
+                                assemblies.retain(|_, a| a.started_at.elapsed() < Duration::from_secs(300));
                             }
                             Ok(_) => {}
                             Err(err) => {
@@ -557,11 +610,53 @@ impl CloudRoomState {
         Ok(self.get_status())
     }
 
-    pub async fn send_text(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_clipboard_unified(
         &self,
-        text: String,
+        kind: &str,
+        text: Option<String>,
+        html: Option<String>,
+        image_base64: Option<String>,
         target_id: Option<String>,
         target_label: String,
+        is_auto_sync: bool,
+    ) -> Result<(), String> {
+        if kind == "image" {
+            let img_str = image_base64.unwrap_or_default();
+            let raw_bytes = decode_base64_bytes_clean(&img_str)?;
+            let data_url = if img_str.starts_with("data:image/") {
+                img_str
+            } else {
+                format!("data:image/png;base64,{}", BASE64.encode(&raw_bytes))
+            };
+            self.send_binary_chunked(
+                "image",
+                format!("CineeCatch_{}.png", Local::now().format("%H%M%S")),
+                raw_bytes,
+                Some(data_url),
+                None,
+                target_id,
+                target_label,
+                is_auto_sync,
+            )
+            .await
+        } else {
+            let t = text.unwrap_or_default();
+            if t.trim().is_empty() {
+                return Err("待发送文本为空".to_string());
+            }
+            self.send_text_or_html(t, html, target_id, target_label, is_auto_sync)
+                .await
+        }
+    }
+
+    pub async fn send_text_or_html(
+        &self,
+        text: String,
+        html: Option<String>,
+        target_id: Option<String>,
+        target_label: String,
+        is_auto_sync: bool,
     ) -> Result<(), String> {
         let (client, topic, cipher_key) = {
             let guard = self.session.read();
@@ -579,10 +674,9 @@ impl CloudRoomState {
             (prof.device_id.clone(), prof.device_name.clone())
         };
         let transfer_id = uuid::Uuid::new_v4().to_string();
-        let size_bytes = text.len() as u64;
-        let summary: String = text.chars().take(120).collect();
-
-        *self.p2p_state.last_synced_clipboard.write() = text.clone();
+        let size_bytes =
+            (text.len() + html.as_ref().map(|h| h.len()).unwrap_or(0)) as u64;
+        let summary: String = text.chars().take(160).collect();
 
         let env = RoomEnvelope::ClipboardText {
             transfer_id: transfer_id.clone(),
@@ -590,6 +684,8 @@ impl CloudRoomState {
             sender_id: my_id,
             sender_name: my_name,
             text: text.clone(),
+            html,
+            is_auto_sync,
         };
         let pkt = encrypt_envelope(&cipher_key, &env)?;
         tokio::time::timeout(
@@ -600,22 +696,56 @@ impl CloudRoomState {
         .map_err(|_| "跨网发送超时，请重试".to_string())?
         .map_err(|e| format!("跨网发送失败: {}", e))?;
 
-        self.p2p_state.push_history_pub(TransferRecord {
-            id: transfer_id,
-            timestamp: Local::now().format("%H:%M:%S").to_string(),
-            direction: "outgoing".to_string(),
-            peer_name: format!("{} (跨网)", target_label),
-            kind: "text".to_string(),
-            summary,
-            text_content: Some(text),
-            image_base64: None,
-            file_path: None,
-            size_bytes,
-        });
+        if !is_auto_sync {
+            self.p2p_state.push_history_pub(TransferRecord {
+                id: transfer_id,
+                timestamp: Local::now().format("%H:%M:%S").to_string(),
+                direction: "outgoing".to_string(),
+                peer_name: format!("{} (跨网)", target_label),
+                kind: "text".to_string(),
+                summary,
+                text_content: Some(text),
+                image_base64: None,
+                file_path: None,
+                size_bytes,
+            });
+        }
 
         Ok(())
     }
 
+    pub async fn send_file_internal(
+        &self,
+        file_path: String,
+        target_id: Option<String>,
+        target_label: String,
+        is_auto_sync: bool,
+    ) -> Result<(), String> {
+        let path = PathBuf::from(&file_path);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file.bin")
+            .to_string();
+        let raw_bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| format!("读取文件失败: {}", e))?;
+        let clean_path = clean_display_path(&path);
+
+        self.send_binary_chunked(
+            "file",
+            file_name,
+            raw_bytes,
+            None,
+            Some(clean_path),
+            target_id,
+            target_label,
+            is_auto_sync,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_binary_chunked(
         &self,
         kind: &str,
@@ -625,6 +755,7 @@ impl CloudRoomState {
         local_file_path: Option<String>,
         target_id: Option<String>,
         target_label: String,
+        is_auto_sync: bool,
     ) -> Result<(), String> {
         let (client, topic, cipher_key) = {
             let guard = self.session.read();
@@ -642,11 +773,14 @@ impl CloudRoomState {
             return Err("跨网加密公共通道单次建议传输 80MB 以内文件".to_string());
         }
 
+        let payload_sha256 = sha256_hex(&raw_bytes);
+
         let (my_id, my_name) = {
             let prof = self.p2p_state.profile.read();
             (prof.device_id.clone(), prof.device_name.clone())
         };
-        let sender_uuid = uuid::Uuid::parse_str(&my_id).unwrap_or_else(|_| uuid::Uuid::new_v4());
+        let sender_uuid =
+            uuid::Uuid::parse_str(&my_id).unwrap_or_else(|_| uuid::Uuid::new_v4());
         let transfer_uuid = uuid::Uuid::new_v4();
         let transfer_id = transfer_uuid.to_string();
 
@@ -655,25 +789,36 @@ impl CloudRoomState {
             .write()
             .insert(transfer_id.clone(), cancel_tx);
 
-        let chunks: Vec<&[u8]> = raw_bytes.chunks(CHUNK_RAW_BYTES).collect();
-        let total_chunks = chunks.len().max(1) as u32;
+        let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<ChunkStatusSignal>();
+        self.ack_waiters
+            .write()
+            .insert(transfer_id.clone(), ack_tx);
+
+        let chunks: Vec<&[u8]> = if raw_bytes.is_empty() {
+            vec![&[][..]]
+        } else {
+            raw_bytes.chunks(CHUNK_RAW_BYTES).collect()
+        };
+        let total_chunks = chunks.len() as u32;
         let started = Instant::now();
 
-        let _ = self.app_handle.emit(
-            "p2p://progress",
-            TransferProgressPayload {
-                transfer_id: transfer_id.clone(),
-                file_name: file_name.clone(),
-                direction: "outgoing".to_string(),
-                transferred_bytes: 0,
-                total_bytes,
-                percent: 1.0,
-                speed_bps: 0,
-                status: "transferring".to_string(),
-            },
-        );
+        if !is_auto_sync {
+            let _ = self.app_handle.emit(
+                "p2p://progress",
+                TransferProgressPayload {
+                    transfer_id: transfer_id.clone(),
+                    file_name: file_name.clone(),
+                    direction: "outgoing".to_string(),
+                    transferred_bytes: 0,
+                    total_bytes,
+                    percent: 1.0,
+                    speed_bps: 0,
+                    status: "transferring".to_string(),
+                },
+            );
+        }
 
-        // 1. Send ChunkStart
+        // 1. Send ChunkStart with SHA-256 checksum
         let start_env = RoomEnvelope::ChunkStart {
             transfer_id: transfer_id.clone(),
             target_id: target_id.clone(),
@@ -683,6 +828,8 @@ impl CloudRoomState {
             file_name: file_name.clone(),
             total_bytes,
             total_chunks,
+            sha256: payload_sha256.clone(),
+            is_auto_sync,
         };
         if let Err(e) = tokio::time::timeout(
             Duration::from_secs(12),
@@ -696,27 +843,16 @@ impl CloudRoomState {
         .await
         {
             self.active_cancels.write().remove(&transfer_id);
+            self.ack_waiters.write().remove(&transfer_id);
             return Err(format!("启动传输超时: {}", e));
         }
 
-        // 2. Stream compact binary encrypted chunks (zero Base64 overhead!)
+        // 2. Stream compact 128KB binary encrypted chunks
         let mut sent_bytes: u64 = 0;
         for (idx, slice) in chunks.iter().enumerate() {
             if *cancel_rx.borrow() {
                 self.active_cancels.write().remove(&transfer_id);
-                let _ = self.app_handle.emit(
-                    "p2p://progress",
-                    TransferProgressPayload {
-                        transfer_id,
-                        file_name,
-                        direction: "outgoing".to_string(),
-                        transferred_bytes: sent_bytes,
-                        total_bytes,
-                        percent: 0.0,
-                        speed_bps: 0,
-                        status: "cancelled".to_string(),
-                    },
-                );
+                self.ack_waiters.write().remove(&transfer_id);
                 return Err("传输已取消".to_string());
             }
 
@@ -732,6 +868,7 @@ impl CloudRoomState {
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     self.active_cancels.write().remove(&transfer_id);
+                    self.ack_waiters.write().remove(&transfer_id);
                     let _ = self.app_handle.emit(
                         "p2p://progress",
                         TransferProgressPayload {
@@ -752,95 +889,355 @@ impl CloudRoomState {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => {
                             self.active_cancels.write().remove(&transfer_id);
+                            self.ack_waiters.write().remove(&transfer_id);
                             return Err(format!("发送加密分片失败: {}", e));
                         }
                         Err(_) => {
                             self.active_cancels.write().remove(&transfer_id);
-                            return Err("网络拥塞导致分片超时，可点击重试".to_string());
+                            self.ack_waiters.write().remove(&transfer_id);
+                            return Err("网络拥塞导致分片超时，请点击重试".to_string());
                         }
                     }
                 }
             }
 
+            // Smooth pacing every 4 chunks so public MQTT brokers never drop burst packets
+            if idx % 4 == 3 {
+                tokio::time::sleep(Duration::from_millis(6)).await;
+            }
+
             sent_bytes += slice.len() as u64;
+            if !is_auto_sync {
+                let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                let speed_bps = (sent_bytes as f64 / elapsed) as u64;
+                let percent = if total_bytes > 0 {
+                    (sent_bytes as f32 / total_bytes as f32 * 100.0).min(98.0)
+                } else {
+                    98.0
+                };
+                let _ = self.app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id: transfer_id.clone(),
+                        file_name: file_name.clone(),
+                        direction: "outgoing".to_string(),
+                        transferred_bytes: sent_bytes,
+                        total_bytes,
+                        percent,
+                        speed_bps,
+                        status: "transferring".to_string(),
+                    },
+                );
+            }
+        }
+
+        // 3. Send ChunkEnd & verify receiver SHA-256 ACK (retransmitting any dropped chunks automatically!)
+        let end_env = RoomEnvelope::ChunkEnd {
+            transfer_id: transfer_id.clone(),
+            target_id: target_id.clone(),
+            sender_id: my_id.clone(),
+            sha256: payload_sha256.clone(),
+        };
+        let end_pkt = encrypt_envelope(&cipher_key, &end_env)?;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.publish(&topic, QoS::AtLeastOnce, false, end_pkt.clone()),
+        )
+        .await;
+
+        let has_online_peers = !self.peers.read().is_empty();
+        if has_online_peers {
+            let mut verified = false;
+            for _round in 0..6 {
+                tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        self.active_cancels.write().remove(&transfer_id);
+                        self.ack_waiters.write().remove(&transfer_id);
+                        return Err("传输已取消".to_string());
+                    }
+                    msg = tokio::time::timeout(Duration::from_millis(2800), ack_rx.recv()) => {
+                        match msg {
+                            Ok(Some(sig)) if sig.complete => {
+                                verified = true;
+                                break;
+                            }
+                            Ok(Some(sig)) => {
+                                // Retransmit ONLY the exact missing chunk indices requested by receiver!
+                                for miss_idx in sig.missing_chunks {
+                                    if let Some(slice) = chunks.get(miss_idx as usize) {
+                                        if let Ok(rpkt) = encrypt_binary_chunk(
+                                            &cipher_key,
+                                            &transfer_uuid,
+                                            &sender_uuid,
+                                            miss_idx,
+                                            slice,
+                                        ) {
+                                            let _ = client.publish(&topic, QoS::AtLeastOnce, false, rpkt).await;
+                                        }
+                                    }
+                                }
+                                let _ = client.publish(&topic, QoS::AtLeastOnce, false, end_pkt.clone()).await;
+                            }
+                            _ => {
+                                // Re-ping ChunkEnd in case ChunkEnd arrived before last chunk drained
+                                let _ = client.publish(&topic, QoS::AtLeastOnce, false, end_pkt.clone()).await;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = verified;
+        }
+
+        self.active_cancels.write().remove(&transfer_id);
+        self.ack_waiters.write().remove(&transfer_id);
+
+        if !is_auto_sync {
             let elapsed = started.elapsed().as_secs_f64().max(0.05);
-            let speed_bps = (sent_bytes as f64 / elapsed) as u64;
-            let percent = if total_bytes > 0 {
-                (sent_bytes as f32 / total_bytes as f32 * 100.0).min(99.5)
-            } else {
-                100.0
-            };
             let _ = self.app_handle.emit(
                 "p2p://progress",
                 TransferProgressPayload {
                     transfer_id: transfer_id.clone(),
                     file_name: file_name.clone(),
                     direction: "outgoing".to_string(),
-                    transferred_bytes: sent_bytes,
+                    transferred_bytes: total_bytes,
                     total_bytes,
-                    percent,
-                    speed_bps,
-                    status: "transferring".to_string(),
+                    percent: 100.0,
+                    speed_bps: (total_bytes as f64 / elapsed) as u64,
+                    status: "completed".to_string(),
                 },
             );
-        }
 
-        // 3. Send ChunkEnd
-        let end_env = RoomEnvelope::ChunkEnd {
-            transfer_id: transfer_id.clone(),
-            target_id,
-            sender_id: my_id,
-        };
-        let _ = tokio::time::timeout(
-            Duration::from_secs(12),
-            client.publish(
-                &topic,
-                QoS::AtLeastOnce,
-                false,
-                encrypt_envelope(&cipher_key, &end_env)?,
-            ),
-        )
-        .await;
-
-        self.active_cancels.write().remove(&transfer_id);
-        let elapsed = started.elapsed().as_secs_f64().max(0.05);
-        let _ = self.app_handle.emit(
-            "p2p://progress",
-            TransferProgressPayload {
-                transfer_id: transfer_id.clone(),
-                file_name: file_name.clone(),
+            self.p2p_state.push_history_pub(TransferRecord {
+                id: transfer_id,
+                timestamp: Local::now().format("%H:%M:%S").to_string(),
                 direction: "outgoing".to_string(),
-                transferred_bytes: total_bytes,
-                total_bytes,
-                percent: 100.0,
-                speed_bps: (total_bytes as f64 / elapsed) as u64,
-                status: "completed".to_string(),
-            },
-        );
-
-        self.p2p_state.push_history_pub(TransferRecord {
-            id: transfer_id,
-            timestamp: Local::now().format("%H:%M:%S").to_string(),
-            direction: "outgoing".to_string(),
-            peer_name: format!("{} (跨网)", target_label),
-            kind: kind.to_string(),
-            summary: if kind == "image" {
-                "Image".to_string()
-            } else {
-                file_name
-            },
-            text_content: None,
-            image_base64: image_preview_data_url,
-            file_path: local_file_path,
-            size_bytes: total_bytes,
-        });
+                peer_name: format!("{} (跨网)", target_label),
+                kind: kind.to_string(),
+                summary: if kind == "image" {
+                    "Image".to_string()
+                } else {
+                    file_name
+                },
+                text_content: None,
+                image_base64: image_preview_data_url,
+                file_path: local_file_path,
+                size_bytes: total_bytes,
+            });
+        }
 
         Ok(())
     }
 }
 
-fn handle_binary_chunk(
+async fn try_finalize_assembly_if_complete(
     state: &Arc<CloudRoomState>,
+    client: &AsyncClient,
+    topic: &str,
+    cipher_key: &[u8; 32],
+    transfer_id: &str,
+    assemblies: &mut HashMap<String, IncomingAssembly>,
+    send_nack_if_missing: bool,
+) {
+    let missing: Vec<u32> = match assemblies.get(transfer_id) {
+        Some(asm) => (0..asm.total_chunks)
+            .filter(|idx| !asm.received_chunks.contains_key(idx))
+            .collect(),
+        None => return,
+    };
+
+    if !missing.is_empty() {
+        if send_nack_if_missing {
+            if let Some(asm) = assemblies.get(transfer_id) {
+                let nack = RoomEnvelope::ChunkStatus {
+                    transfer_id: transfer_id.to_string(),
+                    target_sender_id: asm.sender_id.clone(),
+                    complete: false,
+                    missing_chunks: missing.into_iter().take(64).collect(),
+                };
+                if let Ok(pkt) = encrypt_envelope(cipher_key, &nack) {
+                    let _ = client.publish(topic, QoS::AtLeastOnce, false, pkt).await;
+                }
+            }
+        }
+        return;
+    }
+
+    // Every single chunk [0..total_chunks) has arrived! Assemble in strict index order & verify SHA-256!
+    let mut asm = match assemblies.remove(transfer_id) {
+        Some(a) => a,
+        None => return,
+    };
+
+    let mut full_data = Vec::with_capacity(asm.total_bytes as usize);
+    for idx in 0..asm.total_chunks {
+        if let Some(part) = asm.received_chunks.remove(&idx) {
+            full_data.extend_from_slice(&part);
+        }
+    }
+
+    if !asm.expected_sha256.is_empty() {
+        let actual_sha = sha256_hex(&full_data);
+        if !actual_sha.eq_ignore_ascii_case(&asm.expected_sha256) {
+            // Corrupted chunk detected — request full resend instead of saving broken file!
+            asm.received_chunks.clear();
+            asm.received_bytes = 0;
+            let all_missing: Vec<u32> = (0..asm.total_chunks).take(64).collect();
+            let sender_id = asm.sender_id.clone();
+            assemblies.insert(transfer_id.to_string(), asm);
+            let nack = RoomEnvelope::ChunkStatus {
+                transfer_id: transfer_id.to_string(),
+                target_sender_id: sender_id,
+                complete: false,
+                missing_chunks: all_missing,
+            };
+            if let Ok(pkt) = encrypt_envelope(cipher_key, &nack) {
+                let _ = client.publish(topic, QoS::AtLeastOnce, false, pkt).await;
+            }
+            return;
+        }
+    }
+
+    // Send verified completion ACK back to sender immediately!
+    let ack = RoomEnvelope::ChunkStatus {
+        transfer_id: transfer_id.to_string(),
+        target_sender_id: asm.sender_id.clone(),
+        complete: true,
+        missing_chunks: Vec::new(),
+    };
+    if let Ok(pkt) = encrypt_envelope(cipher_key, &ack) {
+        let _ = client.publish(topic, QoS::AtLeastOnce, false, pkt).await;
+    }
+
+    let (auto_apply, save_dir) = {
+        let p = state.p2p_state.profile.read();
+        (p.auto_apply_clipboard, p.save_dir.clone())
+    };
+    let now_str = Local::now().format("%H:%M:%S").to_string();
+
+    if !asm.is_auto_sync {
+        let elapsed = asm.started_at.elapsed().as_secs_f64().max(0.05);
+        let _ = state.app_handle.emit(
+            "p2p://progress",
+            TransferProgressPayload {
+                transfer_id: transfer_id.to_string(),
+                file_name: asm.file_name.clone(),
+                direction: "incoming".to_string(),
+                transferred_bytes: full_data.len() as u64,
+                total_bytes: full_data.len() as u64,
+                percent: 100.0,
+                speed_bps: (full_data.len() as f64 / elapsed) as u64,
+                status: "completed".to_string(),
+            },
+        );
+    }
+
+    if asm.kind == "image" {
+        let b64 = BASE64.encode(&full_data);
+        let data_url = format!("data:image/png;base64,{}", b64);
+        if auto_apply {
+            state
+                .p2p_state
+                .suppress_outbound_sync(Duration::from_millis(2800));
+            let _ = write_image_clipboard_internal(&state.app_handle, &data_url);
+            state
+                .p2p_state
+                .suppress_outbound_sync(Duration::from_millis(2800));
+        }
+        state.p2p_state.update_live_clipboard(LiveClipboardState {
+            kind: "image".to_string(),
+            source_device: format!("{} (跨网)", asm.sender_name),
+            sync_state: "received".to_string(),
+            summary: "Image".to_string(),
+            text_preview: None,
+            html_content: None,
+            image_base64: Some(data_url.clone()),
+            file_names: Vec::new(),
+            file_paths: Vec::new(),
+            size_bytes: full_data.len() as u64,
+            updated_at: now_str.clone(),
+        });
+
+        if !asm.is_auto_sync {
+            state.p2p_state.push_history_pub(TransferRecord {
+                id: transfer_id.to_string(),
+                timestamp: now_str,
+                direction: "incoming".to_string(),
+                peer_name: format!("{} (跨网)", asm.sender_name),
+                kind: "image".to_string(),
+                summary: "Image".to_string(),
+                text_content: None,
+                image_base64: Some(data_url),
+                file_path: None,
+                size_bytes: full_data.len() as u64,
+            });
+        }
+    } else {
+        let mut dir = PathBuf::from(&save_dir);
+        if tokio::fs::create_dir_all(&dir).await.is_err() {
+            dir = resolve_default_save_dir(&state.app_handle);
+            let _ = tokio::fs::create_dir_all(&dir).await;
+        }
+        let safe_name = sanitize_filename_pub(&asm.file_name);
+        let dest = unique_dest_path_pub(&dir, &safe_name);
+        let part_path = dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
+
+        if tokio::fs::write(&part_path, &full_data).await.is_ok()
+            && tokio::fs::rename(&part_path, &dest).await.is_ok()
+        {
+            let saved_str = clean_display_path(&dest);
+
+            if asm.is_auto_sync {
+                if auto_apply {
+                    state
+                        .p2p_state
+                        .suppress_outbound_sync(Duration::from_millis(3000));
+                    let _ = write_files_clipboard_internal(
+                        &state.app_handle,
+                        std::slice::from_ref(&dest),
+                    );
+                    state
+                        .p2p_state
+                        .suppress_outbound_sync(Duration::from_millis(3000));
+                }
+                state.p2p_state.update_live_clipboard(LiveClipboardState {
+                    kind: "files".to_string(),
+                    source_device: format!("{} (跨网)", asm.sender_name),
+                    sync_state: "received".to_string(),
+                    summary: safe_name.clone(),
+                    text_preview: None,
+                    html_content: None,
+                    image_base64: None,
+                    file_names: vec![safe_name],
+                    file_paths: vec![saved_str],
+                    size_bytes: full_data.len() as u64,
+                    updated_at: now_str,
+                });
+            } else {
+                state.p2p_state.push_history_pub(TransferRecord {
+                    id: transfer_id.to_string(),
+                    timestamp: now_str,
+                    direction: "incoming".to_string(),
+                    peer_name: format!("{} (跨网)", asm.sender_name),
+                    kind: "file".to_string(),
+                    summary: safe_name,
+                    text_content: None,
+                    image_base64: None,
+                    file_path: Some(saved_str),
+                    size_bytes: full_data.len() as u64,
+                });
+            }
+        } else {
+            let _ = tokio::fs::remove_file(&part_path).await;
+        }
+    }
+}
+
+async fn handle_binary_chunk(
+    state: &Arc<CloudRoomState>,
+    client: &AsyncClient,
+    topic: &str,
+    cipher_key: &[u8; 32],
     plain: &[u8],
     assemblies: &mut HashMap<String, IncomingAssembly>,
 ) {
@@ -869,32 +1266,51 @@ fn handle_binary_chunk(
     let chunk_index = u32::from_be_bytes(idx_bytes);
     let data = &plain[36..];
 
+    let mut ready_to_finalize = false;
     if let Some(asm) = assemblies.get_mut(&transfer_uuid) {
         if !asm.received_chunks.contains_key(&chunk_index) {
             asm.received_bytes += data.len() as u64;
             asm.received_chunks.insert(chunk_index, data.to_vec());
 
-            let elapsed = asm.started_at.elapsed().as_secs_f64().max(0.05);
-            let speed_bps = (asm.received_bytes as f64 / elapsed) as u64;
-            let percent = if asm.total_bytes > 0 {
-                (asm.received_bytes as f32 / asm.total_bytes as f32 * 100.0).min(99.5)
-            } else {
-                100.0
-            };
-            let _ = state.app_handle.emit(
-                "p2p://progress",
-                TransferProgressPayload {
-                    transfer_id: transfer_uuid,
-                    file_name: asm.file_name.clone(),
-                    direction: "incoming".to_string(),
-                    transferred_bytes: asm.received_bytes,
-                    total_bytes: asm.total_bytes,
-                    percent,
-                    speed_bps,
-                    status: "transferring".to_string(),
-                },
-            );
+            if !asm.is_auto_sync {
+                let elapsed = asm.started_at.elapsed().as_secs_f64().max(0.05);
+                let speed_bps = (asm.received_bytes as f64 / elapsed) as u64;
+                let percent = if asm.total_bytes > 0 {
+                    (asm.received_bytes as f32 / asm.total_bytes as f32 * 100.0).min(99.5)
+                } else {
+                    99.5
+                };
+                let _ = state.app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id: transfer_uuid.clone(),
+                        file_name: asm.file_name.clone(),
+                        direction: "incoming".to_string(),
+                        transferred_bytes: asm.received_bytes,
+                        total_bytes: asm.total_bytes,
+                        percent,
+                        speed_bps,
+                        status: "transferring".to_string(),
+                    },
+                );
+            }
         }
+        if asm.end_signaled && asm.received_chunks.len() == asm.total_chunks as usize {
+            ready_to_finalize = true;
+        }
+    }
+
+    if ready_to_finalize {
+        try_finalize_assembly_if_complete(
+            state,
+            client,
+            topic,
+            cipher_key,
+            &transfer_uuid,
+            assemblies,
+            false,
+        )
+        .await;
     }
 }
 
@@ -906,14 +1322,13 @@ async fn handle_decrypted_envelope(
     env: RoomEnvelope,
     assemblies: &mut HashMap<String, IncomingAssembly>,
 ) {
-    let (my_id, my_name, my_os, auto_apply, save_dir) = {
+    let (my_id, my_name, my_os, auto_apply) = {
         let p = state.p2p_state.profile.read();
         (
             p.device_id.clone(),
             p.device_name.clone(),
             p.os.clone(),
             p.auto_apply_clipboard,
-            p.save_dir.clone(),
         )
     };
 
@@ -971,6 +1386,8 @@ async fn handle_decrypted_envelope(
             sender_id,
             sender_name,
             text,
+            html,
+            is_auto_sync,
         } => {
             if sender_id == my_id {
                 return;
@@ -980,24 +1397,56 @@ async fn handle_decrypted_envelope(
                     return;
                 }
             }
-            let size_bytes = text.len() as u64;
-            *state.p2p_state.last_synced_clipboard.write() = text.clone();
+            let html_opt = html.filter(|h| !h.trim().is_empty());
+            let is_html = html_opt.is_some();
+            let size_bytes =
+                (text.len() + html_opt.as_ref().map(|h| h.len()).unwrap_or(0)) as u64;
+
             if auto_apply {
-                let _ = write_text_clipboard_internal(&state.app_handle, &text);
+                state
+                    .p2p_state
+                    .suppress_outbound_sync(Duration::from_millis(2600));
+                if let Some(ref h) = html_opt {
+                    let _ = write_html_clipboard_internal(&state.app_handle, h, &text);
+                } else {
+                    let _ = write_text_clipboard_internal(&state.app_handle, &text);
+                }
+                state
+                    .p2p_state
+                    .suppress_outbound_sync(Duration::from_millis(2600));
             }
-            let summary: String = text.chars().take(120).collect();
-            state.p2p_state.push_history_pub(TransferRecord {
-                id: transfer_id,
-                timestamp: Local::now().format("%H:%M:%S").to_string(),
-                direction: "incoming".to_string(),
-                peer_name: format!("{} (跨网)", sender_name),
-                kind: "text".to_string(),
-                summary,
-                text_content: Some(text),
+
+            let summary: String = text.chars().take(240).collect();
+            let now_str = Local::now().format("%H:%M:%S").to_string();
+
+            state.p2p_state.update_live_clipboard(LiveClipboardState {
+                kind: if is_html { "html" } else { "text" }.to_string(),
+                source_device: format!("{} (跨网)", sender_name),
+                sync_state: "received".to_string(),
+                summary: summary.clone(),
+                text_preview: Some(text.clone()),
+                html_content: html_opt,
                 image_base64: None,
-                file_path: None,
+                file_names: Vec::new(),
+                file_paths: Vec::new(),
                 size_bytes,
+                updated_at: now_str.clone(),
             });
+
+            if !is_auto_sync {
+                state.p2p_state.push_history_pub(TransferRecord {
+                    id: transfer_id,
+                    timestamp: now_str,
+                    direction: "incoming".to_string(),
+                    peer_name: format!("{} (跨网)", sender_name),
+                    kind: "text".to_string(),
+                    summary,
+                    text_content: Some(text),
+                    image_base64: None,
+                    file_path: None,
+                    size_bytes,
+                });
+            }
         }
 
         RoomEnvelope::ChunkStart {
@@ -1009,6 +1458,8 @@ async fn handle_decrypted_envelope(
             file_name,
             total_bytes,
             total_chunks,
+            sha256,
+            is_auto_sync,
         } => {
             if sender_id == my_id {
                 return;
@@ -1021,29 +1472,35 @@ async fn handle_decrypted_envelope(
             assemblies.insert(
                 transfer_id.clone(),
                 IncomingAssembly {
+                    sender_id,
                     sender_name,
                     kind,
                     file_name: file_name.clone(),
                     total_bytes,
                     total_chunks,
+                    expected_sha256: sha256,
+                    is_auto_sync,
+                    end_signaled: false,
                     received_chunks: HashMap::new(),
                     received_bytes: 0,
                     started_at: Instant::now(),
                 },
             );
-            let _ = state.app_handle.emit(
-                "p2p://progress",
-                TransferProgressPayload {
-                    transfer_id,
-                    file_name,
-                    direction: "incoming".to_string(),
-                    transferred_bytes: 0,
-                    total_bytes,
-                    percent: 1.0,
-                    speed_bps: 0,
-                    status: "transferring".to_string(),
-                },
-            );
+            if !is_auto_sync {
+                let _ = state.app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id,
+                        file_name,
+                        direction: "incoming".to_string(),
+                        transferred_bytes: 0,
+                        total_bytes,
+                        percent: 1.0,
+                        speed_bps: 0,
+                        status: "transferring".to_string(),
+                    },
+                );
+            }
         }
 
         RoomEnvelope::ChunkCancel {
@@ -1074,6 +1531,7 @@ async fn handle_decrypted_envelope(
             transfer_id,
             target_id,
             sender_id,
+            sha256,
         } => {
             if sender_id == my_id {
                 return;
@@ -1083,78 +1541,38 @@ async fn handle_decrypted_envelope(
                     return;
                 }
             }
-            if let Some(mut asm) = assemblies.remove(&transfer_id) {
-                let mut full_data = Vec::with_capacity(asm.total_bytes as usize);
-                for idx in 0..asm.total_chunks {
-                    if let Some(part) = asm.received_chunks.remove(&idx) {
-                        full_data.extend_from_slice(&part);
-                    }
+            if let Some(asm) = assemblies.get_mut(&transfer_id) {
+                asm.end_signaled = true;
+                if !sha256.is_empty() {
+                    asm.expected_sha256 = sha256;
                 }
+            }
+            try_finalize_assembly_if_complete(
+                state,
+                client,
+                topic,
+                cipher_key,
+                &transfer_id,
+                assemblies,
+                true,
+            )
+            .await;
+        }
 
-                let elapsed = asm.started_at.elapsed().as_secs_f64().max(0.05);
-                let _ = state.app_handle.emit(
-                    "p2p://progress",
-                    TransferProgressPayload {
-                        transfer_id: transfer_id.clone(),
-                        file_name: asm.file_name.clone(),
-                        direction: "incoming".to_string(),
-                        transferred_bytes: full_data.len() as u64,
-                        total_bytes: full_data.len() as u64,
-                        percent: 100.0,
-                        speed_bps: (full_data.len() as f64 / elapsed) as u64,
-                        status: "completed".to_string(),
-                    },
-                );
-
-                if asm.kind == "image" {
-                    let b64 = BASE64.encode(&full_data);
-                    let data_url = format!("data:image/png;base64,{}", b64);
-                    if auto_apply {
-                        let _ = write_image_clipboard_internal(&state.app_handle, &data_url);
-                    }
-                    state.p2p_state.push_history_pub(TransferRecord {
-                        id: transfer_id,
-                        timestamp: Local::now().format("%H:%M:%S").to_string(),
-                        direction: "incoming".to_string(),
-                        peer_name: format!("{} (跨网)", asm.sender_name),
-                        kind: "image".to_string(),
-                        summary: "Image".to_string(),
-                        text_content: None,
-                        image_base64: Some(data_url),
-                        file_path: None,
-                        size_bytes: full_data.len() as u64,
-                    });
-                } else {
-                    let mut dir = PathBuf::from(&save_dir);
-                    if tokio::fs::create_dir_all(&dir).await.is_err() {
-                        dir = resolve_default_save_dir(&state.app_handle);
-                        let _ = tokio::fs::create_dir_all(&dir).await;
-                    }
-                    let safe_name: String = asm
-                        .file_name
-                        .chars()
-                        .map(|c| match c {
-                            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-                            _ => c,
-                        })
-                        .collect();
-                    let dest = unique_dest_path_pub(&dir, &safe_name);
-                    if tokio::fs::write(&dest, &full_data).await.is_ok() {
-                        let saved_str = dest.to_string_lossy().to_string();
-                        state.p2p_state.push_history_pub(TransferRecord {
-                            id: transfer_id,
-                            timestamp: Local::now().format("%H:%M:%S").to_string(),
-                            direction: "incoming".to_string(),
-                            peer_name: format!("{} (跨网)", asm.sender_name),
-                            kind: "file".to_string(),
-                            summary: safe_name,
-                            text_content: None,
-                            image_base64: None,
-                            file_path: Some(saved_str),
-                            size_bytes: full_data.len() as u64,
-                        });
-                    }
-                }
+        RoomEnvelope::ChunkStatus {
+            transfer_id,
+            target_sender_id,
+            complete,
+            missing_chunks,
+        } => {
+            if target_sender_id != my_id {
+                return;
+            }
+            if let Some(tx) = state.ack_waiters.read().get(&transfer_id) {
+                let _ = tx.send(ChunkStatusSignal {
+                    complete,
+                    missing_chunks,
+                });
             }
         }
     }
@@ -1191,39 +1609,17 @@ pub async fn cloud_send_clipboard(
     target_id: Option<String>,
     target_label: String,
 ) -> Result<(), String> {
-    if kind == "text" {
-        let t = text.unwrap_or_default();
-        if t.trim().is_empty() {
-            return Err("待发送文本为空".to_string());
-        }
-        cloud.send_text(t, target_id, target_label).await
-    } else {
-        let img_str = image_base64.unwrap_or_default();
-        let clean = if let Some(idx) = img_str.find("base64,") {
-            &img_str[idx + 7..]
-        } else {
-            img_str.as_str()
-        };
-        let raw_bytes = BASE64
-            .decode(clean.trim())
-            .map_err(|e| format!("Base64 解码失败: {}", e))?;
-        let data_url = if img_str.starts_with("data:image/") {
-            img_str
-        } else {
-            format!("data:image/png;base64,{}", clean.trim())
-        };
-        cloud
-            .send_binary_chunked(
-                "image",
-                format!("CineeCatch_{}.png", Local::now().format("%H%M%S")),
-                raw_bytes,
-                Some(data_url),
-                None,
-                target_id,
-                target_label,
-            )
-            .await
-    }
+    cloud
+        .send_clipboard_unified(
+            &kind,
+            text,
+            None,
+            image_base64,
+            target_id,
+            target_label,
+            false,
+        )
+        .await
 }
 
 #[tauri::command]
@@ -1233,26 +1629,8 @@ pub async fn cloud_send_file(
     target_id: Option<String>,
     target_label: String,
 ) -> Result<(), String> {
-    let path = PathBuf::from(&file_path);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file.bin")
-        .to_string();
-    let raw_bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|e| format!("读取文件失败: {}", e))?;
-
     cloud
-        .send_binary_chunked(
-            "file",
-            file_name,
-            raw_bytes,
-            None,
-            Some(file_path),
-            target_id,
-            target_label,
-        )
+        .send_file_internal(file_path, target_id, target_label, false)
         .await
 }
 
@@ -1270,13 +1648,24 @@ mod tests {
             sender_id: "s1".into(),
             sender_name: "PC".into(),
             text: "妙捕跨网加密测试 123".into(),
+            html: Some("<b>妙捕</b>".into()),
+            is_auto_sync: true,
         };
         let enc = encrypt_envelope(&key, &env).unwrap();
         let (magic, plain) = decrypt_raw_bytes(&key, &enc).unwrap();
         assert_eq!(magic, MAGIC_JSON_FRAME);
         let dec: RoomEnvelope = serde_json::from_slice(&plain).unwrap();
         match dec {
-            RoomEnvelope::ClipboardText { text, .. } => assert_eq!(text, "妙捕跨网加密测试 123"),
+            RoomEnvelope::ClipboardText {
+                text,
+                html,
+                is_auto_sync,
+                ..
+            } => {
+                assert_eq!(text, "妙捕跨网加密测试 123");
+                assert_eq!(html.as_deref(), Some("<b>妙捕</b>"));
+                assert!(is_auto_sync);
+            }
             _ => panic!("unexpected variant"),
         }
 

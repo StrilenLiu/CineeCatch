@@ -4,11 +4,12 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   Camera,
-  CheckCircle2,
   ClipboardCheck,
+  ClipboardList,
   ClipboardPaste,
   Download,
   ExternalLink,
+  FileText,
   FileUp,
   FolderOpen,
   Globe,
@@ -29,6 +30,8 @@ import {
   Send,
   ShieldCheck,
   Smartphone,
+  Sparkles,
+  Trash2,
   Wifi,
   X,
   XCircle,
@@ -36,6 +39,7 @@ import {
 import type {
   CloudRoomStatus,
   LangCode,
+  LiveClipboardState,
   LocalDeviceProfile,
   PeerDevice,
   PlatformInfo,
@@ -55,12 +59,15 @@ import {
   openFileFolder,
   openReceivedFile,
   p2pAddManualPeer,
+  p2pClearHistory,
+  p2pDeleteHistoryItem,
   p2pGetQrPortal,
   p2pGetStatus,
   p2pSendClipboard,
   p2pSendFile,
   p2pShareToPortal,
   pickFilesForTransfer,
+  pushCurrentClipboardAll,
   readImageFromClipboard,
   readTextFromClipboard,
   saveImageWithDialog,
@@ -84,7 +91,8 @@ interface AirSyncViewProps {
 type RetryJob =
   | { kind: "files"; filePaths: string[]; errorMsg: string }
   | { kind: "image"; imageBase64: string; errorMsg: string }
-  | { kind: "text"; text: string; errorMsg: string };
+  | { kind: "text"; text: string; errorMsg: string }
+  | { kind: "clipboard"; errorMsg: string };
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -116,6 +124,17 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const [profile, setProfile] = useState<LocalDeviceProfile | null>(null);
   const [peers, setPeers] = useState<PeerDevice[]>([]);
   const [history, setHistory] = useState<TransferRecord[]>([]);
+  const [liveClip, setLiveClip] = useState<LiveClipboardState>({
+    kind: "empty",
+    source_device: "",
+    sync_state: "local",
+    summary: "",
+    file_names: [],
+    file_paths: [],
+    size_bytes: 0,
+    updated_at: "",
+  });
+
   const [selectedLanIds, setSelectedLanIds] = useState<string[]>([]);
   const [selectedCloudIds, setSelectedCloudIds] = useState<string[]>([]);
 
@@ -141,6 +160,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const [retryJob, setRetryJob] = useState<RetryJob | null>(null);
   const [sending, setSending] = useState(false);
 
+  // Context Menu for Transfer History (Right-click on Desktop / Long-press on Mobile)
+  const [histCtxMenu, setHistCtxMenu] = useState<{
+    x: number;
+    y: number;
+    targetId: string;
+  } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+
   // Mobile hidden file/photo/camera inputs
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -148,11 +175,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   const refreshStatus = async () => {
     try {
-      const [{ profile: prof, peers: pList, history: hist }, cStat] =
-        await Promise.all([p2pGetStatus(), cloudGetStatus()]);
+      const [
+        { profile: prof, peers: pList, history: hist, liveClipboard },
+        cStat,
+      ] = await Promise.all([p2pGetStatus(), cloudGetStatus()]);
       setProfile(prof);
       setPeers(pList);
       setHistory(hist);
+      setLiveClip(liveClipboard);
       setCloudStatus(cStat);
       if (cStat.room_masked && !roomInput) {
         setRoomInput(cStat.room_masked);
@@ -190,6 +220,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     let unlistenCloud: (() => void) | null = null;
     let unlistenTransfer: (() => void) | null = null;
     let unlistenProgress: (() => void) | null = null;
+    let unlistenLiveClip: (() => void) | null = null;
 
     subscribeTauriEvent<PeerDevice[]>("p2p://peers-updated", (list) => {
       setPeers(list);
@@ -207,6 +238,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         return valid;
       });
     }).then((fn) => (unlistenCloud = fn));
+
+    subscribeTauriEvent<LiveClipboardState>("p2p://live-clipboard", (lc) => {
+      setLiveClip(lc);
+    }).then((fn) => (unlistenLiveClip = fn));
 
     subscribeTauriEvent<TransferRecord>("p2p://transfer", (rec) => {
       setHistory((prev) =>
@@ -240,9 +275,63 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       unlistenCloud?.();
       unlistenTransfer?.();
       unlistenProgress?.();
+      unlistenLiveClip?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!histCtxMenu) return;
+    const close = () => setHistCtxMenu(null);
+    window.addEventListener("click", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [histCtxMenu]);
+
+  const openHistMenuAt = (clientX: number, clientY: number, id: string) => {
+    const x = Math.min(clientX, window.innerWidth - 176);
+    const y = Math.min(clientY, window.innerHeight - 96);
+    setHistCtxMenu({ x: Math.max(8, x), y: Math.max(8, y), targetId: id });
+  };
+
+  const handleTouchStartHist = (e: React.TouchEvent, id: string) => {
+    const touch = e.touches[0];
+    if (!touch) return;
+    const cx = touch.clientX;
+    const cy = touch.clientY;
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+    }
+    longPressTimerRef.current = window.setTimeout(() => {
+      openHistMenuAt(cx, cy, id);
+    }, 460);
+  };
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const handleDeleteOneHistory = async (id: string) => {
+    const updated = await p2pDeleteHistoryItem(id);
+    setHistory(updated);
+    setHistCtxMenu(null);
+  };
+
+  const handleClearAllHistory = async () => {
+    const updated = await p2pClearHistory();
+    setHistory(updated);
+    setHistCtxMenu(null);
+    onToast(
+      lang === "zh" ? "已清空全部收发记录" : "Cleared transfer history",
+      "info"
+    );
+  };
 
   const handleJoinCloudRoom = async () => {
     if (roomInput.trim().length < 4) {
@@ -375,15 +464,38 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     }
   };
 
+  // Unified Force-Push Clipboard Content (Text / Rich Text / Image / Files -> logs to Transfer History!)
+  const handleForcePushClipboard = async () => {
+    setSending(true);
+    setRetryJob(null);
+    try {
+      const nextLive = await pushCurrentClipboardAll({
+        targetLanIds: selectedLanIds,
+        targetCloudIds: selectedCloudIds,
+        pinCode: peerPinInput || undefined,
+      });
+      setLiveClip(nextLive);
+      onToast(
+        lang === "zh"
+          ? "已强推当前剪贴板内容至目标设备并记入收发记录"
+          : "Pushed clipboard content & logged to history",
+        "success"
+      );
+    } catch (err) {
+      const msg = String(err);
+      setRetryJob({ kind: "clipboard", errorMsg: msg });
+      onToast(msg, "error");
+    } finally {
+      setSending(false);
+    }
+  };
+
   const executeSendText = async (text: string) => {
     setSending(true);
     setRetryJob(null);
     try {
       if (!text.trim()) {
-        onToast(
-          lang === "zh" ? "发送内容为空" : "Text is empty",
-          "info"
-        );
+        onToast(lang === "zh" ? "发送内容为空" : "Text is empty", "info");
         return;
       }
 
@@ -441,8 +553,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       } else {
         onToast(
           lang === "zh"
-            ? "文本已加密同步至目标设备"
-            : "Text synced to target devices",
+            ? "文本已加密发送至目标设备"
+            : "Text sent to target devices",
           "success"
         );
       }
@@ -452,17 +564,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       onToast(msg, "error");
     } finally {
       setSending(false);
-    }
-  };
-
-  const handleSendText = async (useSystemClipboard = false) => {
-    try {
-      const text = useSystemClipboard
-        ? await readTextFromClipboard()
-        : stagedText;
-      await executeSendText(text);
-    } catch (err) {
-      onToast(String(err), "error");
     }
   };
 
@@ -538,26 +639,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     }
   };
 
-  const handleSendImage = async (fromClipboard = false) => {
-    try {
-      const img = fromClipboard
-        ? await readImageFromClipboard()
-        : stagedImage;
-      if (!img) {
-        onToast(
-          lang === "zh"
-            ? "没有可发送的图像，请先截图或粘贴图片"
-            : "No image in clipboard",
-          "info"
-        );
-        return;
-      }
-      await executeSendImage(img);
-    } catch (err) {
-      onToast(String(err), "error");
-    }
-  };
-
   const executeSendFilePaths = async (files: string[]) => {
     if (files.length === 0) return;
 
@@ -624,8 +705,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       } else {
         onToast(
           lang === "zh"
-            ? `已完成 ${files.length} 个文件的传输`
-            : `Sent ${files.length} file(s) successfully`,
+            ? `已完成 ${files.length} 个文件的无损校验传输`
+            : `Sent ${files.length} file(s) with SHA-256 verification`,
           "success"
         );
       }
@@ -673,9 +754,25 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       await executeSendFilePaths(retryJob.filePaths);
     } else if (retryJob.kind === "image") {
       await executeSendImage(retryJob.imageBase64);
+    } else if (retryJob.kind === "clipboard") {
+      await handleForcePushClipboard();
     } else {
       await executeSendText(retryJob.text);
     }
+  };
+
+  const renderLiveKindLabel = (kind: LiveClipboardState["kind"]) => {
+    if (kind === "html") return t.sync.kindHtml;
+    if (kind === "image") return t.sync.kindImage;
+    if (kind === "files") return t.sync.kindFiles;
+    return t.sync.kindText;
+  };
+
+  const renderLiveStateLabel = (st: LiveClipboardState["sync_state"]) => {
+    if (st === "auto_synced") return t.sync.stateAutoSynced;
+    if (st === "received") return t.sync.stateReceived;
+    if (st === "pushed") return t.sync.statePushed;
+    return t.sync.stateLocal;
   };
 
   const totalOnlineCount = cloudStatus.peers.length + peers.length;
@@ -720,9 +817,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             }`}
           >
             {cloudStatus.connecting ? (
-              <Loader2 size={20} className="spin" />
+              <Loader2 size={19} className="spin" />
             ) : (
-              <ShieldCheck size={21} />
+              <ShieldCheck size={20} />
             )}
           </div>
           <div className="cloud-room-text">
@@ -746,7 +843,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
         <div className="cloud-room-controls">
           <div className="passphrase-input-wrap">
-            <KeyRound size={15} className="key-icon" />
+            <KeyRound size={14} className="key-icon" />
             <input
               type="text"
               placeholder={t.sync.roomPlaceholder}
@@ -769,7 +866,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 className="btn btn-sm btn-outline"
                 onClick={handleLeaveCloudRoom}
               >
-                <Link2Off size={14} /> {t.sync.leaveBtn}
+                <Link2Off size={13} /> {t.sync.leaveBtn}
               </button>
             </>
           ) : (
@@ -778,27 +875,22 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               disabled={joiningRoom}
               onClick={handleJoinCloudRoom}
             >
-              <Globe size={15} /> {t.sync.joinBtn}
+              <Globe size={14} /> {t.sync.joinBtn}
             </button>
           )}
         </div>
       </section>
 
-      {/* Compact Local Device & QR Bar */}
-      <section className="glass-card device-banner-card compact-bar">
+      {/* Centered Compact Local Device Bar (Removed auto-sync text badge per item #15) */}
+      <section className="glass-card device-banner-card compact-bar centered-device-bar">
         <div className="device-identity">
-          <Radio size={16} className="accent-icon" />
+          <Radio size={15} className="accent-icon" />
           <span className="compact-node-info">
             {t.sync.localLabel}: <strong>{profile?.device_name || "--"}</strong>{" "}
             · {t.sync.lanIpLabel}:{" "}
             <code>
               {profile ? `${profile.local_ip}:${profile.http_port}` : "--"}
             </code>
-            {profile?.auto_sync_clipboard && (
-              <span className="autosync-pill">
-                <CheckCircle2 size={12} /> {t.sync.autoSyncBadge}
-              </span>
-            )}
           </span>
         </div>
 
@@ -808,11 +900,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               className="btn btn-sm btn-outline"
               onClick={openQrPortalModal}
             >
-              <QrCodeIcon size={14} /> {t.sync.qrBtn}
+              <QrCodeIcon size={13} /> {t.sync.qrBtn}
             </button>
           )}
           <button className="btn btn-sm btn-outline" onClick={refreshStatus}>
-            <RefreshCw size={14} /> {t.sync.refreshBtn}
+            <RefreshCw size={13} /> {t.sync.refreshBtn}
           </button>
         </div>
       </section>
@@ -930,7 +1022,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       {retryJob && !activeProgress && (
         <div className="glass-card retry-banner">
           <div className="retry-info">
-            <AlertTriangle size={16} className="warn-icon" />
+            <AlertTriangle size={15} className="warn-icon" />
             <span>
               <strong>{t.sync.failed}:</strong> {retryJob.errorMsg}
             </span>
@@ -941,7 +1033,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               disabled={sending}
               onClick={handleRetryFailedJob}
             >
-              <RotateCcw size={14} /> {t.sync.retryBtn}
+              <RotateCcw size={13} /> {t.sync.retryBtn}
             </button>
             <button
               className="btn btn-sm btn-ghost"
@@ -954,19 +1046,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       )}
 
       <div className="airsync-columns">
-        {/* Left: Connected Cloud + LAN Peers */}
+        {/* Left: Connected Cloud + LAN Peers (Dynamic Auto-Height per Item #11!) */}
         <section className="glass-card peers-card">
-          <div className="card-header-bar">
+          <div className="card-header-bar" style={{ marginBottom: 6 }}>
             <h3>
-              <Wifi size={17} className="accent-icon" /> {t.sync.peersTitle} (
+              <Wifi size={16} className="accent-icon" /> {t.sync.peersTitle} (
               {totalOnlineCount})
             </h3>
           </div>
 
           <div className="peer-list">
             {totalOnlineCount === 0 ? (
-              <div className="empty-peers">
-                <p>{t.sync.noPeersTitle}</p>
+              <div className="empty-peers-compact">
+                <strong>{t.sync.noPeersTitle}</strong>
                 <span>{t.sync.noPeersHint}</span>
               </div>
             ) : (
@@ -984,9 +1076,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     >
                       <div className="peer-icon cloud">
                         {isMobile ? (
-                          <Smartphone size={19} />
+                          <Smartphone size={18} />
                         ) : (
-                          <Laptop size={19} />
+                          <Laptop size={18} />
                         )}
                       </div>
                       <div className="peer-meta">
@@ -1014,9 +1106,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     >
                       <div className="peer-icon">
                         {isMobile ? (
-                          <Smartphone size={19} />
+                          <Smartphone size={18} />
                         ) : (
-                          <Laptop size={19} />
+                          <Laptop size={18} />
                         )}
                       </div>
                       <div className="peer-meta">
@@ -1057,7 +1149,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
           {peers.some((p) => p.pin_required) && (
             <div className="pin-override-row">
-              <Lock size={14} />
+              <Lock size={13} />
               <input
                 type="password"
                 placeholder="LAN PIN"
@@ -1070,76 +1162,188 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
         {/* Right: Workbench & Transfer History */}
         <section className="glass-card beam-composer-card">
-          <div className="card-header-bar" style={{ marginBottom: 4 }}>
+          <div className="card-header-bar" style={{ marginBottom: 2 }}>
             <h3>{t.sync.workbenchTitle}</h3>
           </div>
 
-          {/* Quick Actions Row */}
-          <div className="quick-beam-grid">
-            <button
-              className="beam-tile"
-              disabled={sending}
-              onClick={() => handleSendText(true)}
-            >
-              <ClipboardPaste size={20} />
-              <strong>{t.sync.pushTextTitle}</strong>
-              <span>{t.sync.pushTextSub}</span>
-            </button>
+          {/* 1. Exclusive Top Zone: Live Real-Time Shared Clipboard Preview (Item #3) */}
+          <div className="live-clipboard-zone">
+            <div className="live-clip-header">
+              <div className="live-clip-title-left">
+                <Sparkles size={14} className="accent-icon" />
+                <strong>{t.sync.liveClipTitle}</strong>
+                {liveClip.kind !== "empty" && (
+                  <>
+                    <span className="clip-kind-tag">
+                      {renderLiveKindLabel(liveClip.kind)}
+                    </span>
+                    <span
+                      className={`clip-sync-tag ${
+                        liveClip.sync_state === "received" ||
+                        liveClip.sync_state === "auto_synced" ||
+                        liveClip.sync_state === "pushed"
+                          ? "synced"
+                          : ""
+                      }`}
+                    >
+                      {renderLiveStateLabel(liveClip.sync_state)}
+                    </span>
+                  </>
+                )}
+              </div>
+              {liveClip.kind !== "empty" && (
+                <span className="meta-tag">
+                  {liveClip.source_device && `${liveClip.source_device} · `}
+                  {formatBytes(liveClip.size_bytes)}
+                  {liveClip.updated_at && ` · ${liveClip.updated_at}`}
+                </span>
+              )}
+            </div>
 
+            {liveClip.kind === "empty" ? (
+              <p className="live-clip-empty">{t.sync.liveClipEmpty}</p>
+            ) : (
+              <div className="live-clip-content">
+                {(liveClip.kind === "text" || liveClip.kind === "html") && (
+                  <p className="transfer-snippet">
+                    {liveClip.text_preview || liveClip.summary}
+                  </p>
+                )}
+
+                {liveClip.kind === "image" && liveClip.image_base64 && (
+                  <div className="live-clip-img-row">
+                    <img
+                      src={liveClip.image_base64}
+                      alt="Clipboard preview"
+                      className="live-clip-thumb"
+                    />
+                    <div className="action-btn-group">
+                      <button
+                        className="btn btn-sm btn-outline"
+                        onClick={() =>
+                          onOpenImageInWhiteboard(liveClip.image_base64!)
+                        }
+                      >
+                        <Palette size={13} /> {t.capture.toBoard}
+                      </button>
+                      <button
+                        className="btn btn-sm btn-outline"
+                        onClick={() => onOpenImageInOcr(liveClip.image_base64!)}
+                      >
+                        <ScanText size={13} /> {t.capture.toOcr}
+                      </button>
+                      <button
+                        className="btn btn-sm btn-ghost"
+                        onClick={() =>
+                          saveImageWithDialog(liveClip.image_base64!)
+                        }
+                      >
+                        <Download size={13} /> {t.capture.saveFile}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {liveClip.kind === "files" && (
+                  <div className="live-clip-files-row">
+                    <div className="file-chips-wrap">
+                      {liveClip.file_names.map((fn, idx) => (
+                        <span key={idx} className="file-chip-item">
+                          <FileText size={13} /> {fn}
+                        </span>
+                      ))}
+                    </div>
+                    {!platform.is_mobile && liveClip.file_paths[0] && (
+                      <div className="action-btn-group">
+                        <button
+                          className="btn btn-sm btn-outline"
+                          onClick={() =>
+                            openReceivedFile(liveClip.file_paths[0]).catch(
+                              (e) => onToast(String(e), "error")
+                            )
+                          }
+                        >
+                          <ExternalLink size={13} /> {t.sync.openFile}
+                        </button>
+                        <button
+                          className="btn btn-sm btn-ghost"
+                          onClick={() =>
+                            openFileFolder(liveClip.file_paths[0]).catch((e) =>
+                              onToast(String(e), "error")
+                            )
+                          }
+                        >
+                          <FolderOpen size={13} /> {t.sync.openFolder}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 2. Two Equal-Width Two-Line Action Buttons: Merged Push Clipboard + Send Photos/Files (Item #3) */}
+          <div className="quick-beam-2col">
             <button
-              className="beam-tile"
+              className="wide-action-card"
               disabled={sending}
-              onClick={() => handleSendImage(true)}
+              onClick={handleForcePushClipboard}
             >
-              <ImageIcon size={20} />
-              <strong>{t.sync.pushImgTitle}</strong>
-              <span>{t.sync.pushImgSub}</span>
+              <div className="wide-card-row1">
+                <ClipboardList size={19} className="accent-icon" />
+                <strong>{t.sync.pushClipTitle}</strong>
+              </div>
+              <span className="wide-card-row2">{t.sync.pushClipSub}</span>
             </button>
 
             {!platform.is_mobile ? (
               <button
-                className="beam-tile accent"
+                className="wide-action-card accent"
                 disabled={sending}
                 onClick={handleDesktopPickAndSendFiles}
               >
-                <FileUp size={20} />
-                <strong>{t.sync.sendFileTitle}</strong>
-                <span>{t.sync.sendFileSub}</span>
-              </button>
-            ) : (
-              <div className="beam-tile accent mobile-media-tile">
-                <div className="mobile-media-head">
-                  <Images size={19} />
+                <div className="wide-card-row1">
+                  <FileUp size={19} className="accent-icon" />
                   <strong>{t.sync.sendFileTitle}</strong>
                 </div>
+                <span className="wide-card-row2">{t.sync.sendFileSub}</span>
+              </button>
+            ) : (
+              <div className="wide-action-card accent mobile-media-card">
+                <div className="wide-card-row1">
+                  <Images size={19} className="accent-icon" />
+                  <strong>{t.sync.sendFileTitle}</strong>
+                </div>
+                <span className="wide-card-row2">{t.sync.sendFileSub}</span>
                 <div className="mobile-media-btns">
                   <button
                     className="btn btn-sm btn-primary"
                     disabled={sending}
                     onClick={() => photoInputRef.current?.click()}
                   >
-                    <Images size={14} /> {t.sync.albumMulti}
+                    <Images size={13} /> {t.sync.albumMulti}
                   </button>
                   <button
                     className="btn btn-sm btn-secondary"
                     disabled={sending}
                     onClick={() => cameraInputRef.current?.click()}
                   >
-                    <Camera size={14} /> {t.sync.cameraShot}
+                    <Camera size={13} /> {t.sync.cameraShot}
                   </button>
                   <button
                     className="btn btn-sm btn-outline"
                     disabled={sending}
                     onClick={() => fileInputRef.current?.click()}
                   >
-                    <FileUp size={14} /> {t.sync.browseFile}
+                    <FileUp size={13} /> {t.sync.browseFile}
                   </button>
                 </div>
               </div>
             )}
           </div>
 
-          {/* Staged Image Bar */}
+          {/* Staged Image Bar (from Capture / Whiteboard handoff) */}
           {stagedImage && (
             <div className="staged-image-bar">
               <img src={stagedImage} alt="Staged screenshot" />
@@ -1151,9 +1355,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 <button
                   className="btn btn-sm btn-primary"
                   disabled={sending}
-                  onClick={() => handleSendImage(false)}
+                  onClick={() => executeSendImage(stagedImage)}
                 >
-                  <Send size={14} /> {t.sync.sendNow}
+                  <Send size={13} /> {t.sync.sendNow}
                 </button>
                 <button
                   className="btn btn-sm btn-ghost"
@@ -1165,43 +1369,65 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             </div>
           )}
 
-          {/* Multi-line Text Composer */}
-          <div className="text-beam-box">
+          {/* 3. Resizable Text Input Box + Equal-Width Two-Line Send Button Below It (Item #16) */}
+          <div className="text-composer-stack">
             <textarea
-              rows={2}
+              rows={3}
+              className="resizable-beam-textarea"
               placeholder={t.sync.textPlaceholder}
               value={stagedText}
               onChange={(e) => onSetStagedText(e.target.value)}
             />
             <button
-              className="btn btn-primary"
+              className="wide-action-card send-text-wide-btn"
               disabled={sending || !stagedText.trim()}
-              onClick={() => handleSendText(false)}
+              onClick={() => executeSendText(stagedText)}
             >
-              <Send size={15} /> {t.sync.sendTextBtn}
+              <div className="wide-card-row1">
+                <Send size={18} className="accent-icon" />
+                <strong>{t.sync.sendTextBtn}</strong>
+              </div>
+              <span className="wide-card-row2">{t.sync.sendTextSub}</span>
             </button>
           </div>
 
-          {/* Transfer History */}
+          {/* 4. Transfer History with Right-Click & Long-Press Context Menu (Item #17) */}
           <div className="transfer-history-section">
-            <h4>
-              {t.sync.historyTitle} ({history.length})
-            </h4>
+            <div className="history-header-row">
+              <h4>
+                {t.sync.historyTitle} ({history.length})
+              </h4>
+              {history.length > 0 && (
+                <span className="meta-tag">{t.sync.historyHint}</span>
+              )}
+            </div>
+
             <div className="transfer-list">
               {history.length === 0 ? (
                 <p className="muted-text empty-hist">{t.sync.emptyHistory}</p>
               ) : (
                 history.map((item) => (
-                  <div key={item.id} className="transfer-row">
+                  <div
+                    key={item.id}
+                    className="transfer-row"
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      openHistMenuAt(e.clientX, e.clientY, item.id);
+                    }}
+                    onTouchStart={(e) => handleTouchStartHist(e, item.id)}
+                    onTouchEnd={clearLongPress}
+                    onTouchMove={clearLongPress}
+                    onTouchCancel={clearLongPress}
+                  >
                     <div
                       className={`dir-badge ${
                         item.direction === "incoming" ? "incoming" : "outgoing"
                       }`}
                     >
                       {item.direction === "incoming" ? (
-                        <ArrowDownLeft size={15} />
+                        <ArrowDownLeft size={14} />
                       ) : (
-                        <ArrowUpRight size={15} />
+                        <ArrowUpRight size={14} />
                       )}
                     </div>
                     <div className="transfer-body">
@@ -1218,7 +1444,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                         </span>
                       </div>
 
-                      {item.kind === "text" && (
+                      {(item.kind === "text" || item.kind === "html") && (
                         <p className="transfer-snippet">{item.text_content}</p>
                       )}
 
@@ -1239,22 +1465,23 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     </div>
 
                     <div className="transfer-actions">
-                      {item.kind === "text" && item.text_content && (
-                        <button
-                          className="btn btn-sm btn-ghost"
-                          onClick={async () => {
-                            await copyTextToClipboard(item.text_content!);
-                            onToast(
-                              lang === "zh"
-                                ? "已复制到剪贴板"
-                                : "Copied to clipboard",
-                              "success"
-                            );
-                          }}
-                        >
-                          <ClipboardCheck size={14} /> {t.sync.copy}
-                        </button>
-                      )}
+                      {(item.kind === "text" || item.kind === "html") &&
+                        item.text_content && (
+                          <button
+                            className="btn btn-sm btn-ghost"
+                            onClick={async () => {
+                              await copyTextToClipboard(item.text_content!);
+                              onToast(
+                                lang === "zh"
+                                  ? "已复制到剪贴板"
+                                  : "Copied to clipboard",
+                                "success"
+                              );
+                            }}
+                          >
+                            <ClipboardCheck size={14} /> {t.sync.copy}
+                          </button>
+                        )}
 
                       {item.kind === "image" && item.image_base64 && (
                         <>
@@ -1335,6 +1562,27 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </div>
         </section>
       </div>
+
+      {histCtxMenu && (
+        <div
+          className="floating-context-menu"
+          style={{ left: histCtxMenu.x, top: histCtxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="ctx-menu-item"
+            onClick={() => handleDeleteOneHistory(histCtxMenu.targetId)}
+          >
+            <Trash2 size={14} /> {t.common.ctxDeleteOne}
+          </button>
+          <button
+            className="ctx-menu-item danger"
+            onClick={handleClearAllHistory}
+          >
+            <Trash2 size={14} /> {t.common.ctxClearAll}
+          </button>
+        </div>
+      )}
     </div>
   );
 };

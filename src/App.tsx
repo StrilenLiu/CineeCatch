@@ -12,10 +12,13 @@ import type {
   AppSettings,
   CaptureCompletedEvent,
   CaptureHistoryItem,
+  LangCode,
   PlatformInfo,
   TabKey,
+  ThemeMode,
 } from "./types";
 import {
+  DEFAULT_APP_SETTINGS,
   getAppSettings,
   getPlatformInfo,
   readImageFromClipboard,
@@ -53,22 +56,21 @@ export const App: React.FC = () => {
   });
 
   const [appSettings, setAppSettings] = useState<AppSettings>({
-    close_action: "minimize_to_tray",
-    start_minimized: false,
-    capture_shortcut: "Alt+S",
-    hide_main_on_capture: true,
-    default_image_format: "png",
-    language: "zh",
-    theme: "dark",
-    saved_room_passphrase: "",
-    relay_endpoint: "mqtts://broker.emqx.io:8883",
+    ...DEFAULT_APP_SETTINGS,
   });
+  // Live preview states so changing Language / Theme in Settings takes effect immediately,
+  // and reverts cleanly if user clicks Cancel!
+  const [activeLang, setActiveLang] = useState<LangCode>("zh");
+  const [activeTheme, setActiveTheme] = useState<ThemeMode>("dark");
+
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [changelogOpen, setChangelogOpen] = useState(false);
 
   const [currentCapture, setCurrentCapture] = useState<string | null>(null);
-  const [captureHistory, setCaptureHistory] = useState<CaptureHistoryItem[]>([]);
+  const [captureHistory, setCaptureHistory] = useState<CaptureHistoryItem[]>(
+    []
+  );
   const [whiteboardImage, setWhiteboardImage] = useState<string | null>(null);
   const [ocrImage, setOcrImage] = useState<string | null>(null);
   const [ocrAutoTrigger, setOcrAutoTrigger] = useState(0);
@@ -76,33 +78,33 @@ export const App: React.FC = () => {
   const [stagedP2pText, setStagedP2pText] = useState("");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const lang = appSettings.language || "zh";
+  const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.3.0" in both languages
+  // Keep OS window title strictly "CineeCatch v0.4.0"
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.3.0";
+      document.title = "CineeCatch v0.4.0";
     }
   }, [isCaptureOverlay, lang]);
 
-  // Apply Dark / Light / System Theme onto <html data-theme="...">
+  // Apply Dark / Light / System Theme onto <html data-theme="..."> in real time
   useEffect(() => {
     if (isCaptureOverlay) return;
     const mq = window.matchMedia("(prefers-color-scheme: light)");
     const apply = () => {
       const resolved =
-        appSettings.theme === "system"
+        activeTheme === "system"
           ? mq.matches
             ? "light"
             : "dark"
-          : appSettings.theme || "dark";
+          : activeTheme || "dark";
       document.documentElement.dataset.theme = resolved;
     };
     apply();
     mq.addEventListener("change", apply);
     return () => mq.removeEventListener("change", apply);
-  }, [appSettings.theme, isCaptureOverlay]);
+  }, [activeTheme, isCaptureOverlay]);
 
   const showToast = useCallback(
     (message: string, kind: "success" | "error" | "info" = "info") => {
@@ -129,8 +131,27 @@ export const App: React.FC = () => {
           label,
         },
         ...prev,
-      ].slice(0, 12)
+      ].slice(0, 16)
     );
+  }, []);
+
+  const handleDeleteCaptureItem = useCallback(
+    (id: string) => {
+      setCaptureHistory((prev) => {
+        const target = prev.find((x) => x.id === id);
+        const remaining = prev.filter((x) => x.id !== id);
+        if (target && currentCapture === target.image_base64) {
+          setCurrentCapture(remaining[0]?.image_base64 ?? null);
+        }
+        return remaining;
+      });
+    },
+    [currentCapture]
+  );
+
+  const handleClearCaptureHistory = useCallback(() => {
+    setCaptureHistory([]);
+    setCurrentCapture(null);
   }, []);
 
   useEffect(() => {
@@ -143,7 +164,11 @@ export const App: React.FC = () => {
       }
     });
 
-    getAppSettings().then((cfg) => setAppSettings(cfg));
+    getAppSettings().then((cfg) => {
+      setAppSettings(cfg);
+      setActiveLang(cfg.language || "zh");
+      setActiveTheme(cfg.theme || "dark");
+    });
 
     let unlistenCapture: (() => void) | null = null;
     let unlistenNav: (() => void) | null = null;
@@ -343,7 +368,8 @@ export const App: React.FC = () => {
                 )
               }
             >
-              <Camera size={15} /> {t.nav.quickShot} ({appSettings.capture_shortcut})
+              <Camera size={15} /> {t.nav.quickShot} (
+              {appSettings.capture_shortcut})
             </button>
           )}
           <button
@@ -373,10 +399,14 @@ export const App: React.FC = () => {
           <CaptureHubView
             lang={lang}
             captureShortcut={appSettings.capture_shortcut}
+            hideMainDefault={appSettings.hide_main_on_capture}
             platform={platform}
             currentImage={currentCapture}
             history={captureHistory}
             onImageCaptured={pushCaptureRecord}
+            onSelectHistoryImage={(img) => setCurrentCapture(img)}
+            onDeleteHistoryItem={handleDeleteCaptureItem}
+            onClearHistory={handleClearCaptureHistory}
             onSendToWhiteboard={(img) => {
               setWhiteboardImage(img);
               setActiveTab("whiteboard");
@@ -397,6 +427,7 @@ export const App: React.FC = () => {
         {activeTab === "whiteboard" && (
           <WhiteboardStudioView
             lang={lang}
+            defaultBoardBg={appSettings.default_board_bg || "dots"}
             baseImage={whiteboardImage}
             onClearBaseImage={() => setWhiteboardImage(null)}
             onSetBaseImage={(img) => setWhiteboardImage(img)}
@@ -466,8 +497,16 @@ export const App: React.FC = () => {
         open={settingsOpen}
         platform={platform}
         settings={appSettings}
+        onPreviewAppearance={(nextLang, nextTheme) => {
+          setActiveLang(nextLang);
+          setActiveTheme(nextTheme);
+        }}
         onClose={() => setSettingsOpen(false)}
-        onSaved={(next) => setAppSettings(next)}
+        onSaved={(next) => {
+          setAppSettings(next);
+          setActiveLang(next.language);
+          setActiveTheme(next.theme);
+        }}
         onToast={showToast}
       />
 

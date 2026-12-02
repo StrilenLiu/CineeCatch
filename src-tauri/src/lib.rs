@@ -45,7 +45,7 @@ pub fn run() {
             let handle = app.handle().clone();
             let settings_state = SettingsState::new(&handle);
             let cap_state = CaptureState::new();
-            let p2p_state = P2pState::new(handle.clone());
+            let p2p_state = P2pState::new(handle.clone(), settings_state.clone());
             let cloud_state =
                 CloudRoomState::new(handle.clone(), p2p_state.clone(), settings_state.clone());
 
@@ -54,16 +54,14 @@ pub fn run() {
             app.manage(p2p_state.clone());
             app.manage(cloud_state.clone());
 
-            // Launch LAN P2P + Auto-Clipboard Sync across LAN & Cloud Room
             spawn_p2p_services(p2p_state, cloud_state);
 
-            // Desktop-only: System Tray, window title, start-minimized & Global Shortcut
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 let initial_cfg = settings_state.get();
                 setup_desktop_features(app, cap_state, &initial_cfg.capture_shortcut)?;
                 if let Some(main_win) = app.get_webview_window("main") {
-                    let _ = main_win.set_title("CineeCatch v0.3.0");
+                    let _ = main_win.set_title("CineeCatch v0.4.0");
                     if initial_cfg.start_minimized {
                         let _ = main_win.hide();
                     }
@@ -88,6 +86,9 @@ pub fn run() {
             ocr::ocr_recognize_native,
             ocr::ocr_recognize_ai,
             p2p::p2p_get_status,
+            p2p::p2p_delete_history_item,
+            p2p::p2p_clear_history,
+            p2p::push_current_clipboard_all,
             p2p::p2p_get_qr_portal,
             p2p::p2p_share_to_portal,
             p2p::p2p_update_settings,
@@ -171,7 +172,7 @@ fn setup_desktop_features(
     if let Some(default_icon) = app.default_window_icon().cloned() {
         let _tray = TrayIconBuilder::new()
             .icon(default_icon)
-            .tooltip("CineeCatch v0.3.0")
+            .tooltip("CineeCatch v0.4.0")
             .menu(&menu)
             .on_menu_event(move |app_handle, event| match event.id.as_ref() {
                 "capture" => {

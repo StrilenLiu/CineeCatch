@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Camera,
   ClipboardCheck,
@@ -11,6 +11,7 @@ import {
   ScanText,
   Send,
   Sparkles,
+  Trash2,
 } from "lucide-react";
 import type {
   CaptureHistoryItem,
@@ -32,10 +33,14 @@ import { getText } from "../i18n";
 interface CaptureHubViewProps {
   lang: LangCode;
   captureShortcut: string;
+  hideMainDefault: boolean;
   platform: PlatformInfo;
   currentImage: string | null;
   history: CaptureHistoryItem[];
   onImageCaptured: (dataUrl: string, label: string) => void;
+  onSelectHistoryImage: (dataUrl: string) => void;
+  onDeleteHistoryItem: (id: string) => void;
+  onClearHistory: () => void;
   onSendToWhiteboard: (dataUrl: string) => void;
   onSendToOcr: (dataUrl: string) => void;
   onSendToAirSync: (dataUrl: string) => void;
@@ -45,10 +50,14 @@ interface CaptureHubViewProps {
 export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   lang,
   captureShortcut,
+  hideMainDefault,
   platform,
   currentImage,
   history,
   onImageCaptured,
+  onSelectHistoryImage,
+  onDeleteHistoryItem,
+  onClearHistory,
   onSendToWhiteboard,
   onSendToOcr,
   onSendToAirSync,
@@ -57,8 +66,21 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   const t = getText(lang);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [selectedMonitor, setSelectedMonitor] = useState<number | null>(null);
-  const [hideWindowOnCapture, setHideWindowOnCapture] = useState(true);
+  const [hideWindowOnCapture, setHideWindowOnCapture] =
+    useState(hideMainDefault);
   const [busy, setBusy] = useState(false);
+
+  // Context menu for Recent Captures (Right-click on Desktop / Long-press on Mobile)
+  const [ctxMenu, setCtxMenu] = useState<{
+    x: number;
+    y: number;
+    targetId: string;
+  } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setHideWindowOnCapture(hideMainDefault);
+  }, [hideMainDefault]);
 
   useEffect(() => {
     if (platform.supports_screen_capture) {
@@ -72,6 +94,43 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
     }
   }, [platform.supports_screen_capture]);
 
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    window.addEventListener("click", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [ctxMenu]);
+
+  const openContextMenuAt = (clientX: number, clientY: number, id: string) => {
+    const x = Math.min(clientX, window.innerWidth - 176);
+    const y = Math.min(clientY, window.innerHeight - 96);
+    setCtxMenu({ x: Math.max(8, x), y: Math.max(8, y), targetId: id });
+  };
+
+  const handleTouchStartItem = (e: React.TouchEvent, id: string) => {
+    const touch = e.touches[0];
+    if (!touch) return;
+    const cx = touch.clientX;
+    const cy = touch.clientY;
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+    }
+    longPressTimerRef.current = window.setTimeout(() => {
+      openContextMenuAt(cx, cy, id);
+    }, 460);
+  };
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
   const handleRegionCapture = async () => {
     try {
       await startRegionCapture(selectedMonitor, hideWindowOnCapture);
@@ -83,7 +142,10 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   const handleFullCapture = async () => {
     setBusy(true);
     try {
-      const snap = await captureFullscreen(selectedMonitor, hideWindowOnCapture);
+      const snap = await captureFullscreen(
+        selectedMonitor,
+        hideWindowOnCapture
+      );
       await copyImageToClipboard(snap.image_base64);
       onImageCaptured(
         snap.image_base64,
@@ -174,7 +236,7 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
         <div className="hero-header">
           <div>
             <h2>
-              <Sparkles size={19} className="accent-icon" /> {t.capture.title}
+              <Sparkles size={18} className="accent-icon" /> {t.capture.title}
             </h2>
             <p className="muted-text">
               {platform.supports_screen_capture
@@ -187,7 +249,7 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
             <div className="capture-options">
               {monitors.length > 0 && (
                 <label className="select-pill">
-                  <Monitor size={15} />
+                  <Monitor size={14} />
                   <select
                     value={selectedMonitor ?? ""}
                     onChange={(e) => setSelectedMonitor(Number(e.target.value))}
@@ -221,7 +283,7 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
                 className="btn btn-primary btn-lg"
                 onClick={handleRegionCapture}
               >
-                <Crop size={18} />
+                <Crop size={17} />
                 <span>
                   {t.capture.regionBtn} ({captureShortcut})
                 </span>
@@ -232,7 +294,7 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
                 disabled={busy}
                 onClick={handleFullCapture}
               >
-                <Camera size={18} />
+                <Camera size={17} />
                 <span>{busy ? t.capture.capturing : t.capture.fullBtn}</span>
               </button>
             </>
@@ -242,12 +304,12 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
             className="btn btn-outline btn-lg"
             onClick={handlePasteFromClipboard}
           >
-            <ClipboardPaste size={18} />
+            <ClipboardPaste size={17} />
             <span>{t.capture.pasteBtn}</span>
           </button>
 
           <button className="btn btn-outline btn-lg" onClick={handleImportFile}>
-            <FolderOpen size={18} />
+            <FolderOpen size={17} />
             <span>{t.capture.importBtn}</span>
           </button>
         </div>
@@ -262,31 +324,31 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
                 className="btn btn-sm btn-primary"
                 onClick={handleCopyMemory}
               >
-                <ClipboardCheck size={15} /> {t.capture.copyMem}
+                <ClipboardCheck size={14} /> {t.capture.copyMem}
               </button>
               <button
                 className="btn btn-sm btn-secondary"
                 onClick={handleSaveDisk}
               >
-                <Download size={15} /> {t.capture.saveFile}
+                <Download size={14} /> {t.capture.saveFile}
               </button>
               <button
                 className="btn btn-sm btn-outline"
                 onClick={() => onSendToWhiteboard(currentImage)}
               >
-                <Palette size={15} /> {t.capture.toBoard}
+                <Palette size={14} /> {t.capture.toBoard}
               </button>
               <button
                 className="btn btn-sm btn-outline"
                 onClick={() => onSendToOcr(currentImage)}
               >
-                <ScanText size={15} /> {t.capture.toOcr}
+                <ScanText size={14} /> {t.capture.toOcr}
               </button>
               <button
                 className="btn btn-sm btn-outline"
                 onClick={() => onSendToAirSync(currentImage)}
               >
-                <Send size={15} /> {t.capture.toSync}
+                <Send size={14} /> {t.capture.toSync}
               </button>
             </div>
           )}
@@ -301,7 +363,7 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
             />
           ) : (
             <div className="empty-placeholder">
-              <Crop size={42} strokeWidth={1.4} />
+              <Crop size={40} strokeWidth={1.4} />
               <p>{t.capture.emptyTitle}</p>
               <span>
                 {platform.supports_screen_capture
@@ -313,10 +375,12 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
         </div>
 
         {history.length > 0 && (
-          <div className="history-strip">
-            <span className="strip-title">
-              {t.capture.recent} ({history.length})
-            </span>
+          <div className="history-strip-block">
+            <div className="strip-header-line">
+              <span className="strip-title">
+                {t.capture.recent} ({history.length})
+              </span>
+            </div>
             <div className="thumb-list">
               {history.map((item) => (
                 <button
@@ -324,9 +388,15 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
                   className={`thumb-card ${
                     currentImage === item.image_base64 ? "active" : ""
                   }`}
-                  onClick={() =>
-                    onImageCaptured(item.image_base64, item.label)
-                  }
+                  onClick={() => onSelectHistoryImage(item.image_base64)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    openContextMenuAt(e.clientX, e.clientY, item.id);
+                  }}
+                  onTouchStart={(e) => handleTouchStartItem(e, item.id)}
+                  onTouchEnd={clearLongPress}
+                  onTouchMove={clearLongPress}
+                  onTouchCancel={clearLongPress}
                   title={`${item.label} · ${item.timestamp}`}
                 >
                   <img src={item.image_base64} alt={item.label} />
@@ -337,6 +407,33 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
           </div>
         )}
       </section>
+
+      {ctxMenu && (
+        <div
+          className="floating-context-menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              onDeleteHistoryItem(ctxMenu.targetId);
+              setCtxMenu(null);
+            }}
+          >
+            <Trash2 size={14} /> {t.common.ctxDeleteOne}
+          </button>
+          <button
+            className="ctx-menu-item danger"
+            onClick={() => {
+              onClearHistory();
+              setCtxMenu(null);
+            }}
+          >
+            <Trash2 size={14} /> {t.common.ctxClearAll}
+          </button>
+        </div>
+      )}
     </div>
   );
 };

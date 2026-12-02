@@ -1,6 +1,7 @@
 export type TabKey = "capture" | "whiteboard" | "ocr" | "airsync";
 export type LangCode = "zh" | "en";
 export type ThemeMode = "dark" | "light" | "system";
+export type BoardBackground = "dots" | "grid" | "white" | "dark";
 
 export interface PlatformInfo {
   os: string;
@@ -16,10 +17,30 @@ export interface AppSettings {
   capture_shortcut: string;
   hide_main_on_capture: boolean;
   default_image_format: "png" | "jpg" | "webp";
+  default_board_bg: BoardBackground;
   language: LangCode;
   theme: ThemeMode;
   saved_room_passphrase: string;
   relay_endpoint: string;
+  device_name?: string;
+  pin_code?: string;
+  save_dir?: string;
+  auto_apply_clipboard?: boolean;
+  auto_sync_clipboard?: boolean;
+}
+
+export interface LiveClipboardState {
+  kind: "empty" | "text" | "html" | "image" | "files";
+  source_device: string;
+  sync_state: "local" | "auto_synced" | "received" | "pushed";
+  summary: string;
+  text_preview?: string | null;
+  html_content?: string | null;
+  image_base64?: string | null;
+  file_names: string[];
+  file_paths: string[];
+  size_bytes: number;
+  updated_at: string;
 }
 
 export interface CloudPeer {
@@ -133,7 +154,7 @@ export interface TransferRecord {
   timestamp: string;
   direction: "incoming" | "outgoing" | "pc_shared";
   peer_name: string;
-  kind: "text" | "image" | "file";
+  kind: "text" | "html" | "image" | "file";
   summary: string;
   text_content?: string | null;
   image_base64?: string | null;
@@ -163,8 +184,6 @@ export type DrawTool =
   | "mosaic"
   | "badge"
   | "text";
-
-export type BoardBackground = "white" | "grid" | "dots" | "dark";
 
 export interface Point {
   x: number;

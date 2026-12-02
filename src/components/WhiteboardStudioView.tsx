@@ -44,6 +44,7 @@ import { getText } from "../i18n";
 
 interface WhiteboardStudioViewProps {
   lang: LangCode;
+  defaultBoardBg: BoardBackground;
   baseImage: string | null;
   onClearBaseImage: () => void;
   onSetBaseImage: (dataUrl: string) => void;
@@ -52,13 +53,18 @@ interface WhiteboardStudioViewProps {
   onToast: (msg: string, kind?: "success" | "error" | "info") => void;
 }
 
+// Expanded rich 14-color palette so Row 1 fills & centers cleanly across screen widths
 const PALETTE = [
   "#ef4444",
   "#f97316",
+  "#f59e0b",
   "#eab308",
+  "#84cc16",
   "#22c55e",
+  "#10b981",
   "#06b6d4",
   "#3b82f6",
+  "#6366f1",
   "#8b5cf6",
   "#ec4899",
   "#111827",
@@ -67,6 +73,7 @@ const PALETTE = [
 
 export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   lang,
+  defaultBoardBg,
   baseImage,
   onClearBaseImage,
   onSetBaseImage,
@@ -78,7 +85,9 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   const [tool, setTool] = useState<DrawTool>("pen");
   const [color, setColor] = useState("#ef4444");
   const [strokeWidth, setStrokeWidth] = useState(4);
-  const [boardBg, setBoardBg] = useState<BoardBackground>("grid");
+  const [boardBg, setBoardBg] = useState<BoardBackground>(
+    defaultBoardBg || "dots"
+  );
 
   const [canvasSize, setCanvasSize] = useState({ width: 1280, height: 780 });
   const [bgImgEl, setBgImgEl] = useState<HTMLImageElement | null>(null);
@@ -99,6 +108,13 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   } | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  // Sync default board background when changed in Settings if no custom image loaded
+  useEffect(() => {
+    if (!baseImage && defaultBoardBg) {
+      setBoardBg(defaultBoardBg);
+    }
+  }, [defaultBoardBg, baseImage]);
 
   useEffect(() => {
     if (!baseImage) {
@@ -378,12 +394,13 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
 
   const handleNewBlankBoard = () => {
     onClearBaseImage();
+    setBoardBg(defaultBoardBg || "dots");
     setShapes([]);
     setUndoStack([]);
     setRedoStack([]);
     setBadgeSeq(1);
     onToast(
-      lang === "zh" ? "已切换至新建空白白板" : "Switched to new blank board",
+      lang === "zh" ? "已切换至新建白板" : "Switched to new blank board",
       "info"
     );
   };
@@ -428,10 +445,16 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
       ["text", Type, t.board.text],
     ];
 
+  // Hide color palette when Select or Mosaic is active to save space!
+  const showColorPalette = tool !== "select" && tool !== "mosaic";
+  // Show brush size slider only when drawing strokes/shapes/mosaic (not Select)
+  const showStrokeSlider = tool !== "select";
+
   return (
     <div className="whiteboard-layout">
-      {/* Compact Studio Toolbar */}
+      {/* Smart Compact Studio Toolbar */}
       <div className="glass-card studio-toolbar">
+        {/* Tools Row (Centered) */}
         <div className="tool-cluster">
           {toolButtons.map(([id, Icon, label]) => (
             <button
@@ -440,16 +463,15 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
               className={`tool-icon-btn ${tool === id ? "active" : ""}`}
               onClick={() => setTool(id)}
             >
-              <Icon size={16} />
+              <Icon size={15} />
               <span className="tool-label-mini">{label}</span>
             </button>
           ))}
         </div>
 
-        <div className="toolbar-sep" />
-
-        <div className="palette-and-history-row">
-          <div className="palette-cluster">
+        {/* Conditional Row 1: Centered Color Swatches (hidden for Select & Mosaic!) */}
+        {showColorPalette && (
+          <div className="palette-centered-row">
             {PALETTE.map((c) => (
               <button
                 key={c}
@@ -463,19 +485,36 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
               value={color}
               onChange={(e) => setColor(e.target.value)}
               className="custom-color-input"
-            />
-            <input
-              type="range"
-              min={2}
-              max={14}
-              value={strokeWidth}
-              onChange={(e) => setStrokeWidth(Number(e.target.value))}
-              title={`${strokeWidth}px`}
-              className="stroke-slider"
+              title="Custom Color"
             />
           </div>
+        )}
 
-          <div className="action-btn-group history-btns">
+        {/* Row 2: Centered Brush Slider + Undo / Redo / Clear */}
+        <div className="brush-and-history-centered-row">
+          {showStrokeSlider && (
+            <div className="brush-slider-pill">
+              <span
+                className="brush-dot-preview"
+                style={{
+                  width: Math.max(4, Math.min(13, strokeWidth)),
+                  height: Math.max(4, Math.min(13, strokeWidth)),
+                  background: showColorPalette ? color : "currentColor",
+                }}
+              />
+              <input
+                type="range"
+                min={2}
+                max={14}
+                value={strokeWidth}
+                onChange={(e) => setStrokeWidth(Number(e.target.value))}
+                title={`${strokeWidth}px`}
+                className="stroke-slider"
+              />
+            </div>
+          )}
+
+          <div className="history-btns-compact">
             <button
               className="btn btn-sm btn-ghost"
               disabled={undoStack.length === 0}
@@ -500,15 +539,15 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
                 setBadgeSeq(1);
               }}
             >
-              <Eraser size={15} /> {t.board.clear}
+              <Eraser size={14} /> {t.board.clear}
             </button>
           </div>
         </div>
       </div>
 
-      {/* Sub-bar: Background & Export */}
+      {/* Compact Sub-bar: Background (Dots default first!) & Actions */}
       <div className="glass-card studio-subbar">
-        <div className="action-btn-group">
+        <div className="action-btn-group centered-wrap">
           <button
             className="btn btn-sm btn-outline"
             onClick={handleNewBlankBoard}
@@ -532,9 +571,9 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
             <div className="bg-style-pills">
               {(
                 [
-                  ["white", t.board.bgWhite],
-                  ["grid", t.board.bgGrid],
                   ["dots", t.board.bgDots],
+                  ["grid", t.board.bgGrid],
+                  ["white", t.board.bgWhite],
                   ["dark", t.board.bgDark],
                 ] as const
               ).map(([bgKey, label]) => (
@@ -555,7 +594,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
           )}
         </div>
 
-        <div className="action-btn-group">
+        <div className="action-btn-group centered-wrap">
           <button
             className="btn btn-sm btn-outline"
             onClick={() => {

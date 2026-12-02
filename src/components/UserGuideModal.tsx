@@ -23,10 +23,8 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
       >
         <div className="card-header-bar settings-modal-header">
           <h3>
-            <BookOpen size={19} className="accent-icon" />{" "}
-            {lang === "zh"
-              ? "CineeCatch 妙捕 · 使用说明文档"
-              : "CineeCatch · User Guide"}
+            <BookOpen size={18} className="accent-icon" />{" "}
+            {lang === "zh" ? "使用说明" : "User Guide"}
           </h3>
           <button className="btn btn-sm btn-ghost" onClick={onClose}>
             <X size={17} />
@@ -39,84 +37,120 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block">
                 <h4>1. 软件简介</h4>
                 <p>
-                  <strong>CineeCatch（妙捕）</strong> 是一款极简、高性能的跨平台效率工具，集成了
-                  <strong>屏幕框选截图、双模白板涂鸦标注、离线/AI 混合图转文字 (OCR)、跨网加密自动剪贴板与文件快传</strong>
-                  四大核心能力，支持 Windows、macOS（兼容 Apple Silicon 与旧款 Intel 芯片）、Linux、iOS 与 Android。
+                  <strong>CineeCatch（妙捕）</strong>{" "}
+                  是一款极简、高性能的跨平台效率工具，集成了
+                  <strong>
+                    屏幕框选截图、点阵/多背景白板涂鸦、离线/AI 混合图转文字
+                    (OCR)、跨设备实时共享剪贴板与无损文件快传
+                  </strong>
+                  四大核心能力，全面覆盖 Windows、macOS（原生支持 Apple Silicon
+                  与旧款 macOS 10.15+ Intel 芯片）、Linux、iOS 与 Android。
                 </p>
               </section>
 
               <section className="doc-block">
-                <h4>2. 各平台安装与权限指南</h4>
+                <h4>2. 跨网口令互联与多类型实时共享剪贴板</h4>
                 <ul>
                   <li>
-                    <strong>Windows 10 / 11</strong>：下载运行 <code>.exe</code> 或 <code>.msi</code> 安装包即可一键完成安装，常驻右下角系统托盘。
+                    <strong>无视网段与跨网穿透</strong>：无论台式机插公司隔离网线、笔记本或手机连隔离
+                    Wi-Fi 还是户外 5G 移动网络，只需在多台设备上输入相同的自定义口令（至少 4
+                    位，如 <code>StrilenStyle</code>）并点击「连接口令」，即自动建立{" "}
+                    <strong>AES-256-GCM 端到端加密专属通道</strong>；同网段亦支持局域网自动发现与扫码免装页。
                   </li>
                   <li>
-                    <strong>macOS (Apple Silicon & Intel)</strong>：同时提供 Universal 通用版与兼容旧系统的 Intel <code>x64.dmg</code> 专版；首次截屏请在「系统设置 → 隐私与安全性 → 录屏」中勾选允许 CineeCatch。
+                    <strong>全类型实时自动共享（复制即粘）</strong>：建立连接后，在任意一台设备上按{" "}
+                    <code>Ctrl + C</code> 复制<strong>纯文本、带格式的富文本
+                    (HTML)、截图/内存图像、或资源管理器中的文件</strong>，均会自动识别并在「隔空投送台
+                    → 实时共享剪贴板」专属区展示，同时静默同步写入其他已连设备的系统剪贴板——
+                    <strong>无需手动点发送，在另一台设备上直接按 Ctrl + V 即可粘贴！</strong>
                   </li>
                   <li>
-                    <strong>Linux</strong>：提供 <code>.deb</code>、<code>.rpm</code> 与免安装 <code>.AppImage</code>（赋予执行权限即可运行）。
-                  </li>
-                  <li>
-                    <strong>iOS (iPhone / iPad)</strong>：可使用 Sideloadly / AltStore 自签名安装 <code>.ipa</code>，开启系统「开发者模式」并信任证书；收到的文件保存在系统自带「文件 App → 我的 iPhone → CineeCatch → Received」中。
-                  </li>
-                  <li>
-                    <strong>Android</strong>：直接下载安装 <code>.apk</code> 安装包即可使用。
+                    <strong>静默共享 vs. 按钮强推</strong>：自动共享的剪贴板仅更新顶部「实时共享剪贴板」面板，不打扰下方收发记录；点击「推送剪贴板内容」按钮则会再次强制推送并正式写入「收发记录」（支持右键或长按单条/全部清除）。
                   </li>
                 </ul>
               </section>
 
               <section className="doc-block">
-                <h4>3. 四大核心功能使用教程</h4>
+                <h4>3. 手机端（iOS / Android）复制粘贴权限与前台运行须知（重要）</h4>
                 <ul>
                   <li>
-                    <strong>📸 屏幕截图与现场标注</strong>：按全局热键（默认 <code>Alt + S</code>）冻结屏幕并框选区域；可在悬浮栏直接使用矩形、箭头、荧光笔、像素马赛克、自动序号标贴 (①②③) 及文字批注；按 <code>Enter</code> 或双击即可写入系统内存剪贴板，任意软件直接 <code>Ctrl + V</code> 粘贴。
+                    <strong>开启 iOS 粘贴许可（避免每次弹窗询问）</strong>：iOS 16+
+                    默认在读取剪贴板时会弹出「是否允许从其他 App 粘贴」提示。请打开手机系统
+                    <strong>「设置 → 找到 CineeCatch → 从其他 App 粘贴 → 设为“允许 (Allow)”」</strong>
+                    ，即可实现丝滑无弹窗自动同步！Android 若使用定制系统，也可在应用权限管理中允许「读取剪贴板」。
                   </li>
                   <li>
-                    <strong>🎨 双模白板涂鸦</strong>：支持将截图一键送入画布二次拖拽编辑，或新建纯白、方格、点阵、黑板四种独立画布自由手绘，完美适配鼠标、触控笔与手机触屏。
+                    <strong>必须切换至前台或保持界面打开</strong>：受 iOS 与 Android
+                    系统级隐私沙箱限制，<strong>任何 App 在退到后台或锁屏期间均无法后台静默读写系统剪贴板</strong>。因此：
+                    <br />① 在手机上复制文字/图片想自动传给电脑时，复制后<strong>切回 CineeCatch 界面</strong>即可瞬间自动发出；
+                    <br />② 电脑端复制内容想在手机上粘贴时，请<strong>保持手机 CineeCatch 处于前台打开状态</strong>（或切回一下 CineeCatch 前台），即可自动写入手机剪贴板供任意 App 粘贴。
                   </li>
                   <li>
-                    <strong>🔍 混合图转文字 (OCR)</strong>：Windows 默认启用系统原生极速离线 OCR（毫秒级零联网），其他平台内置 Tesseract WASM 离线双语引擎；亦可在「接口配置」中填入任意 OpenAI 兼容多模态视觉 API。
-                  </li>
-                  <li>
-                    <strong>🌐 跨网口令互联 & 无感剪贴板同步</strong>：即使电脑插公司隔离网线、手机连 Wi-Fi 或 5G 流量，只需在两端输入相同口令（如 <code>MyDesk88</code>）点「连接口令」即可建立 AES-256-GCM 端到端加密通道。<strong>复制任何文字后会自动同步给已连设备，无需点发送，对方直接 Ctrl + V 即可粘贴！</strong>大文件传输支持实时速率显示、中途取消与一键重试；iOS 端更支持相册多选照片/视频与直接拍照快传。
+                    <strong>移动端接收文件保存位置</strong>：默认保存在应用沙箱的{" "}
+                    <code>CineeCatch</code> 子目录（可在软件设置中自定义子目录名）；iOS 用户可直接打开系统自带
+                    <strong>「文件 (Files) App → 我的 iPhone → CineeCatch」</strong>查看、预览或分享所有接收到的文件。
                   </li>
                 </ul>
               </section>
 
               <section className="doc-block">
-                <h4>4. 常用快捷键一览（桌面端）</h4>
+                <h4>4. 各平台安装与系统权限指南</h4>
+                <ul>
+                  <li>
+                    <strong>Windows 10 / 11</strong>：运行 <code>.exe</code> 或{" "}
+                    <code>.msi</code> 安装包即可一键安装，默认点击关闭按钮时最小化驻留右下角托盘（可在设置中改为直接退出）。
+                  </li>
+                  <li>
+                    <strong>macOS (Apple Silicon & 旧款 Intel)</strong>：M 系列芯片推荐{" "}
+                    <code>universal.dmg</code>，旧款 Intel Mac 推荐{" "}
+                    <code>x64.dmg</code>（支持 macOS 10.15+）；首次截屏请在「系统设置 →
+                    隐私与安全性 → 录屏」中勾选允许 CineeCatch。若系统提示“无法验证开发者”，请在访达中右键点击应用图标选择「打开」即可。
+                  </li>
+                  <li>
+                    <strong>iOS / Android</strong>：iOS 使用 Sideloadly / AltStore 自签名安装{" "}
+                    <code>.ipa</code> 并开启开发者模式；Android 直接安装 <code>.apk</code>。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>5. 常用快捷键一览（桌面端）</h4>
                 <div className="shortcut-table">
                   <div>
-                    <kbd>Alt + S</kbd> <span>呼出全屏框选截图（可在设置中修改为 Alt+A / F1 等）</span>
+                    <kbd>Alt + S</kbd> <span>全局框选截图（默认，可在设置修改）</span>
                   </div>
                   <div>
                     <kbd>Enter / 双击</kbd> <span>完成截图并写入内存剪贴板</span>
                   </div>
                   <div>
-                    <kbd>Esc / 右键</kbd> <span>取消当前选区或退出截屏遮罩</span>
+                    <kbd>Esc / 右键</kbd> <span>重置选区或退出截屏遮罩</span>
                   </div>
                   <div>
-                    <kbd>Ctrl + S</kbd> <span>将框选图像另存为本地文件 (PNG/JPG/WebP)</span>
+                    <kbd>Ctrl + S</kbd> <span>将截图保存为本地文件 (PNG/JPG/WebP)</span>
                   </div>
                   <div>
-                    <kbd>Ctrl + V</kbd> <span>在主界面直接从剪贴板导入图像</span>
+                    <kbd>Ctrl + V</kbd> <span>在软件内直接粘贴剪贴板图像</span>
                   </div>
                   <div>
-                    <kbd>Ctrl + Z / Y</kbd> <span>白板与标注多级撤销 / 重做</span>
+                    <kbd>Ctrl + Z / Y</kbd> <span>白板与标注撤销 / 重做</span>
                   </div>
                 </div>
               </section>
 
               <section className="doc-block author-footer-block">
-                <h4>5. 软件与作者信息</h4>
+                <h4>6. 软件与作者信息</h4>
                 <p>
-                  <strong>软件名称</strong>：CineeCatch（妙捕） v0.3.0 · 开源协议：GPL-3.0 License
+                  <strong>软件名称</strong>：CineeCatch（妙捕） v0.4.0 · 开源协议：GPL-3.0
+                  License
                 </p>
                 <p>
                   <strong>作者信息</strong>：Strilen Liu · 邮箱：{" "}
                   <a href="mailto:vfx@strilen.com">vfx@Strilen.com</a> · 官网：{" "}
-                  <a href="http://www.strilen.com/" target="_blank" rel="noreferrer">
+                  <a
+                    href="http://www.strilen.com/"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
                     www.Strilen.com
                   </a>
                 </p>
@@ -130,85 +164,148 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block">
                 <h4>1. Overview</h4>
                 <p>
-                  <strong>CineeCatch</strong> is a lightweight, high-performance cross-platform utility combining{" "}
-                  <strong>Screen Capture, Dual-Mode Whiteboard & Annotation, Hybrid Offline/AI OCR, and End-to-End Encrypted Cross-Network Clipboard & File Sync</strong>{" "}
-                  across Windows, macOS (Apple Silicon & legacy Intel Macs), Linux, iOS, and Android.
+                  <strong>CineeCatch</strong> is a sleek, high-performance
+                  cross-platform utility integrating{" "}
+                  <strong>
+                    Screen Capture, Dotted/Multi-Style Whiteboard, Hybrid
+                    Offline/AI OCR, and Real-Time Multi-Format Shared Clipboard
+                    & Lossless File AirSync
+                  </strong>{" "}
+                  across Windows, macOS (Apple Silicon & legacy macOS 10.15+
+                  Intel Macs), Linux, iOS, and Android.
                 </p>
               </section>
 
               <section className="doc-block">
-                <h4>2. Installation & Platform Permissions</h4>
+                <h4>2. Cross-Network E2EE Room & Multi-Format Live Clipboard</h4>
                 <ul>
                   <li>
-                    <strong>Windows 10 / 11</strong>: Install via the <code>.exe</code> or <code>.msi</code> installer. Runs quietly in the system tray.
+                    <strong>Universal Cross-Network Pairing</strong>: Works
+                    across isolated corporate Ethernet, Wi-Fi VLANs, and 5G
+                    mobile data. Enter the same secret passphrase (4+ chars) on
+                    your devices to establish an{" "}
+                    <strong>AES-256-GCM end-to-end encrypted</strong> channel.
                   </li>
                   <li>
-                    <strong>macOS (Apple Silicon & Intel)</strong>: Both Universal and dedicated Intel <code>x64.dmg</code> builds (macOS 10.15+) are provided. Grant Screen Recording permission under System Settings → Privacy & Security on first capture.
+                    <strong>Multi-Format Zero-Click Sync</strong>: Copying{" "}
+                    <strong>
+                      Plain Text, Rich Text (HTML), Screenshots/Images, or Files
+                    </strong>{" "}
+                    automatically updates the top <em>Live Shared Clipboard</em>{" "}
+                    zone and writes directly into paired devices&apos; OS
+                    clipboards—just press <code>Ctrl + V</code> on the other
+                    device without clicking Send!
                   </li>
                   <li>
-                    <strong>Linux</strong>: Available as <code>.deb</code>, <code>.rpm</code>, and portable <code>.AppImage</code> packages.
-                  </li>
-                  <li>
-                    <strong>iOS (iPhone / iPad)</strong>: Sideload the unsigned <code>.ipa</code> via Sideloadly or AltStore with Developer Mode enabled. Received files are stored in the iOS <em>Files</em> app under <code>On My iPhone → CineeCatch → Received</code>.
-                  </li>
-                  <li>
-                    <strong>Android</strong>: Install the <code>.apk</code> package directly.
+                    <strong>Silent Sync vs. Force Push</strong>: Automatic
+                    clipboard sync stays clean inside the top Live Zone without
+                    cluttering Transfer History, whereas clicking{" "}
+                    <em>Push Clipboard Content</em> force-pushes and logs an
+                    entry into Transfer History (right-click or long-press any
+                    record to delete).
                   </li>
                 </ul>
               </section>
 
               <section className="doc-block">
-                <h4>3. Core Features</h4>
+                <h4>
+                  3. Mobile (iOS / Android) Clipboard Permissions & Foreground
+                  Sync Notes
+                </h4>
                 <ul>
                   <li>
-                    <strong>📸 Screen Capture & Instant Markup</strong>: Press <code>Alt + S</code> to freeze and snip any screen region. Annotate with rectangles, arrows, markers, pixel mosaic, auto-increment step badges (①②③), and text. Press <code>Enter</code> or double-click to copy directly to your memory clipboard for instant <code>Ctrl + V</code> pasting.
+                    <strong>Enable &quot;Paste from Other Apps&quot; on iOS</strong>:
+                    To prevent repeated iOS paste confirmation prompts, open{" "}
+                    <strong>
+                      iOS Settings → CineeCatch → Paste from Other Apps → Select
+                      &quot;Allow&quot;
+                    </strong>
+                    . On Android, grant clipboard access if prompted by your OS.
                   </li>
                   <li>
-                    <strong>🎨 Dual-Mode Whiteboard</strong>: Edit captured screenshots with movable vector shapes, or sketch freely on White, Grid, Dotted, or Dark boards with mouse, stylus, or touch.
+                    <strong>Keep App in Foreground When Syncing on Mobile</strong>
+                    : Due to strict iOS & Android OS privacy sandboxes,{" "}
+                    <strong>
+                      background apps are blocked by the OS from reading or
+                      writing the system clipboard while backgrounded or locked
+                    </strong>
+                    . Switch to CineeCatch (or keep it open in the foreground)
+                    on your phone right after copying on mobile or when
+                    receiving clipboard items from your PC.
                   </li>
                   <li>
-                    <strong>🔍 Hybrid Image-to-Text (OCR)</strong>: Uses ultra-fast Windows Media Offline OCR on Windows, built-in Tesseract WASM offline OCR across all platforms, plus optional custom OpenAI-compatible Vision API support.
-                  </li>
-                  <li>
-                    <strong>🌐 Cross-Network Passphrase Sync & Zero-Click Clipboard</strong>: Connect devices across isolated office VLANs, Wi-Fi, or 5G by entering the same secret passphrase for AES-256-GCM end-to-end encryption.{" "}
-                    <strong>Any copied text automatically syncs to connected peers—just press Ctrl + V directly without clicking Send!</strong> File transfers include live speed metrics, mid-transfer cancel, retry, and iOS multi-photo/camera pickers.
+                    <strong>Mobile Received Files Folder</strong>: Defaults to
+                    the <code>CineeCatch</code> subfolder (customizable in
+                    Settings) inside the app&apos;s Documents container—viewable
+                    in the iOS <strong>Files App → On My iPhone → CineeCatch</strong>.
                   </li>
                 </ul>
               </section>
 
               <section className="doc-block">
-                <h4>4. Keyboard Shortcuts (Desktop)</h4>
+                <h4>4. Installation & macOS Intel Notes</h4>
+                <ul>
+                  <li>
+                    <strong>Windows / Linux</strong>: Install via{" "}
+                    <code>.exe</code> / <code>.msi</code> or{" "}
+                    <code>.deb</code> / <code>.rpm</code> /{" "}
+                    <code>.AppImage</code>.
+                  </li>
+                  <li>
+                    <strong>macOS (Apple Silicon & Legacy Intel)</strong>: Use{" "}
+                    <code>universal.dmg</code> on Apple Silicon or{" "}
+                    <code>x64.dmg</code> on Intel Macs (macOS 10.15+). Grant
+                    Screen Recording permission in System Settings → Privacy &
+                    Security. If Gatekeeper prompts on first launch, right-click
+                    CineeCatch in Finder and choose <em>Open</em>.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>5. Keyboard Shortcuts (Desktop)</h4>
                 <div className="shortcut-table">
                   <div>
-                    <kbd>Alt + S</kbd> <span>Start region screen capture (customizable in Settings)</span>
+                    <kbd>Alt + S</kbd> <span>Region screen snip (Default)</span>
                   </div>
                   <div>
-                    <kbd>Enter / Double-Click</kbd> <span>Finish capture & copy bitmap to clipboard</span>
+                    <kbd>Enter / Double-Click</kbd>{" "}
+                    <span>Copy snipped image to clipboard</span>
                   </div>
                   <div>
-                    <kbd>Esc / Right-Click</kbd> <span>Reset selection or exit capture overlay</span>
+                    <kbd>Esc / Right-Click</kbd>{" "}
+                    <span>Cancel selection or exit overlay</span>
                   </div>
                   <div>
-                    <kbd>Ctrl + S</kbd> <span>Save captured region as PNG / JPG / WebP</span>
+                    <kbd>Ctrl + S</kbd>{" "}
+                    <span>Save snipped image (PNG/JPG/WebP)</span>
                   </div>
                   <div>
-                    <kbd>Ctrl + V</kbd> <span>Paste image from clipboard into active tab</span>
+                    <kbd>Ctrl + V</kbd>{" "}
+                    <span>Paste clipboard image into active tab</span>
                   </div>
                   <div>
-                    <kbd>Ctrl + Z / Y</kbd> <span>Undo / Redo annotations on whiteboard</span>
+                    <kbd>Ctrl + Z / Y</kbd>{" "}
+                    <span>Undo / Redo whiteboard shapes</span>
                   </div>
                 </div>
               </section>
 
               <section className="doc-block author-footer-block">
-                <h4>5. Credits & Author</h4>
+                <h4>6. Credits & Author</h4>
                 <p>
-                  <strong>Application</strong>: CineeCatch v0.3.0 · License: GPL-3.0
+                  <strong>Application</strong>: CineeCatch v0.4.0 · License:
+                  GPL-3.0
                 </p>
                 <p>
                   <strong>Author</strong>: Strilen Liu · Email:{" "}
-                  <a href="mailto:vfx@strilen.com">vfx@Strilen.com</a> · Website:{" "}
-                  <a href="http://www.strilen.com/" target="_blank" rel="noreferrer">
+                  <a href="mailto:vfx@strilen.com">vfx@Strilen.com</a> ·
+                  Website:{" "}
+                  <a
+                    href="http://www.strilen.com/"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
                     www.Strilen.com
                   </a>
                 </p>
