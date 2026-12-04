@@ -159,6 +159,8 @@ export interface TransferRecord {
   text_content?: string | null;
   image_base64?: string | null;
   file_path?: string | null;
+  file_paths?: string[];
+  batch_id?: string | null;
   size_bytes: number;
 }
 
@@ -170,7 +172,7 @@ export interface TransferProgressPayload {
   total_bytes: number;
   percent: number;
   speed_bps: number;
-  status: "transferring" | "completed" | "cancelled" | "error";
+  status: "transferring" | "paused" | "stalled" | "completed" | "cancelled" | "error";
 }
 
 export type DrawTool =

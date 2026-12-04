@@ -30,6 +30,7 @@ import type {
 } from "../types";
 import {
   copyImageToClipboard,
+  formatCineeCatchFilename,
   pickLocalImageAsDataUrl,
   readImageFromClipboard,
   saveImageWithDialog,
@@ -380,7 +381,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     try {
       const saved = await saveImageWithDialog(
         dataUrl,
-        `CineeCatch_Board_${Date.now()}.png`
+        formatCineeCatchFilename("Whiteboard", "png")
       );
       if (saved)
         onToast(

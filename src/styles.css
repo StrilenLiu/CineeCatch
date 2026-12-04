@@ -2286,3 +2286,230 @@ textarea:focus,
     width: 100%;
   }
 }
+
+
+/* ===== v0.5.0 UI Polish, Grayscale Peers, Drag-and-Drop, Batch Menus & Settings Connection Cards ===== */
+
+.top-peers-card {
+  padding: 12px 14px;
+}
+
+.top-peers-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.empty-peers-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-sunken);
+  border: 1px dashed var(--border-subtle);
+  font-size: 12.5px;
+}
+
+.peer-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+}
+
+/* Checked = Vibrant Color (Auto-Sync); Unchecked = Grayscale (Item #3) */
+.peer-item.unchecked {
+  filter: grayscale(1);
+  opacity: 0.56;
+  background: var(--bg-sunken);
+  border-color: var(--border-subtle);
+}
+
+.peer-item.unchecked:hover {
+  opacity: 0.78;
+}
+
+/* Desktop Drag-and-Drop Active Highlight (Item #4) */
+.peer-item.drop-active,
+.live-clipboard-zone.drop-active,
+.wide-action-card.drop-active {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 2px rgba(79, 140, 255, 0.35), 0 8px 24px rgba(79, 140, 255, 0.2);
+  background: rgba(79, 140, 255, 0.14) !important;
+  filter: none !important;
+  opacity: 1 !important;
+  transform: translateY(-1px);
+}
+
+/* Well-Proportioned Text Composer Footer (Item #9 - fixes stretched/deformed send button) */
+.text-composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.send-text-compact-btn {
+  min-width: 132px;
+  max-width: 220px;
+  width: auto;
+  flex-shrink: 0;
+}
+
+/* Keep action cards balanced & never stretched excessively */
+.quick-beam-2col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.wide-action-card {
+  min-height: 62px;
+  padding: 10px 14px;
+}
+
+/* Stalled progress banner accent */
+.transfer-progress-banner.stalled {
+  border-color: rgba(245, 158, 11, 0.65);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.status-pill.warn {
+  background: rgba(245, 158, 11, 0.18);
+  color: #f59e0b;
+}
+
+/* Batch multi-file pill & popup menu (Item #8) */
+.batch-count-pill {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(79, 140, 255, 0.16);
+  color: var(--accent);
+}
+
+.batch-files-menu {
+  min-width: 220px;
+  max-width: 310px;
+}
+
+.batch-menu-scroll {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ctx-menu-divider {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 4px 2px;
+}
+
+.ctx-menu-item.accent-item {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ctx-filename-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 230px;
+  display: inline-block;
+}
+
+/* Settings Connection Cards (Item #2) */
+.settings-connect-card {
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-subtle);
+}
+
+.settings-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.settings-lan-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Mobile Folder Picker Modal (Item #11) */
+.mobile-dir-modal {
+  width: min(440px, 92vw);
+  padding: 14px 16px;
+}
+
+.mobile-dir-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+  margin-top: 8px;
+}
+
+.mobile-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.mobile-dir-row.active {
+  border-color: var(--accent);
+  background: rgba(79, 140, 255, 0.14);
+}
+
+.mobile-dir-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.mobile-dir-meta strong {
+  font-size: 13px;
+}
+
+.mobile-dir-meta span {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .quick-beam-2col {
+    grid-template-columns: 1fr;
+  }
+  .peer-grid {
+    grid-template-columns: 1fr;
+  }
+  .send-text-compact-btn {
+    width: 100%;
+    max-width: none;
+  }
+}

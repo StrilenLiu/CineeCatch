@@ -1,6 +1,6 @@
 [package]
 name = "cineecatch"
-version = "0.4.0"
+version = "0.5.0"
 license = "GPL-3.0-only"
 description = "CineeCatch — Cross-platform Screen Capture, Whiteboard, OCR & Real-Time Encrypted Shared Clipboard"
 authors = ["StrilenLiu"]
@@ -31,6 +31,8 @@ axum = { version = "0.7" }
 tower-http = { version = "0.6", features = ["cors"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 futures-util = "0.3"
+bytes = "1"
+tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io"] }
 uuid = { version = "1", features = ["v4"] }
 hostname = "0.4"
@@ -65,7 +67,9 @@ windows = { version = "0.58", features = [
     "Storage_Streams",
     "Foundation",
     "Foundation_Collections",
-    "Globalization"
+    "Globalization",
+    "Win32_System_DataExchange",
+    "Win32_System_Ole"
 ] }
 
 [profile.release]

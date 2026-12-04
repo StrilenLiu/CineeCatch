@@ -22,6 +22,7 @@ import type {
 import {
   captureFullscreen,
   copyImageToClipboard,
+  formatCineeCatchFilename,
   listMonitors,
   pickLocalImageAsDataUrl,
   readImageFromClipboard,
@@ -216,7 +217,10 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   const handleSaveDisk = async () => {
     if (!currentImage) return;
     try {
-      const savedPath = await saveImageWithDialog(currentImage);
+      const savedPath = await saveImageWithDialog(
+        currentImage,
+        formatCineeCatchFilename("Capture", "png")
+      );
       if (savedPath) {
         onToast(
           lang === "zh"

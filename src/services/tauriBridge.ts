@@ -20,6 +20,17 @@ import type {
 export const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
+export function formatCineeCatchFilename(typeLabel: string, ext: string): string {
+  const now = new Date();
+  const yyyy = String(now.getFullYear()).padStart(4, "0");
+  const mm = String(now.getMonth() + 1).padStart(2, "0");
+  const dd = String(now.getDate()).padStart(2, "0");
+  const hh = String(now.getHours()).padStart(2, "0");
+  const min = String(now.getMinutes()).padStart(2, "0");
+  const cleanExt = ext.replace(/^\.+/, "") || "bin";
+  return `CineeCatch ${typeLabel} ${yyyy}-${mm}-${dd} ${hh}${min}.${cleanExt}`;
+}
+
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   close_action: "minimize_to_tray",
   start_minimized: false,
@@ -135,7 +146,7 @@ export async function readTextFromClipboard(): Promise<string> {
 
 export async function saveImageWithDialog(
   imageBase64: string,
-  defaultName = `CineeCatch_${Date.now()}.png`
+  defaultName = formatCineeCatchFilename("Image", "png")
 ): Promise<string | null> {
   if (!isTauriRuntime()) {
     const a = document.createElement("a");
@@ -161,7 +172,7 @@ export async function saveImageWithDialog(
 
 export async function saveTextWithDialog(
   content: string,
-  defaultName = `CineeCatch_OCR_${Date.now()}.txt`
+  defaultName = formatCineeCatchFilename("OCR", "txt")
 ): Promise<string | null> {
   if (!isTauriRuntime()) {
     const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
@@ -279,12 +290,61 @@ export async function cancelActiveTransfer(transferId: string): Promise<boolean>
   return invoke<boolean>("cancel_active_transfer", { transferId });
 }
 
+export async function pauseActiveTransfer(transferId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("pause_active_transfer", { transferId });
+}
+
+export async function resumeActiveTransfer(transferId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("resume_active_transfer", { transferId });
+}
+
 export async function openReceivedFile(filePath: string): Promise<void> {
   return invoke<void>("open_received_file", { filePath });
 }
 
 export async function openFileFolder(filePath: string): Promise<void> {
   return invoke<void>("open_file_folder", { filePath });
+}
+
+export async function openMultipleFiles(filePaths: string[]): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("open_multiple_files", { filePaths });
+}
+
+export async function openMultipleFolders(filePaths: string[]): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("open_multiple_folders", { filePaths });
+}
+
+export async function p2pSetSyncPeers(peerIds: string[]): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("p2p_set_sync_peers", { peerIds });
+}
+
+export async function expandPathsRecursive(paths: string[]): Promise<string[]> {
+  if (!isTauriRuntime()) return paths;
+  return invoke<string[]>("expand_paths_recursive", { paths });
+}
+
+export async function copyFilesToClipboard(
+  filePaths: string[]
+): Promise<LiveClipboardState> {
+  return invoke<LiveClipboardState>("copy_files_to_clipboard", { filePaths });
+}
+
+export async function listMobileSaveDirs(): Promise<
+  Array<{ name: string; path: string }>
+> {
+  if (!isTauriRuntime()) return [];
+  const rows = await invoke<[string, string][]>("list_mobile_save_dirs");
+  return rows.map(([name, path]) => ({ name, path }));
+}
+
+export async function takePendingSharedFiles(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<string[]>("take_pending_shared_files");
 }
 
 export async function pickDirectoryDialog(): Promise<string | null> {
@@ -484,6 +544,7 @@ export async function p2pSendFile(params: {
   peerName: string;
   filePath: string;
   pinCode?: string;
+  batchId?: string | null;
 }): Promise<void> {
   return invoke<void>("p2p_send_file", {
     ip: params.ip,
@@ -491,6 +552,7 @@ export async function p2pSendFile(params: {
     peerName: params.peerName,
     filePath: params.filePath,
     pinCode: params.pinCode ?? null,
+    batchId: params.batchId ?? null,
   });
 }
 
@@ -543,11 +605,13 @@ export async function cloudSendFile(params: {
   filePath: string;
   targetId?: string | null;
   targetLabel: string;
+  batchId?: string | null;
 }): Promise<void> {
   return invoke<void>("cloud_send_file", {
     filePath: params.filePath,
     targetId: params.targetId ?? null,
     targetLabel: params.targetLabel,
+    batchId: params.batchId ?? null,
   });
 }
 

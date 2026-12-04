@@ -35,7 +35,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.4.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.5.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>高速防卡死滑动窗口传输 & 完整传输控制</strong>：跨网大文件升级为 48KB 滑动窗口选择重传 (ARQ) 协议 + 同局域网自动满速 HTTP 升级，彻底消除传一半卡死问题；传输栏支持实时<strong>暂停、继续、重试、停止</strong>，历史记录支持一键<strong>重传一次</strong>。
+                  </li>
+                  <li>
+                    <strong>修复 Windows 系统复制粘贴卡顿</strong>：剪贴板监听改用零锁 Win32 <code>GetClipboardSequenceNumber</code> 序号检测，杜绝后台轮询抢占系统剪贴板导致其他软件无法复制粘贴的问题。
+                  </li>
+                  <li>
+                    <strong>隔空快传界面重塑 & 桌面分区拖拽传输</strong>：跨网口令、本机局域网与手动直连移至「软件设置」释放主界面空间；顶部已连接设备列表<strong>勾选彩色（自动共享剪贴板）/ 取消灰白（不自动同步）</strong>；桌面端支持将文件或文件夹直接拖到指定设备、实时共享剪贴板（等同 Ctrl+C）或发送按钮即刻传输。
+                  </li>
+                  <li>
+                    <strong>多文件批量单条合并记录 & 系统「用其他应用打开」</strong>：一次发送多个文件或文件夹合并为单条记录，点击「打开 / 打开目录」弹出多文件与「打开所有文件 / 打开所有目录」菜单；iOS / Android 注册系统分享打开列表，微信等 App 中可直接选择 CineeCatch 发送；移动端设置新增「保存目录」选择器；统一文件命名规范为 <code>CineeCatch 类型 YYYY-MM-DD HHMM.ext</code>。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.4.0</h4>
                 <ul>
                   <li>
                     <strong>全类型实时共享剪贴板 & 专属预览区</strong>：自动同步拓展支持
@@ -77,7 +95,7 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>关于软件与作者</h4>
                 <p>
-                  <strong>CineeCatch（妙捕）</strong> · 遵循 GPL-3.0 免费开源许可协议
+                  <strong>CineeCatch 妙捕</strong> · 遵循 GPL-3.0 免费开源许可协议
                 </p>
                 <p>
                   <strong>作者</strong>：Strilen Liu ·{" "}
@@ -98,7 +116,26 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.4.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.5.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Fast Non-Stalling Sliding-Window ARQ & Full Transfer Controls</strong>:
+                    Upgraded cross-network file transfers to 48 KB sliding-window selective-repeat ARQ with automatic same-LAN gigabit HTTP upgrade, plus instant <strong>Pause, Resume, Retry, Stop, and Resend</strong> controls.
+                  </li>
+                  <li>
+                    <strong>Zero-Lock Windows Clipboard Fix</strong>: Switched clipboard watcher to Win32 <code>GetClipboardSequenceNumber()</code> so background monitoring never locks or interferes with OS copy/paste.
+                  </li>
+                  <li>
+                    <strong>Cleaner AirSync Layout & Zone-Aware Desktop Drag-and-Drop</strong>: Moved pairing/network config into Settings; placed Connected Devices at the top with <strong>Checked (color, auto-sync) vs. Unchecked (grayscale, paused)</strong> toggles; drop files/folders onto a peer, Live Clipboard (Ctrl+C), or Send button.
+                  </li>
+                  <li>
+                    <strong>Single-Row Batch History, Mobile Open-With & Standardized Naming</strong>: Multi-file/folder sends collapse into one history row with Open/Folder popup menus (+ Open All); registered iOS/Android "Open With CineeCatch" (WeChat etc.); added Mobile "Save Folder" picker; unified filenames to <code>CineeCatch Type YYYY-MM-DD HHMM.ext</code>.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.4.0</h4>
                 <ul>
                   <li>
                     <strong>Multi-Format Live Shared Clipboard</strong>:

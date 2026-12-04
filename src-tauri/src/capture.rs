@@ -244,9 +244,39 @@ pub fn encode_rgba_to_png_data_url(img: &RgbaImage) -> Result<String, String> {
     ))
 }
 
+pub fn format_cineecatch_filename(kind_label: &str, ext: &str) -> String {
+    let now = Local::now();
+    format!(
+        "CineeCatch {} {}.{}",
+        kind_label,
+        now.format("%Y-%m-%d %H%M"),
+        ext.trim_start_matches('.')
+    )
+}
+
+/// Zero-lock OS clipboard change counter on Windows (`GetClipboardSequenceNumber`).
+/// NEVER opens or locks the global clipboard, preventing any interference with Ctrl+C / Ctrl+V!
+pub fn get_clipboard_sequence_number() -> Option<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+        Some(unsafe { GetClipboardSequenceNumber() })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win_format_available(fmt: u32) -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    unsafe { IsClipboardFormatAvailable(fmt).is_ok() }
+}
+
 /// Fast multi-format clipboard detector:
 /// Checks File List -> Rich Text / HTML -> Plain Text -> Image/Screenshot.
-/// If `skip_if_matches` equals the computed fingerprint, skips heavy PNG encoding and returns `Ok(None)`.
+/// If `skip_if_matches` equals the computed fingerprint, skips heavy PNG encoding and returns `None`.
 pub fn detect_clipboard_change(
     app: &AppHandle,
     skip_if_matches: Option<&str>,
@@ -254,94 +284,119 @@ pub fn detect_clipboard_change(
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let _ = app;
+
+        // On Windows, check format availability BEFORE opening clipboard to avoid triggering
+        // delayed rendering (WM_RENDERFORMAT) or locking clipboard unnecessarily!
+        #[cfg(target_os = "windows")]
+        let (has_hdrop, has_text, has_dib) = (
+            win_format_available(15), // CF_HDROP
+            win_format_available(13), // CF_UNICODETEXT
+            win_format_available(8) || win_format_available(17), // CF_DIB | CF_DIBV5
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (has_hdrop, has_text, has_dib) = (true, true, true);
+
+        if !has_hdrop && !has_text && !has_dib {
+            return None;
+        }
+
         let mut cb = arboard::Clipboard::new().ok()?;
 
         // 1. Check copied files in Explorer / Finder / File Manager
-        if let Ok(paths) = cb.get().file_list() {
-            let valid_files: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
-            if !valid_files.is_empty() {
-                let mut hasher = Sha256::new();
-                let mut names = Vec::with_capacity(valid_files.len());
-                let mut total_bytes = 0u64;
-                for p in &valid_files {
-                    hasher.update(p.to_string_lossy().as_bytes());
-                    if let Ok(meta) = std::fs::metadata(p) {
-                        total_bytes += meta.len();
-                        hasher.update(meta.len().to_le_bytes());
+        if has_hdrop {
+            if let Ok(paths) = cb.get().file_list() {
+                let valid_files: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+                if !valid_files.is_empty() {
+                    let mut hasher = Sha256::new();
+                    let mut names = Vec::with_capacity(valid_files.len());
+                    let mut total_bytes = 0u64;
+                    for p in &valid_files {
+                        hasher.update(p.to_string_lossy().as_bytes());
+                        if let Ok(meta) = std::fs::metadata(p) {
+                            total_bytes += meta.len();
+                            hasher.update(meta.len().to_le_bytes());
+                        }
+                        if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                            names.push(n.to_string());
+                        }
                     }
-                    if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
-                        names.push(n.to_string());
+                    let fp = format!("files:{}", hex::encode(hasher.finalize()));
+                    if skip_if_matches == Some(fp.as_str()) {
+                        return None;
                     }
+                    return Some(DetectedClipboard::Files {
+                        paths: valid_files,
+                        names,
+                        total_bytes,
+                        fingerprint: fp,
+                    });
                 }
-                let fp = format!("files:{}", hex::encode(hasher.finalize()));
-                if skip_if_matches == Some(fp.as_str()) {
-                    return None;
-                }
-                return Some(DetectedClipboard::Files {
-                    paths: valid_files,
-                    names,
-                    total_bytes,
-                    fingerprint: fp,
-                });
             }
         }
 
         // 2. Check Rich Text (HTML) + Plain Text
-        if let Ok(text) = cb.get_text() {
-            if !text.trim().is_empty() {
-                if let Ok(html) = cb.get().html() {
-                    let trimmed_html = html.trim();
-                    if !trimmed_html.is_empty() && trimmed_html.contains('<') && trimmed_html != text.trim() {
-                        let mut h = Sha256::new();
-                        h.update(text.as_bytes());
-                        h.update(b"|html|");
-                        h.update(trimmed_html.as_bytes());
-                        let fp = format!("html:{}", hex::encode(h.finalize()));
-                        if skip_if_matches == Some(fp.as_str()) {
-                            return None;
+        if has_text {
+            if let Ok(text) = cb.get_text() {
+                if !text.trim().is_empty() {
+                    if let Ok(html) = cb.get().html() {
+                        let trimmed_html = html.trim();
+                        if !trimmed_html.is_empty()
+                            && trimmed_html.contains('<')
+                            && trimmed_html != text.trim()
+                        {
+                            let mut h = Sha256::new();
+                            h.update(text.as_bytes());
+                            h.update(b"|html|");
+                            h.update(trimmed_html.as_bytes());
+                            let fp = format!("html:{}", hex::encode(h.finalize()));
+                            if skip_if_matches == Some(fp.as_str()) {
+                                return None;
+                            }
+                            return Some(DetectedClipboard::RichText {
+                                text,
+                                html,
+                                fingerprint: fp,
+                            });
                         }
-                        return Some(DetectedClipboard::RichText {
-                            text,
-                            html,
-                            fingerprint: fp,
-                        });
                     }
-                }
 
-                let fp = format!("text:{}", sha256_hex(text.as_bytes()));
-                if skip_if_matches == Some(fp.as_str()) {
-                    return None;
+                    let fp = format!("text:{}", sha256_hex(text.as_bytes()));
+                    if skip_if_matches == Some(fp.as_str()) {
+                        return None;
+                    }
+                    return Some(DetectedClipboard::Text {
+                        text,
+                        fingerprint: fp,
+                    });
                 }
-                return Some(DetectedClipboard::Text {
-                    text,
-                    fingerprint: fp,
-                });
             }
         }
 
         // 3. Check Bitmap Image / Screenshot
-        if let Ok(img_data) = cb.get_image() {
-            let w = img_data.width as u32;
-            let h = img_data.height as u32;
-            if w > 0 && h > 0 && !img_data.bytes.is_empty() {
-                let mut hasher = Sha256::new();
-                hasher.update(w.to_le_bytes());
-                hasher.update(h.to_le_bytes());
-                hasher.update(img_data.bytes.as_ref());
-                let fp = format!("img:{}", hex::encode(hasher.finalize()));
-                if skip_if_matches == Some(fp.as_str()) {
-                    return None;
+        if has_dib {
+            if let Ok(img_data) = cb.get_image() {
+                let w = img_data.width as u32;
+                let h = img_data.height as u32;
+                if w > 0 && h > 0 && !img_data.bytes.is_empty() {
+                    let mut hasher = Sha256::new();
+                    hasher.update(w.to_le_bytes());
+                    hasher.update(h.to_le_bytes());
+                    hasher.update(img_data.bytes.as_ref());
+                    let fp = format!("img:{}", hex::encode(hasher.finalize()));
+                    if skip_if_matches == Some(fp.as_str()) {
+                        return None;
+                    }
+                    let rgba = RgbaImage::from_raw(w, h, img_data.bytes.into_owned())?;
+                    let data_url = encode_rgba_to_png_data_url(&rgba).ok()?;
+                    let size_bytes = (data_url.len() * 3 / 4) as u64;
+                    return Some(DetectedClipboard::Image {
+                        image_base64: data_url,
+                        width: w,
+                        height: h,
+                        size_bytes,
+                        fingerprint: fp,
+                    });
                 }
-                let rgba = RgbaImage::from_raw(w, h, img_data.bytes.into_owned())?;
-                let data_url = encode_rgba_to_png_data_url(&rgba).ok()?;
-                let size_bytes = (data_url.len() * 3 / 4) as u64;
-                return Some(DetectedClipboard::Image {
-                    image_base64: data_url,
-                    width: w,
-                    height: h,
-                    size_bytes,
-                    fingerprint: fp,
-                });
             }
         }
 

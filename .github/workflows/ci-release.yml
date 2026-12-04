@@ -98,8 +98,8 @@ jobs:
           CMAKE_OSX_DEPLOYMENT_TARGET: "10.15"
         with:
           tagName: v__VERSION__
-          releaseName: "CineeCatch (妙捕) v__VERSION__"
-          releaseBody: "Cross-platform Screen Capture, Whiteboard, Hybrid OCR & Real-Time Multi-Format Shared Clipboard."
+          releaseName: "CineeCatch 妙捕 v__VERSION__"
+          releaseBody: "Cross-platform Screen Capture, Whiteboard, Hybrid OCR & Real-Time Multi-Format Shared Clipboard with Sliding-Window ARQ File Transfer."
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
@@ -187,23 +187,55 @@ jobs:
           EOF
           npx tauri android init --ci
           npx tauri icon src-tauri/icons/app-icon-mobile.svg
+          # Register Android Share / "Open With CineeCatch" intents in AndroidManifest.xml
+          MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ] && ! grep -q "android.intent.action.SEND" "$MANIFEST"; then
+            python3 - << 'PYEOF'
+          p = "src-tauri/gen/android/app/src/main/AndroidManifest.xml"
+          s = open(p, "r", encoding="utf-8").read()
+          intent_xml = """
+              <intent-filter>
+                  <action android:name="android.intent.action.SEND" />
+                  <category android:name="android.intent.category.DEFAULT" />
+                  <data android:mimeType="*/*" />
+              </intent-filter>
+              <intent-filter>
+                  <action android:name="android.intent.action.SEND_MULTIPLE" />
+                  <category android:name="android.intent.category.DEFAULT" />
+                  <data android:mimeType="*/*" />
+              </intent-filter>
+              <intent-filter>
+                  <action android:name="android.intent.action.VIEW" />
+                  <category android:name="android.intent.category.DEFAULT" />
+                  <category android:name="android.intent.category.BROWSABLE" />
+                  <data android:scheme="file" />
+                  <data android:scheme="content" />
+                  <data android:mimeType="*/*" />
+              </intent-filter>
+          """
+          idx = s.find("</activity>")
+          if idx != -1:
+              s = s[:idx] + intent_xml + s[idx:]
+              open(p, "w", encoding="utf-8").write(s)
+          PYEOF
+          fi
           npx tauri android build --apk --target aarch64
           APK_PATH=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
-          cp "$APK_PATH" CineeCatch_0.4.0_android_arm64.apk
+          cp "$APK_PATH" CineeCatch_0.5.0_android_arm64.apk
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: CineeCatch-Android-APK
-          path: CineeCatch_0.4.0_android_arm64.apk
+          path: CineeCatch_0.5.0_android_arm64.apk
 
-      - name: Attach Android APK to GitHub Release v0.4.0
+      - name: Attach Android APK to GitHub Release v0.5.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           for i in 1 2 3 4 5; do
-            if gh release view v0.4.0 >/dev/null 2>&1; then
-              gh release upload v0.4.0 CineeCatch_0.4.0_android_arm64.apk --clobber
+            if gh release view v0.5.0 >/dev/null 2>&1; then
+              gh release upload v0.5.0 CineeCatch_0.5.0_android_arm64.apk --clobber
               break
             fi
             sleep 10
@@ -281,6 +313,21 @@ jobs:
               /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
+              # Register "Open With CineeCatch" (e.g. from WeChat / Files App) via CFBundleDocumentTypes
+              /usr/libexec/PlistBuddy -c "Delete :CFBundleDocumentTypes" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0 dict" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string 'CineeCatch Transferable File'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string 'Viewer'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string 'Alternate'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string 'public.item'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:1 string 'public.data'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:2 string 'public.content'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:3 string 'public.image'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:4 string 'public.movie'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:5 string 'com.adobe.pdf'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:6 string 'public.text'" "$PLIST"
             fi
           done
 
@@ -307,22 +354,22 @@ jobs:
           echo "Packaged iOS app bundle found at: $APP_DIR"
           mkdir -p ipa_stage/Payload
           cp -R "$APP_DIR" ipa_stage/Payload/
-          (cd ipa_stage && zip -qry ../CineeCatch_0.4.0_ios_unsigned.ipa Payload)
-          ls -lh CineeCatch_0.4.0_ios_unsigned.ipa
+          (cd ipa_stage && zip -qry ../CineeCatch_0.5.0_ios_unsigned.ipa Payload)
+          ls -lh CineeCatch_0.5.0_ios_unsigned.ipa
 
       - name: Upload Unsigned iOS IPA Artifact
         uses: actions/upload-artifact@v4
         with:
           name: CineeCatch-iOS-Unsigned-IPA
-          path: CineeCatch_0.4.0_ios_unsigned.ipa
+          path: CineeCatch_0.5.0_ios_unsigned.ipa
 
-      - name: Attach Unsigned iOS IPA to GitHub Release v0.4.0
+      - name: Attach Unsigned iOS IPA to GitHub Release v0.5.0
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           for i in 1 2 3 4 5; do
-            if gh release view v0.4.0 >/dev/null 2>&1; then
-              gh release upload v0.4.0 CineeCatch_0.4.0_ios_unsigned.ipa --clobber
+            if gh release view v0.5.0 >/dev/null 2>&1; then
+              gh release upload v0.5.0 CineeCatch_0.5.0_ios_unsigned.ipa --clobber
               break
             fi
             sleep 10

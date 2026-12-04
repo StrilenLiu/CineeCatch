@@ -1,27 +1,52 @@
 import React, { useEffect, useState } from "react";
 import {
   CheckCircle2,
+  ClipboardPaste,
+  FileUp,
   FolderOpen,
+  FolderPlus,
   Globe,
+  Image as ImageIcon,
+  KeyRound,
   Keyboard,
+  Link2Off,
+  Loader2,
   Palette,
+  Plus,
   Power,
-  RotateCcw,
+  QrCode as QrCodeIcon,
+  Radio,
+  RefreshCw,
   Settings,
+  ShieldCheck,
+  Smartphone,
   X,
 } from "lucide-react";
 import type {
   AppSettings,
   BoardBackground,
+  CloudRoomStatus,
   LangCode,
   LocalDeviceProfile,
   PlatformInfo,
+  QrPortalInfo,
   ThemeMode,
 } from "../types";
 import {
+  cloudGetStatus,
+  cloudJoinRoom,
+  cloudLeaveRoom,
+  copyTextToClipboard,
+  listMobileSaveDirs,
+  p2pAddManualPeer,
+  p2pGetQrPortal,
   p2pGetStatus,
+  p2pShareToPortal,
   p2pUpdateSettings,
   pickDirectoryDialog,
+  pickFilesForTransfer,
+  readImageFromClipboard,
+  readTextFromClipboard,
   saveAppSettings,
 } from "../services/tauriBridge";
 import { getText } from "../i18n";
@@ -54,26 +79,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [autoSync, setAutoSync] = useState(true);
   const [saving, setSaving] = useState(false);
 
+  // Moved from AirSyncView (Item #2): Cross-Network Room, Local LAN IP + QR, Manual Direct Connect
+  const [cloudStatus, setCloudStatus] = useState<CloudRoomStatus>({
+    connected: false,
+    connecting: false,
+    room_masked: "",
+    relay_endpoint: "mqtts://broker.emqx.io:8883",
+    error: null,
+    peers: [],
+  });
+  const [roomInput, setRoomInput] = useState("");
+  const [joiningRoom, setJoiningRoom] = useState(false);
+  const [manualAddr, setManualAddr] = useState("");
+  const [showQrModal, setShowQrModal] = useState(false);
+  const [qrPortal, setQrPortal] = useState<QrPortalInfo | null>(null);
+
+  // Mobile Directory Picker modal (Item #11)
+  const [showMobileDirPicker, setShowMobileDirPicker] = useState(false);
+  const [mobileDirs, setMobileDirs] = useState<
+    Array<{ name: string; path: string }>
+  >([]);
+  const [newSubdirName, setNewSubdirName] = useState("");
+
   const t = getText(form.language);
+
+  const loadNetworkState = async () => {
+    try {
+      const [{ profile: prof }, cStat] = await Promise.all([
+        p2pGetStatus(),
+        cloudGetStatus(),
+      ]);
+      setProfile(prof);
+      setDeviceName(prof.device_name);
+      setPinCode(prof.pin_code);
+      setSaveDir(prof.save_dir);
+      setAutoApply(prof.auto_apply_clipboard);
+      setAutoSync(prof.auto_sync_clipboard);
+      setCloudStatus(cStat);
+      if (cStat.room_masked) {
+        setRoomInput((prev) => prev || cStat.room_masked);
+      } else if (settings.saved_room_passphrase) {
+        setRoomInput((prev) => prev || settings.saved_room_passphrase);
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
     setForm(settings);
-    p2pGetStatus()
-      .then(({ profile: prof }) => {
-        setProfile(prof);
-        setDeviceName(prof.device_name);
-        setPinCode(prof.pin_code);
-        setSaveDir(prof.save_dir);
-        setAutoApply(prof.auto_apply_clipboard);
-        setAutoSync(prof.auto_sync_clipboard);
-      })
-      .catch(() => {});
+    loadNetworkState();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, settings]);
 
   if (!open) return null;
 
-  // Cancel / Backdrop / [×] -> revert live language & theme preview back to saved settings!
+  // Cancel / Backdrop / [×] -> revert live language & theme preview back to saved settings
   const handleCancelAndRevert = () => {
     onPreviewAppearance(settings.language, settings.theme);
     onClose();
@@ -91,6 +153,143 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onPreviewAppearance(prev.language, nextTheme);
       return { ...prev, theme: nextTheme };
     });
+  };
+
+  const handleJoinCloudRoom = async () => {
+    if (roomInput.trim().length < 4) {
+      onToast(
+        form.language === "zh"
+          ? "请输入至少 4 位配对口令（如 StrilenStyle）"
+          : "Passphrase must be at least 4 characters",
+        "info"
+      );
+      return;
+    }
+    setJoiningRoom(true);
+    try {
+      const st = await cloudJoinRoom(roomInput.trim(), form.relay_endpoint);
+      setCloudStatus(st);
+      setForm((prev) => ({
+        ...prev,
+        saved_room_passphrase: roomInput.trim(),
+      }));
+      onToast(
+        form.language === "zh"
+          ? "已接入跨网加密口令频道，另一端输入相同口令即可自动配对！"
+          : "Connected to AES-256 encrypted room",
+        "success"
+      );
+    } catch (err) {
+      onToast(String(err), "error");
+    } finally {
+      setJoiningRoom(false);
+    }
+  };
+
+  const handleLeaveCloudRoom = async () => {
+    try {
+      const st = await cloudLeaveRoom();
+      setCloudStatus(st);
+      onToast(
+        form.language === "zh" ? "已断开跨网口令连接" : "Disconnected from room",
+        "info"
+      );
+    } catch (err) {
+      onToast(String(err), "error");
+    }
+  };
+
+  const handleAddManualPeer = async () => {
+    if (!manualAddr.trim()) return;
+    try {
+      const added = await p2pAddManualPeer(manualAddr.trim());
+      setManualAddr("");
+      onToast(
+        form.language === "zh"
+          ? `已直连设备：${added.device_name}`
+          : `Connected to ${added.device_name}`,
+        "success"
+      );
+    } catch (err) {
+      onToast(String(err), "error");
+    }
+  };
+
+  const openQrPortalModal = async () => {
+    try {
+      const info = await p2pGetQrPortal();
+      setQrPortal(info);
+      setShowQrModal(true);
+    } catch (err) {
+      onToast(String(err), "error");
+    }
+  };
+
+  const handleShareToPhonePortal = async (kind: "text" | "image" | "file") => {
+    try {
+      if (kind === "text") {
+        const text = await readTextFromClipboard();
+        await p2pShareToPortal({ kind: "text", text });
+        onToast(
+          form.language === "zh"
+            ? "文本已共享至扫码页"
+            : "Shared text to QR page",
+          "success"
+        );
+      } else if (kind === "image") {
+        const img = await readImageFromClipboard();
+        await p2pShareToPortal({ kind: "image", imageBase64: img });
+        onToast(
+          form.language === "zh"
+            ? "图像已共享至扫码页"
+            : "Shared image to QR page",
+          "success"
+        );
+      } else {
+        const files = await pickFilesForTransfer();
+        if (files.length === 0) return;
+        for (const fp of files) {
+          await p2pShareToPortal({ kind: "file", filePath: fp });
+        }
+        onToast(
+          form.language === "zh"
+            ? `已共享 ${files.length} 个文件至扫码页`
+            : `Shared ${files.length} file(s) to QR page`,
+          "success"
+        );
+      }
+    } catch (err) {
+      onToast(String(err), "error");
+    }
+  };
+
+  const handlePickSaveFolder = async () => {
+    if (!platform.is_mobile) {
+      const d = await pickDirectoryDialog();
+      if (d) setSaveDir(d);
+      return;
+    }
+    try {
+      const dirs = await listMobileSaveDirs();
+      setMobileDirs(dirs);
+      setNewSubdirName("");
+      setShowMobileDirPicker(true);
+    } catch {
+      setShowMobileDirPicker(true);
+    }
+  };
+
+  const handleCreateMobileSubdir = () => {
+    const clean = newSubdirName.trim().replace(/[/\\:*?"<>|]/g, "_");
+    if (!clean) return;
+    setSaveDir(clean);
+    setShowMobileDirPicker(false);
+    onToast(
+      form.language === "zh"
+        ? `已选择目录：${clean}（点击「保存并生效」后生效）`
+        : `Selected folder: ${clean} (tap Save to apply)`,
+      "info"
+    );
   };
 
   const handleSaveAll = async () => {
@@ -137,7 +336,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.4.0)
+            (v0.5.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -148,7 +347,129 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <div className="settings-modal-body">
-          {/* Section 1: Live Language & Theme + Window Behavior */}
+          {/* Section 1: Device Pairing & Cross-Network Connection (Moved from AirSyncView per Item #2) */}
+          <div className="settings-section">
+            <h4>
+              <ShieldCheck size={15} /> {t.settings.connectSection}
+            </h4>
+
+            {/* 1A: Cross-Network Encrypted Passphrase Room */}
+            <div className="settings-connect-card">
+              <div className="cloud-title-row" style={{ marginBottom: 4 }}>
+                <strong style={{ fontSize: 13 }}>{t.sync.roomTitle}</strong>
+                {cloudStatus.connected ? (
+                  <span className="status-pill online">
+                    ● {t.sync.connectedBadge} {cloudStatus.peers.length}
+                  </span>
+                ) : cloudStatus.connecting ? (
+                  <span className="status-pill wait">
+                    <Loader2 size={11} className="spin" />{" "}
+                    {t.sync.connectingBadge}
+                  </span>
+                ) : (
+                  <span className="status-pill">{t.sync.disconnectedBadge}</span>
+                )}
+              </div>
+              <p className="field-hint-mini" style={{ marginBottom: 8 }}>
+                {t.sync.roomDesc}
+              </p>
+
+              <div className="settings-inline-row">
+                <div className="passphrase-input-wrap" style={{ flex: 1 }}>
+                  <KeyRound size={14} className="key-icon" />
+                  <input
+                    type="text"
+                    placeholder={t.sync.roomPlaceholder}
+                    value={roomInput}
+                    onChange={(e) => setRoomInput(e.target.value)}
+                    onKeyDown={(e) =>
+                      e.key === "Enter" && handleJoinCloudRoom()
+                    }
+                  />
+                </div>
+                {cloudStatus.connected || cloudStatus.connecting ? (
+                  <>
+                    <button
+                      className="btn btn-sm btn-secondary"
+                      disabled={joiningRoom}
+                      onClick={handleJoinCloudRoom}
+                    >
+                      {t.sync.switchBtn}
+                    </button>
+                    <button
+                      className="btn btn-sm btn-outline"
+                      onClick={handleLeaveCloudRoom}
+                    >
+                      <Link2Off size={13} /> {t.sync.leaveBtn}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    className="btn btn-sm btn-primary"
+                    disabled={joiningRoom}
+                    onClick={handleJoinCloudRoom}
+                  >
+                    <Globe size={13} /> {t.sync.joinBtn}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* 1B: Local Device & LAN IP + QR Portal */}
+            <div className="settings-connect-card" style={{ marginTop: 8 }}>
+              <div className="settings-lan-bar">
+                <div className="device-identity">
+                  <Radio size={14} className="accent-icon" />
+                  <span className="compact-node-info">
+                    {t.sync.localLabel}:{" "}
+                    <strong>{profile?.device_name || "--"}</strong> ·{" "}
+                    {t.sync.lanIpLabel}:{" "}
+                    <code>
+                      {profile
+                        ? `${profile.local_ip}:${profile.http_port}`
+                        : "--"}
+                    </code>
+                  </span>
+                </div>
+                <div className="action-btn-group">
+                  {!platform.is_mobile && (
+                    <button
+                      className="btn btn-sm btn-outline"
+                      onClick={openQrPortalModal}
+                    >
+                      <QrCodeIcon size={13} /> {t.sync.qrBtn}
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-sm btn-outline"
+                    onClick={loadNetworkState}
+                  >
+                    <RefreshCw size={13} /> {t.sync.refreshBtn}
+                  </button>
+                </div>
+              </div>
+
+              {/* 1C: Manual LAN IP Direct Connect */}
+              <div className="settings-inline-row" style={{ marginTop: 8 }}>
+                <input
+                  type="text"
+                  style={{ flex: 1 }}
+                  placeholder={t.sync.manualPlaceholder}
+                  value={manualAddr}
+                  onChange={(e) => setManualAddr(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && handleAddManualPeer()}
+                />
+                <button
+                  className="btn btn-sm btn-secondary"
+                  onClick={handleAddManualPeer}
+                >
+                  <Plus size={14} /> {t.sync.connectBtn}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Section 2: Live Language & Theme + Window Behavior */}
           <div className="settings-section">
             <h4>
               <Palette size={15} /> {t.settings.generalSection}
@@ -252,7 +573,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </div>
 
-          {/* Section 2: Capture & Whiteboard Defaults */}
+          {/* Section 3: Capture & Whiteboard Defaults */}
           <div className="settings-section">
             <h4>
               <Keyboard size={15} /> {t.settings.captureSection}
@@ -332,7 +653,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </div>
 
-          {/* Section 3: Cross-Network & Default Save Directory (Both Desktop & Mobile!) */}
+          {/* Section 4: AirSync Preferences & Save Directory (Desktop & Mobile "保存目录" picker!) */}
           <div className="settings-section">
             <h4>
               <Globe size={15} /> {t.settings.syncSection}
@@ -379,24 +700,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   value={saveDir}
                   onChange={(e) => setSaveDir(e.target.value)}
                 />
-                {!platform.is_mobile ? (
-                  <button
-                    className="btn btn-sm btn-outline"
-                    onClick={async () => {
-                      const d = await pickDirectoryDialog();
-                      if (d) setSaveDir(d);
-                    }}
-                  >
-                    <FolderOpen size={13} /> {t.settings.browseBtn}
-                  </button>
-                ) : (
-                  <button
-                    className="btn btn-sm btn-outline"
-                    onClick={() => setSaveDir("CineeCatch")}
-                  >
-                    <RotateCcw size={13} /> {t.settings.resetDefaultBtn}
-                  </button>
-                )}
+                <button
+                  className="btn btn-sm btn-outline"
+                  onClick={handlePickSaveFolder}
+                >
+                  <FolderOpen size={13} /> {t.settings.browseBtn}
+                </button>
               </div>
               {platform.is_mobile && (
                 <span className="field-hint-mini">
@@ -441,6 +750,151 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
       </div>
+
+      {/* QR Code Modal (Desktop) */}
+      {showQrModal && qrPortal && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            e.stopPropagation();
+            setShowQrModal(false);
+          }}
+        >
+          <div
+            className="glass-card qr-modal-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-header-bar">
+              <h3>
+                <Smartphone size={18} className="accent-icon" /> {t.sync.qrBtn}
+              </h3>
+              <button
+                className="btn btn-sm btn-ghost"
+                onClick={() => setShowQrModal(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="qr-modal-body">
+              <div
+                className="qr-svg-box"
+                dangerouslySetInnerHTML={{ __html: qrPortal.svg_qr }}
+              />
+              <div className="qr-instructions">
+                <p>
+                  {form.language === "zh"
+                    ? "同一互通 Wi-Fi 下手机相机扫码即可免安装收发；跨网段请使用「跨网加密口令互联」。"
+                    : "Scan with your phone on the same Wi-Fi to transfer without an app, or use the Cross-Network Passphrase Room across different networks."}
+                </p>
+                <div className="qr-url-pill">
+                  <code>{qrPortal.url}</code>
+                  <button
+                    className="btn btn-sm btn-outline"
+                    onClick={async () => {
+                      await copyTextToClipboard(qrPortal.url);
+                      onToast("URL copied", "info");
+                    }}
+                  >
+                    {t.sync.copy}
+                  </button>
+                </div>
+
+                <div className="action-btn-group" style={{ marginTop: 10 }}>
+                  <button
+                    className="btn btn-sm btn-secondary"
+                    onClick={() => handleShareToPhonePortal("text")}
+                  >
+                    <ClipboardPaste size={14} /> Text
+                  </button>
+                  <button
+                    className="btn btn-sm btn-secondary"
+                    onClick={() => handleShareToPhonePortal("image")}
+                  >
+                    <ImageIcon size={14} /> Image
+                  </button>
+                  <button
+                    className="btn btn-sm btn-primary"
+                    onClick={() => handleShareToPhonePortal("file")}
+                  >
+                    <FileUp size={14} /> File
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Folder Picker Modal (Item #11) */}
+      {showMobileDirPicker && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            e.stopPropagation();
+            setShowMobileDirPicker(false);
+          }}
+        >
+          <div
+            className="glass-card mobile-dir-modal"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-header-bar">
+              <h3>
+                <FolderOpen size={17} className="accent-icon" />{" "}
+                {t.settings.pickMobileDirTitle}
+              </h3>
+              <button
+                className="btn btn-sm btn-ghost"
+                onClick={() => setShowMobileDirPicker(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="mobile-dir-list">
+              {mobileDirs.map((d) => {
+                const active = saveDir === d.path || saveDir === d.name;
+                return (
+                  <button
+                    key={d.path}
+                    className={`mobile-dir-row ${active ? "active" : ""}`}
+                    onClick={() => {
+                      setSaveDir(d.path);
+                      setShowMobileDirPicker(false);
+                    }}
+                  >
+                    <FolderOpen size={15} className="accent-icon" />
+                    <div className="mobile-dir-meta">
+                      <strong>{d.name}</strong>
+                      <span>{d.path}</span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="settings-inline-row" style={{ marginTop: 10 }}>
+              <input
+                type="text"
+                style={{ flex: 1 }}
+                placeholder={t.settings.newSubdirPlaceholder}
+                value={newSubdirName}
+                onChange={(e) => setNewSubdirName(e.target.value)}
+                onKeyDown={(e) =>
+                  e.key === "Enter" && handleCreateMobileSubdir()
+                }
+              />
+              <button
+                className="btn btn-sm btn-primary"
+                onClick={handleCreateMobileSubdir}
+              >
+                <FolderPlus size={14} /> {t.settings.createAndUse}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

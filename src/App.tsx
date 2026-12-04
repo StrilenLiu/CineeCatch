@@ -24,6 +24,7 @@ import {
   readImageFromClipboard,
   startRegionCapture,
   subscribeTauriEvent,
+  takePendingSharedFiles,
 } from "./services/tauriBridge";
 import { getText } from "./i18n";
 import { CaptureOverlayWindow } from "./components/CaptureOverlayWindow";
@@ -76,15 +77,16 @@ export const App: React.FC = () => {
   const [ocrAutoTrigger, setOcrAutoTrigger] = useState(0);
   const [stagedP2pImage, setStagedP2pImage] = useState<string | null>(null);
   const [stagedP2pText, setStagedP2pText] = useState("");
+  const [incomingSharedFiles, setIncomingSharedFiles] = useState<string[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.4.0"
+  // Keep OS window title strictly "CineeCatch v0.5.0"
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.4.0";
+      document.title = "CineeCatch v0.5.0";
     }
   }, [isCaptureOverlay, lang]);
 
@@ -173,6 +175,24 @@ export const App: React.FC = () => {
     let unlistenCapture: (() => void) | null = null;
     let unlistenNav: (() => void) | null = null;
     let unlistenSettings: (() => void) | null = null;
+    let unlistenShared: (() => void) | null = null;
+
+    // Drain any files passed via "Open With CineeCatch" before UI mounted
+    takePendingSharedFiles()
+      .then((files) => {
+        if (files && files.length > 0) {
+          setIncomingSharedFiles(files);
+          setActiveTab("airsync");
+        }
+      })
+      .catch(() => {});
+
+    subscribeTauriEvent<string[]>("app://incoming-shared-files", (files) => {
+      if (files && files.length > 0) {
+        setIncomingSharedFiles((prev) => [...prev, ...files]);
+        setActiveTab("airsync");
+      }
+    }).then((fn) => (unlistenShared = fn));
 
     subscribeTauriEvent<CaptureCompletedEvent>("capture://completed", (ev) => {
       pushCaptureRecord(ev.image_base64, `${ev.width}×${ev.height}`);
@@ -215,6 +235,7 @@ export const App: React.FC = () => {
       unlistenCapture?.();
       unlistenNav?.();
       unlistenSettings?.();
+      unlistenShared?.();
     };
   }, [isCaptureOverlay, pushCaptureRecord, showToast]);
 
@@ -464,6 +485,8 @@ export const App: React.FC = () => {
             platform={platform}
             stagedImage={stagedP2pImage}
             stagedText={stagedP2pText}
+            incomingSharedFiles={incomingSharedFiles}
+            onClearIncomingSharedFiles={() => setIncomingSharedFiles([])}
             onSetStagedImage={setStagedP2pImage}
             onSetStagedText={setStagedP2pText}
             onOpenImageInWhiteboard={(img) => {
@@ -475,6 +498,7 @@ export const App: React.FC = () => {
               setActiveTab("ocr");
               setOcrAutoTrigger((n) => n + 1);
             }}
+            onOpenSettings={() => setSettingsOpen(true)}
             onToast={showToast}
           />
         )}

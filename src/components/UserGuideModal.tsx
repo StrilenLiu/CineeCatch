@@ -37,7 +37,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block">
                 <h4>1. 软件简介</h4>
                 <p>
-                  <strong>CineeCatch（妙捕）</strong>{" "}
+                  <strong>CineeCatch 妙捕</strong>{" "}
                   是一款极简、高性能的跨平台效率工具，集成了
                   <strong>
                     屏幕框选截图、点阵/多背景白板涂鸦、离线/AI 混合图转文字

@@ -1,11 +1,13 @@
 use crate::{
     capture::{
-        decode_base64_bytes_clean, write_files_clipboard_internal, write_html_clipboard_internal,
-        write_image_clipboard_internal, write_text_clipboard_internal, LiveClipboardState,
+        decode_base64_bytes_clean, format_cineecatch_filename, write_files_clipboard_internal,
+        write_html_clipboard_internal, write_image_clipboard_internal,
+        write_text_clipboard_internal, LiveClipboardState,
     },
     p2p::{
-        clean_display_path, resolve_default_save_dir, sanitize_filename_pub, unique_dest_path_pub,
-        P2pState, TransferProgressPayload, TransferRecord,
+        clean_display_path, resolve_default_save_dir, sanitize_filename_pub,
+        send_file_to_peer_inner, unique_dest_path_pub, P2pState, TransferControl,
+        TransferProgressPayload, TransferRecord,
     },
     settings::SettingsState,
 };
@@ -32,8 +34,10 @@ use std::{
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, watch};
 
-// 128 KB binary chunks: optimal size for TLS MQTT relays without burst throttling
-const CHUNK_RAW_BYTES: usize = 128 * 1024;
+// 48 KB raw binary chunks + 8-chunk Sliding-Window ARQ over QoS 0:
+// Eliminates rumqttc QoS 1 inflight head-of-line deadlocks and EMQX burst disconnects!
+const CHUNK_RAW_BYTES: usize = 48 * 1024;
+const ARQ_WINDOW_CHUNKS: usize = 8;
 const MAGIC_JSON_FRAME: u8 = 0xCC;
 const MAGIC_BIN_CHUNK: u8 = 0xCB;
 
@@ -101,6 +105,18 @@ enum RoomEnvelope {
         sha256: String,
         #[serde(default)]
         is_auto_sync: bool,
+        #[serde(default)]
+        batch_id: Option<String>,
+    },
+    #[serde(rename = "window_sync")]
+    WindowSync {
+        transfer_id: String,
+        target_id: Option<String>,
+        sender_id: String,
+        up_to_chunk: u32,
+        is_final: bool,
+        #[serde(default)]
+        sha256: String,
     },
     #[serde(rename = "chunk_end")]
     ChunkEnd {
@@ -140,6 +156,7 @@ struct IncomingAssembly {
     total_chunks: u32,
     expected_sha256: String,
     is_auto_sync: bool,
+    batch_id: Option<String>,
     end_signaled: bool,
     received_chunks: HashMap<u32, Vec<u8>>,
     received_bytes: u64,
@@ -161,7 +178,7 @@ pub struct CloudRoomState {
     room_code: RwLock<String>,
     relay_endpoint: RwLock<String>,
     last_error: RwLock<Option<String>>,
-    active_cancels: RwLock<HashMap<String, watch::Sender<bool>>>,
+    active_controls: RwLock<HashMap<String, watch::Sender<TransferControl>>>,
     ack_waiters: RwLock<HashMap<String, mpsc::UnboundedSender<ChunkStatusSignal>>>,
     cancelled_ids: RwLock<Vec<String>>,
     app_handle: AppHandle,
@@ -244,8 +261,6 @@ fn encrypt_envelope(key_bytes: &[u8; 32], env: &RoomEnvelope) -> Result<Vec<u8>,
     encrypt_raw_bytes(MAGIC_JSON_FRAME, key_bytes, &plaintext)
 }
 
-/// Binary chunk plaintext layout:
-/// [16 bytes transfer_uuid] [16 bytes sender_uuid] [4 bytes chunk_index BE] [raw_slice...]
 fn encrypt_binary_chunk(
     key_bytes: &[u8; 32],
     transfer_uuid: &uuid::Uuid,
@@ -322,7 +337,7 @@ impl CloudRoomState {
             room_code: RwLock::new(String::new()),
             relay_endpoint: RwLock::new(saved_cfg.relay_endpoint.clone()),
             last_error: RwLock::new(None),
-            active_cancels: RwLock::new(HashMap::new()),
+            active_controls: RwLock::new(HashMap::new()),
             ack_waiters: RwLock::new(HashMap::new()),
             cancelled_ids: RwLock::new(Vec::new()),
             app_handle,
@@ -346,8 +361,16 @@ impl CloudRoomState {
         *self.connected.read()
     }
 
-    pub fn is_connected_with_peers(&self) -> bool {
-        *self.connected.read() && !self.peers.read().is_empty()
+    pub fn set_control(&self, transfer_id: &str, ctrl: TransferControl) -> bool {
+        if ctrl == TransferControl::Stopped {
+            return self.trigger_cancel(transfer_id);
+        }
+        if let Some(tx) = self.active_controls.read().get(transfer_id) {
+            let _ = tx.send(ctrl);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn trigger_cancel(&self, transfer_id: &str) -> bool {
@@ -359,8 +382,8 @@ impl CloudRoomState {
             }
         }
         self.ack_waiters.write().remove(transfer_id);
-        let had_sender = if let Some(tx) = self.active_cancels.write().remove(transfer_id) {
-            let _ = tx.send(true);
+        let had_sender = if let Some(tx) = self.active_controls.write().remove(transfer_id) {
+            let _ = tx.send(TransferControl::Stopped);
             true
         } else {
             false
@@ -481,8 +504,8 @@ impl CloudRoomState {
         let mut mqttoptions = MqttOptions::new(client_id, host, port);
         mqttoptions.set_keep_alive(Duration::from_secs(15));
         mqttoptions.set_clean_session(true);
-        mqttoptions.set_inflight(16);
-        mqttoptions.set_max_packet_size(1024 * 1024, 1024 * 1024);
+        mqttoptions.set_inflight(32);
+        mqttoptions.set_max_packet_size(512 * 1024, 512 * 1024);
         mqttoptions.set_transport(build_rustls_transport(is_wss));
 
         let (client, mut eventloop) = AsyncClient::new(mqttoptions, 256);
@@ -496,7 +519,7 @@ impl CloudRoomState {
         });
 
         client
-            .subscribe(&topic, QoS::AtLeastOnce)
+            .subscribe(&topic, QoS::AtMostOnce)
             .await
             .map_err(|e| format!("订阅加密频道失败: {}", e))?;
 
@@ -548,7 +571,7 @@ impl CloudRoomState {
                                 *loop_state.connecting.write() = false;
                                 *loop_state.connected.write() = true;
                                 *loop_state.last_error.write() = None;
-                                let _ = loop_client.subscribe(&loop_topic, QoS::AtLeastOnce).await;
+                                let _ = loop_client.subscribe(&loop_topic, QoS::AtMostOnce).await;
 
                                 let (my_id, my_name, my_os) = {
                                     let p = loop_state.p2p_state.profile.read();
@@ -563,7 +586,7 @@ impl CloudRoomState {
                                         reply_needed: true,
                                     },
                                 ) {
-                                    let _ = loop_client.publish(&loop_topic, QoS::AtLeastOnce, false, pkt).await;
+                                    let _ = loop_client.publish(&loop_topic, QoS::AtMostOnce, false, pkt).await;
                                 }
                                 loop_state.emit_status();
                             }
@@ -591,7 +614,7 @@ impl CloudRoomState {
                                         .await;
                                     }
                                 }
-                                assemblies.retain(|_, a| a.started_at.elapsed() < Duration::from_secs(300));
+                                assemblies.retain(|_, a| a.started_at.elapsed() < Duration::from_secs(600));
                             }
                             Ok(_) => {}
                             Err(err) => {
@@ -599,7 +622,7 @@ impl CloudRoomState {
                                 *loop_state.connecting.write() = true;
                                 *loop_state.last_error.write() = Some(format!("Reconnecting: {}", err));
                                 loop_state.emit_status();
-                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                tokio::time::sleep(Duration::from_secs(1)).await;
                             }
                         }
                     }
@@ -631,13 +654,14 @@ impl CloudRoomState {
             };
             self.send_binary_chunked(
                 "image",
-                format!("CineeCatch_{}.png", Local::now().format("%H%M%S")),
+                format_cineecatch_filename("Image", "png"),
                 raw_bytes,
                 Some(data_url),
                 None,
                 target_id,
                 target_label,
                 is_auto_sync,
+                None,
             )
             .await
         } else {
@@ -662,7 +686,7 @@ impl CloudRoomState {
             let guard = self.session.read();
             let sess = guard
                 .as_ref()
-                .ok_or_else(|| "请先连接跨网加密口令房间".to_string())?;
+                .ok_or_else(|| "请先在设置中连接跨网加密口令房间".to_string())?;
             (sess.client.clone(), sess.topic.clone(), sess.cipher_key)
         };
         if !*self.connected.read() {
@@ -690,7 +714,7 @@ impl CloudRoomState {
         let pkt = encrypt_envelope(&cipher_key, &env)?;
         tokio::time::timeout(
             Duration::from_secs(10),
-            client.publish(&topic, QoS::AtLeastOnce, false, pkt),
+            client.publish(&topic, QoS::AtMostOnce, false, pkt),
         )
         .await
         .map_err(|_| "跨网发送超时，请重试".to_string())?
@@ -707,6 +731,8 @@ impl CloudRoomState {
                 text_content: Some(text),
                 image_base64: None,
                 file_path: None,
+                file_paths: Vec::new(),
+                batch_id: None,
                 size_bytes,
             });
         }
@@ -720,7 +746,29 @@ impl CloudRoomState {
         target_id: Option<String>,
         target_label: String,
         is_auto_sync: bool,
+        batch_id: Option<String>,
     ) -> Result<(), String> {
+        // Auto-upgrade to direct LAN HTTP (full gigabit speed!) if target device is also on LAN!
+        if let Some(ref tid) = target_id {
+            if let Some(lan_peer) = self.p2p_state.find_lan_peer_by_id(tid) {
+                if send_file_to_peer_inner(
+                    &self.p2p_state,
+                    &lan_peer.ip,
+                    lan_peer.http_port,
+                    &lan_peer.device_name,
+                    &file_path,
+                    None,
+                    is_auto_sync,
+                    batch_id.clone(),
+                )
+                .await
+                .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+        }
+
         let path = PathBuf::from(&file_path);
         let file_name = path
             .file_name()
@@ -741,6 +789,7 @@ impl CloudRoomState {
             target_id,
             target_label,
             is_auto_sync,
+            batch_id,
         )
         .await
     }
@@ -756,12 +805,13 @@ impl CloudRoomState {
         target_id: Option<String>,
         target_label: String,
         is_auto_sync: bool,
+        batch_id: Option<String>,
     ) -> Result<(), String> {
         let (client, topic, cipher_key) = {
             let guard = self.session.read();
             let sess = guard
                 .as_ref()
-                .ok_or_else(|| "请先连接跨网加密口令房间".to_string())?;
+                .ok_or_else(|| "请先在设置中连接跨网加密口令房间".to_string())?;
             (sess.client.clone(), sess.topic.clone(), sess.cipher_key)
         };
         if !*self.connected.read() {
@@ -770,7 +820,7 @@ impl CloudRoomState {
 
         let total_bytes = raw_bytes.len() as u64;
         if total_bytes > 80 * 1024 * 1024 {
-            return Err("跨网加密公共通道单次建议传输 80MB 以内文件".to_string());
+            return Err("跨网加密通道单次建议传输 80MB 以内文件".to_string());
         }
 
         let payload_sha256 = sha256_hex(&raw_bytes);
@@ -784,10 +834,10 @@ impl CloudRoomState {
         let transfer_uuid = uuid::Uuid::new_v4();
         let transfer_id = transfer_uuid.to_string();
 
-        let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        self.active_cancels
+        let (ctrl_tx, mut ctrl_rx) = watch::channel(TransferControl::Running);
+        self.active_controls
             .write()
-            .insert(transfer_id.clone(), cancel_tx);
+            .insert(transfer_id.clone(), ctrl_tx);
 
         let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<ChunkStatusSignal>();
         self.ack_waiters
@@ -802,23 +852,27 @@ impl CloudRoomState {
         let total_chunks = chunks.len() as u32;
         let started = Instant::now();
 
-        if !is_auto_sync {
-            let _ = self.app_handle.emit(
-                "p2p://progress",
-                TransferProgressPayload {
-                    transfer_id: transfer_id.clone(),
-                    file_name: file_name.clone(),
-                    direction: "outgoing".to_string(),
-                    transferred_bytes: 0,
-                    total_bytes,
-                    percent: 1.0,
-                    speed_bps: 0,
-                    status: "transferring".to_string(),
-                },
-            );
-        }
+        let emit_prog = |transferred: u64, pct: f32, speed: u64, status: &str| {
+            if !is_auto_sync {
+                let _ = self.app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id: transfer_id.clone(),
+                        file_name: file_name.clone(),
+                        direction: "outgoing".to_string(),
+                        transferred_bytes: transferred,
+                        total_bytes,
+                        percent: pct,
+                        speed_bps: speed,
+                        status: status.to_string(),
+                    },
+                );
+            }
+        };
 
-        // 1. Send ChunkStart with SHA-256 checksum
+        emit_prog(0, 1.0, 0, "transferring");
+
+        // 1. Send ChunkStart (twice with 60ms spacing over QoS 0 for instant reliable start)
         let start_env = RoomEnvelope::ChunkStart {
             transfer_id: transfer_id.clone(),
             target_id: target_id.clone(),
@@ -830,200 +884,216 @@ impl CloudRoomState {
             total_chunks,
             sha256: payload_sha256.clone(),
             is_auto_sync,
+            batch_id: batch_id.clone(),
         };
-        if let Err(e) = tokio::time::timeout(
-            Duration::from_secs(12),
-            client.publish(
-                &topic,
-                QoS::AtLeastOnce,
-                false,
-                encrypt_envelope(&cipher_key, &start_env)?,
-            ),
-        )
-        .await
-        {
-            self.active_cancels.write().remove(&transfer_id);
-            self.ack_waiters.write().remove(&transfer_id);
-            return Err(format!("启动传输超时: {}", e));
-        }
+        let start_pkt = encrypt_envelope(&cipher_key, &start_env)?;
+        let _ = client.publish(&topic, QoS::AtMostOnce, false, start_pkt.clone()).await;
 
-        // 2. Stream compact 128KB binary encrypted chunks
+        let has_online_peers = !self.peers.read().is_empty();
         let mut sent_bytes: u64 = 0;
-        for (idx, slice) in chunks.iter().enumerate() {
-            if *cancel_rx.borrow() {
-                self.active_cancels.write().remove(&transfer_id);
-                self.ack_waiters.write().remove(&transfer_id);
-                return Err("传输已取消".to_string());
-            }
 
-            let pkt = encrypt_binary_chunk(
-                &cipher_key,
-                &transfer_uuid,
-                &sender_uuid,
-                idx as u32,
-                slice,
-            )?;
+        // 2. Sliding-Window ARQ over QoS 0 (48KB × 8 chunks per window — zero head-of-line deadlock!)
+        let mut win_start = 0usize;
+        while win_start < chunks.len() {
+            let win_end = (win_start + ARQ_WINDOW_CHUNKS).min(chunks.len());
+            let is_final_win = win_end == chunks.len();
 
-            let pub_fut = client.publish(&topic, QoS::AtLeastOnce, false, pkt);
-            tokio::select! {
-                _ = cancel_rx.changed() => {
-                    self.active_cancels.write().remove(&transfer_id);
-                    self.ack_waiters.write().remove(&transfer_id);
-                    let _ = self.app_handle.emit(
-                        "p2p://progress",
-                        TransferProgressPayload {
-                            transfer_id,
-                            file_name,
-                            direction: "outgoing".to_string(),
-                            transferred_bytes: sent_bytes,
-                            total_bytes,
-                            percent: 0.0,
-                            speed_bps: 0,
-                            status: "cancelled".to_string(),
-                        },
-                    );
-                    return Err("传输已取消".to_string());
-                }
-                res = tokio::time::timeout(Duration::from_secs(15), pub_fut) => {
-                    match res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            self.active_cancels.write().remove(&transfer_id);
+            for idx in win_start..win_end {
+                // Honor Pause / Stop cleanly before every single chunk!
+                loop {
+                    let ctrl_now = *ctrl_rx.borrow();
+                    match ctrl_now {
+                        TransferControl::Running => break,
+                        TransferControl::Stopped => {
+                            self.active_controls.write().remove(&transfer_id);
                             self.ack_waiters.write().remove(&transfer_id);
-                            return Err(format!("发送加密分片失败: {}", e));
+                            emit_prog(sent_bytes, 0.0, 0, "cancelled");
+                            return Err("传输已停止".to_string());
                         }
-                        Err(_) => {
-                            self.active_cancels.write().remove(&transfer_id);
-                            self.ack_waiters.write().remove(&transfer_id);
-                            return Err("网络拥塞导致分片超时，请点击重试".to_string());
+                        TransferControl::Paused => {
+                            let pct = if total_bytes > 0 {
+                                (sent_bytes as f32 / total_bytes as f32 * 100.0).min(99.0)
+                            } else {
+                                0.0
+                            };
+                            emit_prog(sent_bytes, pct, 0, "paused");
+                            if ctrl_rx.changed().await.is_err() {
+                                self.active_controls.write().remove(&transfer_id);
+                                self.ack_waiters.write().remove(&transfer_id);
+                                return Err("传输已停止".to_string());
+                            }
                         }
                     }
                 }
-            }
 
-            // Smooth pacing every 4 chunks so public MQTT brokers never drop burst packets
-            if idx % 4 == 3 {
-                tokio::time::sleep(Duration::from_millis(6)).await;
-            }
+                let slice = chunks[idx];
+                let pkt = encrypt_binary_chunk(
+                    &cipher_key,
+                    &transfer_uuid,
+                    &sender_uuid,
+                    idx as u32,
+                    slice,
+                )?;
+                let _ = client.publish(&topic, QoS::AtMostOnce, false, pkt).await;
+                sent_bytes = (sent_bytes + slice.len() as u64).min(total_bytes);
 
-            sent_bytes += slice.len() as u64;
-            if !is_auto_sync {
                 let elapsed = started.elapsed().as_secs_f64().max(0.05);
                 let speed_bps = (sent_bytes as f64 / elapsed) as u64;
                 let percent = if total_bytes > 0 {
-                    (sent_bytes as f32 / total_bytes as f32 * 100.0).min(98.0)
+                    (sent_bytes as f32 / total_bytes as f32 * 100.0).min(99.0)
                 } else {
-                    98.0
+                    99.0
                 };
-                let _ = self.app_handle.emit(
-                    "p2p://progress",
-                    TransferProgressPayload {
-                        transfer_id: transfer_id.clone(),
-                        file_name: file_name.clone(),
-                        direction: "outgoing".to_string(),
-                        transferred_bytes: sent_bytes,
-                        total_bytes,
-                        percent,
-                        speed_bps,
-                        status: "transferring".to_string(),
-                    },
-                );
+                emit_prog(sent_bytes, percent, speed_bps, "transferring");
+                tokio::time::sleep(Duration::from_millis(8)).await;
             }
-        }
 
-        // 3. Send ChunkEnd & verify receiver SHA-256 ACK (retransmitting any dropped chunks automatically!)
-        let end_env = RoomEnvelope::ChunkEnd {
-            transfer_id: transfer_id.clone(),
-            target_id: target_id.clone(),
-            sender_id: my_id.clone(),
-            sha256: payload_sha256.clone(),
-        };
-        let end_pkt = encrypt_envelope(&cipher_key, &end_env)?;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(10),
-            client.publish(&topic, QoS::AtLeastOnce, false, end_pkt.clone()),
-        )
-        .await;
+            // Window Sync & Selective Repeat ARQ Verification
+            let sync_env = RoomEnvelope::WindowSync {
+                transfer_id: transfer_id.clone(),
+                target_id: target_id.clone(),
+                sender_id: my_id.clone(),
+                up_to_chunk: (win_end - 1) as u32,
+                is_final: is_final_win,
+                sha256: if is_final_win {
+                    payload_sha256.clone()
+                } else {
+                    String::new()
+                },
+            };
+            let sync_pkt = encrypt_envelope(&cipher_key, &sync_env)?;
+            let _ = client.publish(&topic, QoS::AtMostOnce, false, sync_pkt.clone()).await;
 
-        let has_online_peers = !self.peers.read().is_empty();
-        if has_online_peers {
-            let mut verified = false;
-            for _round in 0..6 {
-                tokio::select! {
-                    _ = cancel_rx.changed() => {
-                        self.active_cancels.write().remove(&transfer_id);
-                        self.ack_waiters.write().remove(&transfer_id);
-                        return Err("传输已取消".to_string());
-                    }
-                    msg = tokio::time::timeout(Duration::from_millis(2800), ack_rx.recv()) => {
-                        match msg {
-                            Ok(Some(sig)) if sig.complete => {
-                                verified = true;
-                                break;
+            if has_online_peers {
+                let mut window_acked = false;
+                let mut stall_rounds = 0u32;
+
+                for _round in 0..8 {
+                    // Check Pause / Stop while waiting for window ACK
+                    loop {
+                        let ctrl_now = *ctrl_rx.borrow();
+                        match ctrl_now {
+                            TransferControl::Running => break,
+                            TransferControl::Stopped => {
+                                self.active_controls.write().remove(&transfer_id);
+                                self.ack_waiters.write().remove(&transfer_id);
+                                emit_prog(sent_bytes, 0.0, 0, "cancelled");
+                                return Err("传输已停止".to_string());
                             }
-                            Ok(Some(sig)) => {
-                                // Retransmit ONLY the exact missing chunk indices requested by receiver!
-                                for miss_idx in sig.missing_chunks {
-                                    if let Some(slice) = chunks.get(miss_idx as usize) {
-                                        if let Ok(rpkt) = encrypt_binary_chunk(
-                                            &cipher_key,
-                                            &transfer_uuid,
-                                            &sender_uuid,
-                                            miss_idx,
-                                            slice,
-                                        ) {
-                                            let _ = client.publish(&topic, QoS::AtLeastOnce, false, rpkt).await;
+                            TransferControl::Paused => {
+                                let pct = if total_bytes > 0 {
+                                    (sent_bytes as f32 / total_bytes as f32 * 100.0).min(99.0)
+                                } else {
+                                    0.0
+                                };
+                                emit_prog(sent_bytes, pct, 0, "paused");
+                                if ctrl_rx.changed().await.is_err() {
+                                    self.active_controls.write().remove(&transfer_id);
+                                    self.ack_waiters.write().remove(&transfer_id);
+                                    return Err("传输已停止".to_string());
+                                }
+                            }
+                        }
+                    }
+
+                    tokio::select! {
+                        _ = ctrl_rx.changed() => {
+                            continue;
+                        }
+                        msg = tokio::time::timeout(Duration::from_millis(2400), ack_rx.recv()) => {
+                            match msg {
+                                Ok(Some(sig)) if sig.complete => {
+                                    window_acked = true;
+                                    break;
+                                }
+                                Ok(Some(sig)) => {
+                                    stall_rounds = 0;
+                                    // Retransmit ONLY missing chunks requested by receiver!
+                                    for miss_idx in sig.missing_chunks {
+                                        if let Some(slice) = chunks.get(miss_idx as usize) {
+                                            if let Ok(rpkt) = encrypt_binary_chunk(
+                                                &cipher_key,
+                                                &transfer_uuid,
+                                                &sender_uuid,
+                                                miss_idx,
+                                                slice,
+                                            ) {
+                                                let _ = client.publish(&topic, QoS::AtMostOnce, false, rpkt).await;
+                                                tokio::time::sleep(Duration::from_millis(8)).await;
+                                            }
                                         }
                                     }
+                                    let _ = client.publish(&topic, QoS::AtMostOnce, false, sync_pkt.clone()).await;
                                 }
-                                let _ = client.publish(&topic, QoS::AtLeastOnce, false, end_pkt.clone()).await;
-                            }
-                            _ => {
-                                // Re-ping ChunkEnd in case ChunkEnd arrived before last chunk drained
-                                let _ = client.publish(&topic, QoS::AtLeastOnce, false, end_pkt.clone()).await;
+                                _ => {
+                                    stall_rounds += 1;
+                                    if stall_rounds >= 2 {
+                                        let pct = if total_bytes > 0 {
+                                            (sent_bytes as f32 / total_bytes as f32 * 100.0).min(99.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        emit_prog(sent_bytes, pct, 0, "stalled");
+                                    }
+                                    // Re-send ChunkStart + WindowSync in case broker reconnected mid-window
+                                    if win_start == 0 {
+                                        let _ = client.publish(&topic, QoS::AtMostOnce, false, start_pkt.clone()).await;
+                                    }
+                                    let _ = client.publish(&topic, QoS::AtMostOnce, false, sync_pkt.clone()).await;
+                                }
                             }
                         }
                     }
                 }
+
+                if !window_acked {
+                    self.active_controls.write().remove(&transfer_id);
+                    self.ack_waiters.write().remove(&transfer_id);
+                    emit_prog(sent_bytes, 0.0, 0, "error");
+                    return Err("传输超时无响应（对方可能离线或网络中断），请点击重试或重传一次".to_string());
+                }
             }
-            let _ = verified;
+
+            win_start = win_end;
         }
 
-        self.active_cancels.write().remove(&transfer_id);
+        self.active_controls.write().remove(&transfer_id);
         self.ack_waiters.write().remove(&transfer_id);
 
         if !is_auto_sync {
             let elapsed = started.elapsed().as_secs_f64().max(0.05);
-            let _ = self.app_handle.emit(
-                "p2p://progress",
-                TransferProgressPayload {
-                    transfer_id: transfer_id.clone(),
-                    file_name: file_name.clone(),
-                    direction: "outgoing".to_string(),
-                    transferred_bytes: total_bytes,
-                    total_bytes,
-                    percent: 100.0,
-                    speed_bps: (total_bytes as f64 / elapsed) as u64,
-                    status: "completed".to_string(),
-                },
+            emit_prog(
+                total_bytes,
+                100.0,
+                (total_bytes as f64 / elapsed) as u64,
+                "completed",
             );
 
-            self.p2p_state.push_history_pub(TransferRecord {
-                id: transfer_id,
-                timestamp: Local::now().format("%H:%M:%S").to_string(),
-                direction: "outgoing".to_string(),
-                peer_name: format!("{} (跨网)", target_label),
-                kind: kind.to_string(),
-                summary: if kind == "image" {
-                    "Image".to_string()
-                } else {
-                    file_name
-                },
-                text_content: None,
-                image_base64: image_preview_data_url,
-                file_path: local_file_path,
-                size_bytes: total_bytes,
-            });
+            if kind == "file" {
+                self.p2p_state.push_or_merge_file_history(
+                    batch_id,
+                    "outgoing",
+                    &format!("{} (跨网)", target_label),
+                    &file_name,
+                    local_file_path.unwrap_or_default(),
+                    total_bytes,
+                );
+            } else {
+                self.p2p_state.push_history_pub(TransferRecord {
+                    id: transfer_id,
+                    timestamp: Local::now().format("%H:%M:%S").to_string(),
+                    direction: "outgoing".to_string(),
+                    peer_name: format!("{} (跨网)", target_label),
+                    kind: kind.to_string(),
+                    summary: "Image".to_string(),
+                    text_content: None,
+                    image_base64: image_preview_data_url,
+                    file_path: None,
+                    file_paths: Vec::new(),
+                    batch_id: None,
+                    size_bytes: total_bytes,
+                });
+            }
         }
 
         Ok(())
@@ -1056,14 +1126,13 @@ async fn try_finalize_assembly_if_complete(
                     missing_chunks: missing.into_iter().take(64).collect(),
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &nack) {
-                    let _ = client.publish(topic, QoS::AtLeastOnce, false, pkt).await;
+                    let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
                 }
             }
         }
         return;
     }
 
-    // Every single chunk [0..total_chunks) has arrived! Assemble in strict index order & verify SHA-256!
     let mut asm = match assemblies.remove(transfer_id) {
         Some(a) => a,
         None => return,
@@ -1079,7 +1148,6 @@ async fn try_finalize_assembly_if_complete(
     if !asm.expected_sha256.is_empty() {
         let actual_sha = sha256_hex(&full_data);
         if !actual_sha.eq_ignore_ascii_case(&asm.expected_sha256) {
-            // Corrupted chunk detected — request full resend instead of saving broken file!
             asm.received_chunks.clear();
             asm.received_bytes = 0;
             let all_missing: Vec<u32> = (0..asm.total_chunks).take(64).collect();
@@ -1092,13 +1160,12 @@ async fn try_finalize_assembly_if_complete(
                 missing_chunks: all_missing,
             };
             if let Ok(pkt) = encrypt_envelope(cipher_key, &nack) {
-                let _ = client.publish(topic, QoS::AtLeastOnce, false, pkt).await;
+                let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
             }
             return;
         }
     }
 
-    // Send verified completion ACK back to sender immediately!
     let ack = RoomEnvelope::ChunkStatus {
         transfer_id: transfer_id.to_string(),
         target_sender_id: asm.sender_id.clone(),
@@ -1106,7 +1173,7 @@ async fn try_finalize_assembly_if_complete(
         missing_chunks: Vec::new(),
     };
     if let Ok(pkt) = encrypt_envelope(cipher_key, &ack) {
-        let _ = client.publish(topic, QoS::AtLeastOnce, false, pkt).await;
+        let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
     }
 
     let (auto_apply, save_dir) = {
@@ -1169,6 +1236,8 @@ async fn try_finalize_assembly_if_complete(
                 text_content: None,
                 image_base64: Some(data_url),
                 file_path: None,
+                file_paths: Vec::new(),
+                batch_id: None,
                 size_bytes: full_data.len() as u64,
             });
         }
@@ -1214,18 +1283,14 @@ async fn try_finalize_assembly_if_complete(
                     updated_at: now_str,
                 });
             } else {
-                state.p2p_state.push_history_pub(TransferRecord {
-                    id: transfer_id.to_string(),
-                    timestamp: now_str,
-                    direction: "incoming".to_string(),
-                    peer_name: format!("{} (跨网)", asm.sender_name),
-                    kind: "file".to_string(),
-                    summary: safe_name,
-                    text_content: None,
-                    image_base64: None,
-                    file_path: Some(saved_str),
-                    size_bytes: full_data.len() as u64,
-                });
+                state.p2p_state.push_or_merge_file_history(
+                    asm.batch_id,
+                    "incoming",
+                    &format!("{} (跨网)", asm.sender_name),
+                    &safe_name,
+                    saved_str,
+                    full_data.len() as u64,
+                );
             }
         } else {
             let _ = tokio::fs::remove_file(&part_path).await;
@@ -1444,6 +1509,8 @@ async fn handle_decrypted_envelope(
                     text_content: Some(text),
                     image_base64: None,
                     file_path: None,
+                    file_paths: Vec::new(),
+                    batch_id: None,
                     size_bytes,
                 });
             }
@@ -1460,6 +1527,7 @@ async fn handle_decrypted_envelope(
             total_chunks,
             sha256,
             is_auto_sync,
+            batch_id,
         } => {
             if sender_id == my_id {
                 return;
@@ -1468,6 +1536,9 @@ async fn handle_decrypted_envelope(
                 if tid != &my_id {
                     return;
                 }
+            }
+            if assemblies.contains_key(&transfer_id) {
+                return;
             }
             assemblies.insert(
                 transfer_id.clone(),
@@ -1480,6 +1551,7 @@ async fn handle_decrypted_envelope(
                     total_chunks,
                     expected_sha256: sha256,
                     is_auto_sync,
+                    batch_id,
                     end_signaled: false,
                     received_chunks: HashMap::new(),
                     received_bytes: 0,
@@ -1500,6 +1572,56 @@ async fn handle_decrypted_envelope(
                         status: "transferring".to_string(),
                     },
                 );
+            }
+        }
+
+        RoomEnvelope::WindowSync {
+            transfer_id,
+            target_id,
+            sender_id,
+            up_to_chunk,
+            is_final,
+            sha256,
+        } => {
+            if sender_id == my_id {
+                return;
+            }
+            if let Some(ref tid) = target_id {
+                if tid != &my_id {
+                    return;
+                }
+            }
+            if is_final {
+                if let Some(asm) = assemblies.get_mut(&transfer_id) {
+                    asm.end_signaled = true;
+                    if !sha256.is_empty() {
+                        asm.expected_sha256 = sha256;
+                    }
+                }
+                try_finalize_assembly_if_complete(
+                    state,
+                    client,
+                    topic,
+                    cipher_key,
+                    &transfer_id,
+                    assemblies,
+                    true,
+                )
+                .await;
+            } else if let Some(asm) = assemblies.get(&transfer_id) {
+                let missing: Vec<u32> = (0..=up_to_chunk)
+                    .filter(|i| !asm.received_chunks.contains_key(i))
+                    .take(32)
+                    .collect();
+                let resp = RoomEnvelope::ChunkStatus {
+                    transfer_id,
+                    target_sender_id: asm.sender_id.clone(),
+                    complete: missing.is_empty(),
+                    missing_chunks: missing,
+                };
+                if let Ok(pkt) = encrypt_envelope(cipher_key, &resp) {
+                    let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
+                }
             }
         }
 
@@ -1628,9 +1750,10 @@ pub async fn cloud_send_file(
     file_path: String,
     target_id: Option<String>,
     target_label: String,
+    batch_id: Option<String>,
 ) -> Result<(), String> {
     cloud
-        .send_file_internal(file_path, target_id, target_label, false)
+        .send_file_internal(file_path, target_id, target_label, false, batch_id)
         .await
 }
 

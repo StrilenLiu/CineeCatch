@@ -7,12 +7,46 @@ pub mod settings;
 use capture::CaptureState;
 use cloud_room::CloudRoomState;
 use p2p::{spawn_p2p_services, P2pState};
+use parking_lot::RwLock;
 use settings::SettingsState;
 use std::sync::Arc;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use tauri::Emitter;
 use tauri::Manager;
+
+pub struct PendingSharedFiles(pub RwLock<Vec<String>>);
+
+pub mod intake {
+    use super::PendingSharedFiles;
+    use std::sync::Arc;
+
+    #[tauri::command]
+    pub fn take_pending_shared_files(
+        state: tauri::State<'_, Arc<PendingSharedFiles>>,
+    ) -> Vec<String> {
+        let mut guard = state.0.write();
+        let out = guard.clone();
+        guard.clear();
+        out
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let pending_files = Arc::new(PendingSharedFiles(RwLock::new(Vec::new())));
+
+    // Capture any file paths passed via CLI / "Open With" on Windows/Linux
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let cli_paths: Vec<String> = std::env::args()
+            .skip(1)
+            .filter(|a| !a.starts_with('-') && std::path::Path::new(a).exists())
+            .collect();
+        if !cli_paths.is_empty() {
+            pending_files.0.write().extend(cli_paths);
+        }
+    }
+
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
@@ -40,8 +74,9 @@ pub fn run() {
             }
         });
 
-    builder
-        .setup(|app| {
+    let pending_for_setup = pending_files.clone();
+    let app = builder
+        .setup(move |app| {
             let handle = app.handle().clone();
             let settings_state = SettingsState::new(&handle);
             let cap_state = CaptureState::new();
@@ -49,6 +84,7 @@ pub fn run() {
             let cloud_state =
                 CloudRoomState::new(handle.clone(), p2p_state.clone(), settings_state.clone());
 
+            app.manage(pending_for_setup.clone());
             app.manage(settings_state.clone());
             app.manage(cap_state.clone());
             app.manage(p2p_state.clone());
@@ -61,7 +97,7 @@ pub fn run() {
                 let initial_cfg = settings_state.get();
                 setup_desktop_features(app, cap_state, &initial_cfg.capture_shortcut)?;
                 if let Some(main_win) = app.get_webview_window("main") {
-                    let _ = main_win.set_title("CineeCatch v0.4.0");
+                    let _ = main_win.set_title("CineeCatch v0.5.0");
                     if initial_cfg.start_minimized {
                         let _ = main_win.hide();
                     }
@@ -71,6 +107,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            intake::take_pending_shared_files,
             capture::get_platform_info,
             capture::list_monitors,
             capture::capture_fullscreen,
@@ -86,19 +123,27 @@ pub fn run() {
             ocr::ocr_recognize_native,
             ocr::ocr_recognize_ai,
             p2p::p2p_get_status,
+            p2p::p2p_set_sync_peers,
             p2p::p2p_delete_history_item,
             p2p::p2p_clear_history,
+            p2p::expand_paths_recursive,
+            p2p::copy_files_to_clipboard,
             p2p::push_current_clipboard_all,
             p2p::p2p_get_qr_portal,
             p2p::p2p_share_to_portal,
+            p2p::list_mobile_save_dirs,
             p2p::p2p_update_settings,
             p2p::p2p_add_manual_peer,
             p2p::p2p_send_clipboard,
             p2p::p2p_send_file,
             p2p::stage_temp_upload_file,
+            p2p::pause_active_transfer,
+            p2p::resume_active_transfer,
             p2p::cancel_active_transfer,
             p2p::open_received_file,
+            p2p::open_multiple_files,
             p2p::open_file_folder,
+            p2p::open_multiple_folders,
             cloud_room::cloud_get_status,
             cloud_room::cloud_join_room,
             cloud_room::cloud_leave_room,
@@ -107,8 +152,30 @@ pub fn run() {
             settings::get_app_settings,
             settings::save_app_settings,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running CineeCatch application");
+        .build(tauri::generate_context!())
+        .expect("error while building CineeCatch application");
+
+    app.run(move |app_handle, event| {
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        if let tauri::RunEvent::Opened { urls } = event {
+            let mut local_paths = Vec::new();
+            for url in urls {
+                if let Ok(path) = url.to_file_path() {
+                    if path.exists() {
+                        local_paths.push(path.to_string_lossy().to_string());
+                    }
+                }
+            }
+            if !local_paths.is_empty() {
+                if let Some(pending) = app_handle.try_state::<Arc<PendingSharedFiles>>() {
+                    pending.0.write().extend(local_paths.clone());
+                }
+                let _ = app_handle.emit("app://incoming-shared-files", local_paths);
+            }
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        let _ = (app_handle, event);
+    });
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -172,7 +239,7 @@ fn setup_desktop_features(
     if let Some(default_icon) = app.default_window_icon().cloned() {
         let _tray = TrayIconBuilder::new()
             .icon(default_icon)
-            .tooltip("CineeCatch v0.4.0")
+            .tooltip("CineeCatch v0.5.0")
             .menu(&menu)
             .on_menu_event(move |app_handle, event| match event.id.as_ref() {
                 "capture" => {

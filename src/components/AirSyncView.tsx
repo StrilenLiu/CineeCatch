@@ -6,70 +6,64 @@ import {
   Camera,
   ClipboardCheck,
   ClipboardList,
-  ClipboardPaste,
   Download,
   ExternalLink,
   FileText,
   FileUp,
   FolderOpen,
-  Globe,
-  Image as ImageIcon,
   Images,
-  KeyRound,
   Laptop,
-  Link2Off,
-  Loader2,
   Lock,
   Palette,
-  Plus,
-  QrCode as QrCodeIcon,
-  Radio,
+  Pause,
+  Play,
   RefreshCw,
   RotateCcw,
   ScanText,
   Send,
-  ShieldCheck,
+  Settings,
   Smartphone,
   Sparkles,
+  Square,
   Trash2,
   Wifi,
   X,
-  XCircle,
 } from "lucide-react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type {
   CloudRoomStatus,
   LangCode,
   LiveClipboardState,
-  LocalDeviceProfile,
   PeerDevice,
   PlatformInfo,
-  QrPortalInfo,
   TransferProgressPayload,
   TransferRecord,
 } from "../types";
 import {
   cancelActiveTransfer,
   cloudGetStatus,
-  cloudJoinRoom,
-  cloudLeaveRoom,
   cloudSendClipboard,
   cloudSendFile,
+  copyFilesToClipboard,
   copyImageToClipboard,
   copyTextToClipboard,
+  expandPathsRecursive,
+  isTauriRuntime,
   openFileFolder,
+  openMultipleFiles,
+  openMultipleFolders,
   openReceivedFile,
-  p2pAddManualPeer,
   p2pClearHistory,
   p2pDeleteHistoryItem,
-  p2pGetQrPortal,
   p2pGetStatus,
   p2pSendClipboard,
   p2pSendFile,
+  p2pSetSyncPeers,
   p2pShareToPortal,
+  pauseActiveTransfer,
   pickFilesForTransfer,
   pushCurrentClipboardAll,
-  readImageFromClipboard,
-  readTextFromClipboard,
+  resumeActiveTransfer,
   saveImageWithDialog,
   stageBrowserFilesToTemp,
   subscribeTauriEvent,
@@ -81,18 +75,36 @@ interface AirSyncViewProps {
   platform: PlatformInfo;
   stagedImage: string | null;
   stagedText: string;
+  incomingSharedFiles?: string[];
+  onClearIncomingSharedFiles?: () => void;
   onSetStagedImage: (dataUrl: string | null) => void;
   onSetStagedText: (text: string) => void;
   onOpenImageInWhiteboard: (dataUrl: string) => void;
   onOpenImageInOcr: (dataUrl: string) => void;
+  onOpenSettings: () => void;
   onToast: (msg: string, kind?: "success" | "error" | "info") => void;
 }
 
+type DirectTarget =
+  | { kind: "lan"; peer: PeerDevice }
+  | { kind: "cloud"; deviceId: string; deviceName: string };
+
 type RetryJob =
-  | { kind: "files"; filePaths: string[]; errorMsg: string }
+  | {
+      kind: "files";
+      filePaths: string[];
+      directTarget?: DirectTarget;
+      errorMsg: string;
+    }
   | { kind: "image"; imageBase64: string; errorMsg: string }
   | { kind: "text"; text: string; errorMsg: string }
   | { kind: "clipboard"; errorMsg: string };
+
+type DropHoverTarget =
+  | { kind: "peer"; peerId: string }
+  | { kind: "live-clipboard" }
+  | { kind: "send-files" }
+  | null;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -108,20 +120,49 @@ function formatSpeed(bps?: number): string {
   return `${(bps / (1024 * 1024)).toFixed(2)} MB/s`;
 }
 
+function baseName(p: string): string {
+  return p.split(/[\\/]/).pop() || p;
+}
+
+function hitTestDropElement(x: number, y: number): Element | null {
+  const dpr = window.devicePixelRatio || 1;
+  const candidates: Array<[number, number]> = [
+    [x / dpr, y / dpr],
+    [x, y],
+  ];
+  for (const [cx, cy] of candidates) {
+    if (
+      cx < 0 ||
+      cy < 0 ||
+      cx > window.innerWidth ||
+      cy > window.innerHeight
+    ) {
+      continue;
+    }
+    const el = document.elementFromPoint(cx, cy);
+    if (!el) continue;
+    const hit = el.closest("[data-drop-peer-id], [data-drop-zone]");
+    if (hit) return hit;
+  }
+  return null;
+}
+
 export const AirSyncView: React.FC<AirSyncViewProps> = ({
   lang,
   platform,
   stagedImage,
   stagedText,
+  incomingSharedFiles,
+  onClearIncomingSharedFiles,
   onSetStagedImage,
   onSetStagedText,
   onOpenImageInWhiteboard,
   onOpenImageInOcr,
+  onOpenSettings,
   onToast,
 }) => {
   const t = getText(lang);
 
-  const [profile, setProfile] = useState<LocalDeviceProfile | null>(null);
   const [peers, setPeers] = useState<PeerDevice[]>([]);
   const [history, setHistory] = useState<TransferRecord[]>([]);
   const [liveClip, setLiveClip] = useState<LiveClipboardState>({
@@ -137,6 +178,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   const [selectedLanIds, setSelectedLanIds] = useState<string[]>([]);
   const [selectedCloudIds, setSelectedCloudIds] = useState<string[]>([]);
+  const knownPeerIdsRef = useRef<Set<string>>(new Set());
 
   const [cloudStatus, setCloudStatus] = useState<CloudRoomStatus>({
     connected: false,
@@ -146,19 +188,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     error: null,
     peers: [],
   });
-  const [roomInput, setRoomInput] = useState("");
-  const [joiningRoom, setJoiningRoom] = useState(false);
 
   const [peerPinInput, setPeerPinInput] = useState("");
-  const [manualAddr, setManualAddr] = useState("");
-
-  const [showQrModal, setShowQrModal] = useState(false);
-  const [qrPortal, setQrPortal] = useState<QrPortalInfo | null>(null);
-
   const [activeProgress, setActiveProgress] =
     useState<TransferProgressPayload | null>(null);
   const [retryJob, setRetryJob] = useState<RetryJob | null>(null);
+  const [lastFileBatch, setLastFileBatch] = useState<{
+    filePaths: string[];
+    directTarget?: DirectTarget;
+  } | null>(null);
   const [sending, setSending] = useState(false);
+
+  // Desktop Drag-and-Drop hover target
+  const [dropHover, setDropHover] = useState<DropHoverTarget>(null);
 
   // Context Menu for Transfer History (Right-click on Desktop / Long-press on Mobile)
   const [histCtxMenu, setHistCtxMenu] = useState<{
@@ -166,46 +208,72 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     y: number;
     targetId: string;
   } | null>(null);
+
+  // Multi-file Open / Open Folder popup menu (Item #8)
+  const [batchMenu, setBatchMenu] = useState<{
+    x: number;
+    y: number;
+    mode: "open" | "folder";
+    paths: string[];
+  } | null>(null);
+
   const longPressTimerRef = useRef<number | null>(null);
+
+  // Refs for latest state inside Tauri drag-drop listener
+  const peersRef = useRef<PeerDevice[]>([]);
+  const cloudStatusRef = useRef<CloudRoomStatus>(cloudStatus);
+  const selectedLanRef = useRef<string[]>([]);
+  const selectedCloudRef = useRef<string[]>([]);
+  peersRef.current = peers;
+  cloudStatusRef.current = cloudStatus;
+  selectedLanRef.current = selectedLanIds;
+  selectedCloudRef.current = selectedCloudIds;
 
   // Mobile hidden file/photo/camera inputs
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Sync checked peers to Rust backend so unchecked (grayscale) peers NEVER receive auto-synced clipboard!
+  useEffect(() => {
+    const merged = Array.from(
+      new Set([...selectedLanIds, ...selectedCloudIds])
+    );
+    p2pSetSyncPeers(merged).catch(() => {});
+  }, [selectedLanIds, selectedCloudIds]);
+
   const refreshStatus = async () => {
     try {
       const [
-        { profile: prof, peers: pList, history: hist, liveClipboard },
+        { peers: pList, history: hist, liveClipboard },
         cStat,
       ] = await Promise.all([p2pGetStatus(), cloudGetStatus()]);
-      setProfile(prof);
       setPeers(pList);
       setHistory(hist);
       setLiveClip(liveClipboard);
       setCloudStatus(cStat);
-      if (cStat.room_masked && !roomInput) {
-        setRoomInput(cStat.room_masked);
-      }
 
+      // Auto-select newly discovered peers once (preserving user's manual unchecks!)
       setSelectedLanIds((prev) => {
         const valid = prev.filter((id) =>
           pList.some((p) => p.device_id === id)
         );
-        if (valid.length === 0 && pList.length > 0 && cStat.peers.length === 0) {
-          return [pList[0].device_id];
-        }
-        return valid;
+        const newlySeen = pList
+          .filter((p) => !knownPeerIdsRef.current.has(`lan:${p.device_id}`))
+          .map((p) => p.device_id);
+        newlySeen.forEach((id) => knownPeerIdsRef.current.add(`lan:${id}`));
+        return Array.from(new Set([...valid, ...newlySeen]));
       });
 
       setSelectedCloudIds((prev) => {
         const valid = prev.filter((id) =>
           cStat.peers.some((cp) => cp.device_id === id)
         );
-        if (valid.length === 0 && cStat.peers.length > 0) {
-          return cStat.peers.map((cp) => cp.device_id);
-        }
-        return valid;
+        const newlySeen = cStat.peers
+          .filter((cp) => !knownPeerIdsRef.current.has(`cloud:${cp.device_id}`))
+          .map((cp) => cp.device_id);
+        newlySeen.forEach((id) => knownPeerIdsRef.current.add(`cloud:${id}`));
+        return Array.from(new Set([...valid, ...newlySeen]));
       });
     } catch {
       // ignore
@@ -224,6 +292,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
     subscribeTauriEvent<PeerDevice[]>("p2p://peers-updated", (list) => {
       setPeers(list);
+      setSelectedLanIds((prev) => {
+        const valid = prev.filter((id) => list.some((p) => p.device_id === id));
+        const newlySeen = list
+          .filter((p) => !knownPeerIdsRef.current.has(`lan:${p.device_id}`))
+          .map((p) => p.device_id);
+        newlySeen.forEach((id) => knownPeerIdsRef.current.add(`lan:${id}`));
+        return Array.from(new Set([...valid, ...newlySeen]));
+      });
     }).then((fn) => (unlistenPeers = fn));
 
     subscribeTauriEvent<CloudRoomStatus>("cloud://status", (st) => {
@@ -232,10 +308,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         const valid = prev.filter((id) =>
           st.peers.some((p) => p.device_id === id)
         );
-        if (valid.length === 0 && st.peers.length > 0) {
-          return st.peers.map((p) => p.device_id);
-        }
-        return valid;
+        const newlySeen = st.peers
+          .filter((cp) => !knownPeerIdsRef.current.has(`cloud:${cp.device_id}`))
+          .map((cp) => cp.device_id);
+        newlySeen.forEach((id) => knownPeerIdsRef.current.add(`cloud:${id}`));
+        return Array.from(new Set([...valid, ...newlySeen]));
       });
     }).then((fn) => (unlistenCloud = fn));
 
@@ -260,7 +337,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
     subscribeTauriEvent<TransferProgressPayload>("p2p://progress", (prog) => {
       if (prog.status === "cancelled" || prog.status === "error") {
-        setTimeout(() => setActiveProgress(null), 1000);
+        setTimeout(() => setActiveProgress(null), 900);
       } else if (prog.status === "completed" || prog.percent >= 100) {
         setActiveProgress(prog);
         setTimeout(() => setActiveProgress(null), 900);
@@ -280,21 +357,169 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Desktop Zone-Aware Drag-and-Drop (Item #4)
   useEffect(() => {
-    if (!histCtxMenu) return;
-    const close = () => setHistCtxMenu(null);
+    if (platform.is_mobile || !isTauriRuntime()) return;
+    let unlistenDrag: (() => void) | null = null;
+    let disposed = false;
+
+    getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (disposed) return;
+        const payload = event.payload;
+        if (payload.type === "leave") {
+          setDropHover(null);
+          return;
+        }
+        if (payload.type === "over" || payload.type === "enter") {
+          const hit = hitTestDropElement(payload.position.x, payload.position.y);
+          if (!hit) {
+            setDropHover(null);
+            return;
+          }
+          const peerId = hit.getAttribute("data-drop-peer-id");
+          const zone = hit.getAttribute("data-drop-zone");
+          if (peerId) {
+            setDropHover({ kind: "peer", peerId });
+          } else if (zone === "live-clipboard") {
+            setDropHover({ kind: "live-clipboard" });
+          } else if (zone === "send-files") {
+            setDropHover({ kind: "send-files" });
+          } else {
+            setDropHover(null);
+          }
+          return;
+        }
+        if (payload.type === "drop") {
+          setDropHover(null);
+          const droppedPaths = payload.paths || [];
+          if (droppedPaths.length === 0) return;
+
+          const hit = hitTestDropElement(payload.position.x, payload.position.y);
+          const peerId = hit?.getAttribute("data-drop-peer-id");
+          const peerKind = hit?.getAttribute("data-drop-peer-kind");
+          const zone = hit?.getAttribute("data-drop-zone");
+
+          // Zone 1: Dropped onto Live Shared Clipboard -> equivalent to Ctrl+C!
+          if (zone === "live-clipboard") {
+            try {
+              const lc = await copyFilesToClipboard(droppedPaths);
+              setLiveClip(lc);
+              onToast(
+                lang === "zh"
+                  ? `已将 ${droppedPaths.length} 个文件写入剪贴板并同步给已勾选设备`
+                  : `Copied ${droppedPaths.length} file(s) to Live Clipboard`,
+                "success"
+              );
+            } catch (err) {
+              onToast(String(err), "error");
+            }
+            return;
+          }
+
+          // Expand any dropped directories into concrete file list
+          let expanded = droppedPaths;
+          try {
+            expanded = await expandPathsRecursive(droppedPaths);
+          } catch {
+            // fallback to raw paths
+          }
+          if (expanded.length === 0) return;
+
+          // Zone 2: Dropped onto a specific Connected Device -> send directly to that device!
+          if (peerId && peerKind === "lan") {
+            const p = peersRef.current.find((x) => x.device_id === peerId);
+            if (p) {
+              await executeSendFilePaths(expanded, { kind: "lan", peer: p });
+              return;
+            }
+          } else if (peerId && peerKind === "cloud") {
+            const cp = cloudStatusRef.current.peers.find(
+              (x) => x.device_id === peerId
+            );
+            if (cp) {
+              await executeSendFilePaths(expanded, {
+                kind: "cloud",
+                deviceId: cp.device_id,
+                deviceName: cp.device_name,
+              });
+              return;
+            }
+          }
+
+          // Zone 3: Dropped onto Send Photos/Files button or anywhere else -> send to checked peers!
+          await executeSendFilePaths(expanded);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenDrag = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unlistenDrag?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [platform.is_mobile, lang]);
+
+  // Handle "Open With CineeCatch" incoming shared files (Item #7)
+  useEffect(() => {
+    if (!incomingSharedFiles || incomingSharedFiles.length === 0) return;
+    const filesToSend = [...incomingSharedFiles];
+    onClearIncomingSharedFiles?.();
+    (async () => {
+      let expanded = filesToSend;
+      try {
+        expanded = await expandPathsRecursive(filesToSend);
+      } catch {
+        // ignore
+      }
+      if (expanded.length > 0) {
+        await executeSendFilePaths(expanded);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [incomingSharedFiles]);
+
+  useEffect(() => {
+    if (!histCtxMenu && !batchMenu) return;
+    const close = () => {
+      setHistCtxMenu(null);
+      setBatchMenu(null);
+    };
     window.addEventListener("click", close);
     window.addEventListener("scroll", close, true);
     return () => {
       window.removeEventListener("click", close);
       window.removeEventListener("scroll", close, true);
     };
-  }, [histCtxMenu]);
+  }, [histCtxMenu, batchMenu]);
 
   const openHistMenuAt = (clientX: number, clientY: number, id: string) => {
     const x = Math.min(clientX, window.innerWidth - 176);
     const y = Math.min(clientY, window.innerHeight - 96);
+    setBatchMenu(null);
     setHistCtxMenu({ x: Math.max(8, x), y: Math.max(8, y), targetId: id });
+  };
+
+  const openBatchMenuAt = (
+    e: React.MouseEvent,
+    mode: "open" | "folder",
+    paths: string[]
+  ) => {
+    e.stopPropagation();
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const x = Math.min(rect.left, window.innerWidth - 260);
+    const y = Math.min(rect.bottom + 6, window.innerHeight - 240);
+    setHistCtxMenu(null);
+    setBatchMenu({
+      x: Math.max(8, x),
+      y: Math.max(8, y),
+      mode,
+      paths,
+    });
   };
 
   const handleTouchStartHist = (e: React.TouchEvent, id: string) => {
@@ -333,54 +558,38 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     );
   };
 
-  const handleJoinCloudRoom = async () => {
-    if (roomInput.trim().length < 4) {
-      onToast(
-        lang === "zh"
-          ? "请输入至少 4 位配对口令（如 StrilenStyle）"
-          : "Passphrase must be at least 4 characters",
-        "info"
-      );
-      return;
-    }
-    setJoiningRoom(true);
+  // Transfer Controls: Pause / Resume / Stop / Retry (Item #1)
+  const handlePauseCurrentTransfer = async () => {
+    if (!activeProgress) return;
     try {
-      const st = await cloudJoinRoom(roomInput.trim());
-      setCloudStatus(st);
-      onToast(
-        lang === "zh"
-          ? "已接入跨网加密口令频道，另一端输入相同口令即可自动配对！"
-          : "Joining AES-256 encrypted room...",
-        "success"
-      );
-    } catch (err) {
-      onToast(String(err), "error");
-    } finally {
-      setJoiningRoom(false);
-    }
-  };
-
-  const handleLeaveCloudRoom = async () => {
-    try {
-      const st = await cloudLeaveRoom();
-      setCloudStatus(st);
-      setSelectedCloudIds([]);
-      onToast(
-        lang === "zh" ? "已断开跨网口令连接" : "Disconnected from room",
-        "info"
+      await pauseActiveTransfer(activeProgress.transfer_id);
+      setActiveProgress((prev) =>
+        prev ? { ...prev, status: "paused", speed_bps: 0 } : null
       );
     } catch (err) {
       onToast(String(err), "error");
     }
   };
 
-  const handleCancelCurrentTransfer = async () => {
+  const handleResumeCurrentTransfer = async () => {
+    if (!activeProgress) return;
+    try {
+      await resumeActiveTransfer(activeProgress.transfer_id);
+      setActiveProgress((prev) =>
+        prev ? { ...prev, status: "transferring" } : null
+      );
+    } catch (err) {
+      onToast(String(err), "error");
+    }
+  };
+
+  const handleStopCurrentTransfer = async () => {
     if (!activeProgress) return;
     try {
       await cancelActiveTransfer(activeProgress.transfer_id);
       setActiveProgress(null);
       onToast(
-        lang === "zh" ? "已取消当前文件传输" : "Transfer cancelled",
+        lang === "zh" ? "已停止当前文件传输" : "Transfer stopped",
         "info"
       );
     } catch (err) {
@@ -388,47 +597,18 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     }
   };
 
-  const openQrPortalModal = async () => {
-    try {
-      const info = await p2pGetQrPortal();
-      setQrPortal(info);
-      setShowQrModal(true);
-    } catch (err) {
-      onToast(String(err), "error");
+  const handleRetryStalledTransfer = async () => {
+    if (activeProgress) {
+      await cancelActiveTransfer(activeProgress.transfer_id).catch(() => {});
+      setActiveProgress(null);
     }
-  };
-
-  const handleShareToPhonePortal = async (kind: "text" | "image" | "file") => {
-    try {
-      if (kind === "text") {
-        const text = stagedText.trim() || (await readTextFromClipboard());
-        await p2pShareToPortal({ kind: "text", text });
-        onToast(
-          lang === "zh" ? "文本已共享至扫码页" : "Shared text to QR web page",
-          "success"
+    if (lastFileBatch) {
+      setTimeout(() => {
+        executeSendFilePaths(
+          lastFileBatch.filePaths,
+          lastFileBatch.directTarget
         );
-      } else if (kind === "image") {
-        const img = stagedImage || (await readImageFromClipboard());
-        await p2pShareToPortal({ kind: "image", imageBase64: img });
-        onToast(
-          lang === "zh" ? "图像已共享至扫码页" : "Shared image to QR web page",
-          "success"
-        );
-      } else {
-        const files = await pickFilesForTransfer();
-        if (files.length === 0) return;
-        for (const fp of files) {
-          await p2pShareToPortal({ kind: "file", filePath: fp });
-        }
-        onToast(
-          lang === "zh"
-            ? `已共享 ${files.length} 个文件至扫码页`
-            : `Shared ${files.length} files to QR page`,
-          "success"
-        );
-      }
-    } catch (err) {
-      onToast(String(err), "error");
+      }, 220);
     }
   };
 
@@ -444,27 +624,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     );
   };
 
-  const handleAddManualPeer = async () => {
-    if (!manualAddr.trim()) return;
-    try {
-      const added = await p2pAddManualPeer(manualAddr.trim());
-      setManualAddr("");
-      await refreshStatus();
-      setSelectedLanIds((prev) =>
-        prev.includes(added.device_id) ? prev : [...prev, added.device_id]
-      );
-      onToast(
-        lang === "zh"
-          ? `已连接设备：${added.device_name}`
-          : `Connected to ${added.device_name}`,
-        "success"
-      );
-    } catch (err) {
-      onToast(String(err), "error");
-    }
-  };
-
-  // Unified Force-Push Clipboard Content (Text / Rich Text / Image / Files -> logs to Transfer History!)
+  // Unified Force-Push Clipboard Content
   const handleForcePushClipboard = async () => {
     setSending(true);
     setRetryJob(null);
@@ -477,7 +637,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       setLiveClip(nextLive);
       onToast(
         lang === "zh"
-          ? "已强推当前剪贴板内容至目标设备并记入收发记录"
+          ? "已强推当前剪贴板内容至已勾选设备并记入收发记录"
           : "Pushed clipboard content & logged to history",
         "success"
       );
@@ -546,8 +706,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         await p2pShareToPortal({ kind: "text", text });
         onToast(
           lang === "zh"
-            ? "请先连接口令或局域网设备（已暂存至扫码页）"
-            : "Connect a peer first (staged to QR page)",
+            ? "请先在「软件设置」连接设备并勾选目标设备"
+            : "Connect & check a peer in Settings first",
           "info"
         );
       } else {
@@ -618,8 +778,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         await p2pShareToPortal({ kind: "image", imageBase64: img });
         onToast(
           lang === "zh"
-            ? "请先连接口令或局域网设备（已暂存至扫码页）"
-            : "Connect a peer first (staged to QR page)",
+            ? "请先在「软件设置」连接设备并勾选目标设备"
+            : "Connect & check a peer first",
           "info"
         );
       } else {
@@ -639,16 +799,41 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     }
   };
 
-  const executeSendFilePaths = async (files: string[]) => {
+  const executeSendFilePaths = async (
+    files: string[],
+    directTarget?: DirectTarget
+  ) => {
     if (files.length === 0) return;
 
-    const lanTargets = peers.filter((p) =>
-      selectedLanIds.includes(p.device_id)
-    );
-    const cloudTargets = cloudStatus.peers.filter((cp) =>
-      selectedCloudIds.includes(cp.device_id)
-    );
+    const currentPeers = peersRef.current;
+    const currentCloud = cloudStatusRef.current;
+    const selLan = selectedLanRef.current;
+    const selCloud = selectedCloudRef.current;
 
+    const lanTargets = directTarget
+      ? directTarget.kind === "lan"
+        ? [directTarget.peer]
+        : []
+      : currentPeers.filter((p) => selLan.includes(p.device_id));
+
+    const cloudTargets = directTarget
+      ? directTarget.kind === "cloud"
+        ? [
+            {
+              device_id: directTarget.deviceId,
+              device_name: directTarget.deviceName,
+            },
+          ]
+        : []
+      : currentCloud.peers.filter((cp) => selCloud.includes(cp.device_id));
+
+    // Shared batchId merges all files in this send into ONE TransferRecord (Item #8)
+    const batchId =
+      files.length > 1
+        ? `batch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+        : null;
+
+    setLastFileBatch({ filePaths: files, directTarget });
     setSending(true);
     setRetryJob(null);
     let currentIdx = 0;
@@ -667,25 +852,28 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             peerName: peer.device_name,
             filePath,
             pinCode: peerPinInput || undefined,
+            batchId,
           });
           sentAny = true;
         }
 
-        if (cloudStatus.connected) {
+        if (currentCloud.connected || directTarget?.kind === "cloud") {
           if (cloudTargets.length > 0) {
             for (const cp of cloudTargets) {
               await cloudSendFile({
                 filePath,
                 targetId: cp.device_id,
                 targetLabel: cp.device_name,
+                batchId,
               });
               sentAny = true;
             }
-          } else if (lanTargets.length === 0) {
+          } else if (lanTargets.length === 0 && !directTarget) {
             await cloudSendFile({
               filePath,
               targetId: null,
               targetLabel: lang === "zh" ? "口令房间设备" : "Room Peers",
+              batchId,
             });
             sentAny = true;
           }
@@ -698,8 +886,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         }
         onToast(
           lang === "zh"
-            ? "尚未连接设备，文件已挂载至扫码页"
-            : "No peers connected; staged to QR page",
+            ? "尚未勾选互联设备，请在「软件设置」配对或勾选目标设备"
+            : "No checked peers; connect in Settings first",
           "info"
         );
       } else {
@@ -716,6 +904,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       setRetryJob({
         kind: "files",
         filePaths: remaining.length > 0 ? remaining : files,
+        directTarget,
         errorMsg: msg,
       });
       onToast(msg, "error");
@@ -751,7 +940,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const handleRetryFailedJob = async () => {
     if (!retryJob) return;
     if (retryJob.kind === "files") {
-      await executeSendFilePaths(retryJob.filePaths);
+      await executeSendFilePaths(retryJob.filePaths, retryJob.directTarget);
     } else if (retryJob.kind === "image") {
       await executeSendImage(retryJob.imageBase64);
     } else if (retryJob.kind === "clipboard") {
@@ -804,189 +993,159 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         onChange={handleMobileFilesChosen}
       />
 
-      {/* Cross-Network Encrypted Passphrase Room Banner */}
-      <section className="glass-card cloud-room-banner">
-        <div className="cloud-room-left">
-          <div
-            className={`cloud-icon-badge ${
-              cloudStatus.connected
-                ? "online"
-                : cloudStatus.connecting
-                ? "wait"
-                : ""
-            }`}
-          >
-            {cloudStatus.connecting ? (
-              <Loader2 size={19} className="spin" />
-            ) : (
-              <ShieldCheck size={20} />
+      {/* TOP SECTION: Connected Devices (Checked = Color Auto-Sync, Unchecked = Grayscale, Item #2 & #3) */}
+      <section className="glass-card top-peers-card">
+        <div className="card-header-bar" style={{ marginBottom: 6 }}>
+          <div className="top-peers-title-group">
+            <h3>
+              <Wifi size={16} className="accent-icon" /> {t.sync.peersTitle} (
+              {totalOnlineCount})
+            </h3>
+            {totalOnlineCount > 0 && (
+              <span className="meta-tag">{t.sync.peersSyncHint}</span>
             )}
           </div>
-          <div className="cloud-room-text">
-            <div className="cloud-title-row">
-              <h2>{t.sync.roomTitle}</h2>
-              {cloudStatus.connected ? (
-                <span className="status-pill online">
-                  ● {t.sync.connectedBadge} {cloudStatus.peers.length}
-                </span>
-              ) : cloudStatus.connecting ? (
-                <span className="status-pill wait">
-                  {t.sync.connectingBadge}
-                </span>
-              ) : (
-                <span className="status-pill">{t.sync.disconnectedBadge}</span>
-              )}
-            </div>
-            <p className="muted-text">{t.sync.roomDesc}</p>
+          <div className="action-btn-group">
+            <button className="btn btn-sm btn-outline" onClick={refreshStatus}>
+              <RefreshCw size={13} /> {t.sync.refreshBtn}
+            </button>
+            <button
+              className="btn btn-sm btn-secondary"
+              onClick={onOpenSettings}
+            >
+              <Settings size={13} /> {t.nav.settings}
+            </button>
           </div>
         </div>
 
-        <div className="cloud-room-controls">
-          <div className="passphrase-input-wrap">
-            <KeyRound size={14} className="key-icon" />
+        {totalOnlineCount === 0 ? (
+          <div className="empty-peers-inline">
+            <div>
+              <strong>{t.sync.noPeersTitle}</strong>
+              <span className="muted-text" style={{ marginLeft: 8 }}>
+                {t.sync.noPeersHint}
+              </span>
+            </div>
+            <button
+              className="btn btn-sm btn-primary"
+              onClick={onOpenSettings}
+            >
+              <Settings size={13} /> {t.sync.openConnectSettings}
+            </button>
+          </div>
+        ) : (
+          <div className="peer-grid">
+            {cloudStatus.peers.map((cp) => {
+              const isSelected = selectedCloudIds.includes(cp.device_id);
+              const isMobile = cp.os === "android" || cp.os === "ios";
+              const isDropTarget =
+                dropHover?.kind === "peer" &&
+                dropHover.peerId === cp.device_id;
+              return (
+                <div
+                  key={`cloud-${cp.device_id}`}
+                  data-drop-peer-id={cp.device_id}
+                  data-drop-peer-kind="cloud"
+                  className={`peer-item cloud-peer ${
+                    isSelected ? "selected" : "unchecked"
+                  } ${isDropTarget ? "drop-active" : ""}`}
+                  onClick={() => toggleCloudPeer(cp.device_id)}
+                >
+                  <div className="peer-icon cloud">
+                    {isMobile ? <Smartphone size={18} /> : <Laptop size={18} />}
+                  </div>
+                  <div className="peer-meta">
+                    <div className="peer-title">
+                      <strong>{cp.device_name}</strong>
+                      <span className="net-tag cloud">{t.sync.cloudTag}</span>
+                    </div>
+                    <span>
+                      {isDropTarget
+                        ? t.sync.dropPeerHint
+                        : `AES-256 · ${cp.os.toUpperCase()}`}
+                    </span>
+                  </div>
+                  <input type="checkbox" checked={isSelected} readOnly />
+                </div>
+              );
+            })}
+
+            {peers.map((peer) => {
+              const isSelected = selectedLanIds.includes(peer.device_id);
+              const isMobile = peer.os === "android" || peer.os === "ios";
+              const isDropTarget =
+                dropHover?.kind === "peer" &&
+                dropHover.peerId === peer.device_id;
+              return (
+                <div
+                  key={`lan-${peer.device_id}`}
+                  data-drop-peer-id={peer.device_id}
+                  data-drop-peer-kind="lan"
+                  className={`peer-item ${
+                    isSelected ? "selected" : "unchecked"
+                  } ${isDropTarget ? "drop-active" : ""}`}
+                  onClick={() => toggleLanPeer(peer.device_id)}
+                >
+                  <div className="peer-icon">
+                    {isMobile ? <Smartphone size={18} /> : <Laptop size={18} />}
+                  </div>
+                  <div className="peer-meta">
+                    <div className="peer-title">
+                      <strong>{peer.device_name}</strong>
+                      <span className="net-tag lan">{t.sync.lanTag}</span>
+                      {peer.pin_required && (
+                        <Lock size={12} className="warn-icon" />
+                      )}
+                    </div>
+                    <span>
+                      {isDropTarget
+                        ? t.sync.dropPeerHint
+                        : `${peer.ip}:${peer.http_port} · ${peer.os.toUpperCase()}`}
+                    </span>
+                  </div>
+                  <input type="checkbox" checked={isSelected} readOnly />
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {peers.some((p) => p.pin_required) && (
+          <div className="pin-override-row" style={{ marginTop: 8 }}>
+            <Lock size={13} />
             <input
-              type="text"
-              placeholder={t.sync.roomPlaceholder}
-              value={roomInput}
-              onChange={(e) => setRoomInput(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleJoinCloudRoom()}
+              type="password"
+              placeholder="LAN PIN"
+              value={peerPinInput}
+              onChange={(e) => setPeerPinInput(e.target.value)}
             />
           </div>
-
-          {cloudStatus.connected || cloudStatus.connecting ? (
-            <>
-              <button
-                className="btn btn-sm btn-secondary"
-                disabled={joiningRoom}
-                onClick={handleJoinCloudRoom}
-              >
-                {t.sync.switchBtn}
-              </button>
-              <button
-                className="btn btn-sm btn-outline"
-                onClick={handleLeaveCloudRoom}
-              >
-                <Link2Off size={13} /> {t.sync.leaveBtn}
-              </button>
-            </>
-          ) : (
-            <button
-              className="btn btn-primary"
-              disabled={joiningRoom}
-              onClick={handleJoinCloudRoom}
-            >
-              <Globe size={14} /> {t.sync.joinBtn}
-            </button>
-          )}
-        </div>
+        )}
       </section>
 
-      {/* Centered Compact Local Device Bar (Removed auto-sync text badge per item #15) */}
-      <section className="glass-card device-banner-card compact-bar centered-device-bar">
-        <div className="device-identity">
-          <Radio size={15} className="accent-icon" />
-          <span className="compact-node-info">
-            {t.sync.localLabel}: <strong>{profile?.device_name || "--"}</strong>{" "}
-            · {t.sync.lanIpLabel}:{" "}
-            <code>
-              {profile ? `${profile.local_ip}:${profile.http_port}` : "--"}
-            </code>
-          </span>
-        </div>
-
-        <div className="action-btn-group">
-          {!platform.is_mobile && (
-            <button
-              className="btn btn-sm btn-outline"
-              onClick={openQrPortalModal}
-            >
-              <QrCodeIcon size={13} /> {t.sync.qrBtn}
-            </button>
-          )}
-          <button className="btn btn-sm btn-outline" onClick={refreshStatus}>
-            <RefreshCw size={13} /> {t.sync.refreshBtn}
-          </button>
-        </div>
-      </section>
-
-      {/* QR Code Modal (Desktop) */}
-      {showQrModal && qrPortal && (
-        <div className="modal-backdrop" onClick={() => setShowQrModal(false)}>
-          <div
-            className="glass-card qr-modal-card"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="card-header-bar">
-              <h3>
-                <Smartphone size={18} className="accent-icon" /> {t.sync.qrBtn}
-              </h3>
-              <button
-                className="btn btn-sm btn-ghost"
-                onClick={() => setShowQrModal(false)}
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="qr-modal-body">
-              <div
-                className="qr-svg-box"
-                dangerouslySetInnerHTML={{ __html: qrPortal.svg_qr }}
-              />
-              <div className="qr-instructions">
-                <p>
-                  {lang === "zh"
-                    ? "同一互通 Wi-Fi 下手机相机扫码即可免安装收发；跨网段请直接使用上方「跨网加密口令互联」。"
-                    : "Scan with your phone on the same Wi-Fi to transfer without an app, or use the Cross-Network Passphrase Room above across different networks."}
-                </p>
-                <div className="qr-url-pill">
-                  <code>{qrPortal.url}</code>
-                  <button
-                    className="btn btn-sm btn-outline"
-                    onClick={async () => {
-                      await copyTextToClipboard(qrPortal.url);
-                      onToast("URL copied", "info");
-                    }}
-                  >
-                    {t.sync.copy}
-                  </button>
-                </div>
-
-                <div className="action-btn-group" style={{ marginTop: 10 }}>
-                  <button
-                    className="btn btn-sm btn-secondary"
-                    onClick={() => handleShareToPhonePortal("text")}
-                  >
-                    <ClipboardPaste size={14} /> Text
-                  </button>
-                  <button
-                    className="btn btn-sm btn-secondary"
-                    onClick={() => handleShareToPhonePortal("image")}
-                  >
-                    <ImageIcon size={14} /> Image
-                  </button>
-                  <button
-                    className="btn btn-sm btn-primary"
-                    onClick={() => handleShareToPhonePortal("file")}
-                  >
-                    <FileUp size={14} /> File
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Live File Streaming Progress Bar with Speed + Cancel */}
+      {/* Live File Streaming Progress Bar with Pause / Resume / Stop / Retry (Item #1) */}
       {activeProgress && (
-        <div className="glass-card transfer-progress-banner">
+        <div
+          className={`glass-card transfer-progress-banner ${
+            activeProgress.status === "stalled" ? "stalled" : ""
+          }`}
+        >
           <div className="prog-info">
             <span className="prog-filename">
               {activeProgress.direction === "outgoing"
                 ? t.sync.sendingProg
                 : t.sync.receivingProg}
               : <strong>{activeProgress.file_name}</strong>
+              {activeProgress.status === "paused" && (
+                <span className="status-pill wait" style={{ marginLeft: 8 }}>
+                  {t.sync.paused}
+                </span>
+              )}
+              {activeProgress.status === "stalled" && (
+                <span className="status-pill warn" style={{ marginLeft: 8 }}>
+                  {t.sync.stalled}
+                </span>
+              )}
             </span>
             <div className="prog-metrics">
               {formatSpeed(activeProgress.speed_bps) && (
@@ -1000,12 +1159,37 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 {activeProgress.percent.toFixed(1)}%)
               </span>
               {activeProgress.direction === "outgoing" && (
-                <button
-                  className="btn btn-sm btn-danger-outline"
-                  onClick={handleCancelCurrentTransfer}
-                >
-                  <XCircle size={13} /> {t.sync.cancelBtn}
-                </button>
+                <div className="action-btn-group">
+                  {activeProgress.status === "paused" ? (
+                    <button
+                      className="btn btn-sm btn-primary"
+                      onClick={handleResumeCurrentTransfer}
+                    >
+                      <Play size={12} /> {t.sync.resumeBtn}
+                    </button>
+                  ) : (
+                    <button
+                      className="btn btn-sm btn-outline"
+                      onClick={handlePauseCurrentTransfer}
+                    >
+                      <Pause size={12} /> {t.sync.pauseBtn}
+                    </button>
+                  )}
+                  {activeProgress.status === "stalled" && lastFileBatch && (
+                    <button
+                      className="btn btn-sm btn-secondary"
+                      onClick={handleRetryStalledTransfer}
+                    >
+                      <RotateCcw size={12} /> {t.sync.retryBtn}
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-sm btn-danger-outline"
+                    onClick={handleStopCurrentTransfer}
+                  >
+                    <Square size={12} /> {t.sync.stopBtn}
+                  </button>
+                </div>
               )}
             </div>
           </div>
@@ -1018,7 +1202,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         </div>
       )}
 
-      {/* Retry Banner when transfer was interrupted or cancelled */}
+      {/* Retry Banner when transfer was interrupted or stopped */}
       {retryJob && !activeProgress && (
         <div className="glass-card retry-banner">
           <div className="retry-info">
@@ -1045,134 +1229,25 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         </div>
       )}
 
-      <div className="airsync-columns">
-        {/* Left: Connected Cloud + LAN Peers (Dynamic Auto-Height per Item #11!) */}
-        <section className="glass-card peers-card">
-          <div className="card-header-bar" style={{ marginBottom: 6 }}>
-            <h3>
-              <Wifi size={16} className="accent-icon" /> {t.sync.peersTitle} (
-              {totalOnlineCount})
-            </h3>
-          </div>
-
-          <div className="peer-list">
-            {totalOnlineCount === 0 ? (
-              <div className="empty-peers-compact">
-                <strong>{t.sync.noPeersTitle}</strong>
-                <span>{t.sync.noPeersHint}</span>
-              </div>
-            ) : (
-              <>
-                {cloudStatus.peers.map((cp) => {
-                  const isSelected = selectedCloudIds.includes(cp.device_id);
-                  const isMobile = cp.os === "android" || cp.os === "ios";
-                  return (
-                    <div
-                      key={`cloud-${cp.device_id}`}
-                      className={`peer-item cloud-peer ${
-                        isSelected ? "selected" : ""
-                      }`}
-                      onClick={() => toggleCloudPeer(cp.device_id)}
-                    >
-                      <div className="peer-icon cloud">
-                        {isMobile ? (
-                          <Smartphone size={18} />
-                        ) : (
-                          <Laptop size={18} />
-                        )}
-                      </div>
-                      <div className="peer-meta">
-                        <div className="peer-title">
-                          <strong>{cp.device_name}</strong>
-                          <span className="net-tag cloud">
-                            {t.sync.cloudTag}
-                          </span>
-                        </div>
-                        <span>AES-256 · {cp.os.toUpperCase()}</span>
-                      </div>
-                      <input type="checkbox" checked={isSelected} readOnly />
-                    </div>
-                  );
-                })}
-
-                {peers.map((peer) => {
-                  const isSelected = selectedLanIds.includes(peer.device_id);
-                  const isMobile = peer.os === "android" || peer.os === "ios";
-                  return (
-                    <div
-                      key={`lan-${peer.device_id}`}
-                      className={`peer-item ${isSelected ? "selected" : ""}`}
-                      onClick={() => toggleLanPeer(peer.device_id)}
-                    >
-                      <div className="peer-icon">
-                        {isMobile ? (
-                          <Smartphone size={18} />
-                        ) : (
-                          <Laptop size={18} />
-                        )}
-                      </div>
-                      <div className="peer-meta">
-                        <div className="peer-title">
-                          <strong>{peer.device_name}</strong>
-                          <span className="net-tag lan">{t.sync.lanTag}</span>
-                          {peer.pin_required && (
-                            <Lock size={12} className="warn-icon" />
-                          )}
-                        </div>
-                        <span>
-                          {peer.ip}:{peer.http_port} · {peer.os.toUpperCase()}
-                        </span>
-                      </div>
-                      <input type="checkbox" checked={isSelected} readOnly />
-                    </div>
-                  );
-                })}
-              </>
-            )}
-          </div>
-
-          <div className="manual-connect-box">
-            <input
-              type="text"
-              placeholder={t.sync.manualPlaceholder}
-              value={manualAddr}
-              onChange={(e) => setManualAddr(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleAddManualPeer()}
-            />
-            <button
-              className="btn btn-sm btn-secondary"
-              onClick={handleAddManualPeer}
-            >
-              <Plus size={14} /> {t.sync.connectBtn}
-            </button>
-          </div>
-
-          {peers.some((p) => p.pin_required) && (
-            <div className="pin-override-row">
-              <Lock size={13} />
-              <input
-                type="password"
-                placeholder="LAN PIN"
-                value={peerPinInput}
-                onChange={(e) => setPeerPinInput(e.target.value)}
-              />
-            </div>
-          )}
-        </section>
-
-        {/* Right: Workbench & Transfer History */}
-        <section className="glass-card beam-composer-card">
-          <div className="card-header-bar" style={{ marginBottom: 2 }}>
-            <h3>{t.sync.workbenchTitle}</h3>
-          </div>
-
-          {/* 1. Exclusive Top Zone: Live Real-Time Shared Clipboard Preview (Item #3) */}
-          <div className="live-clipboard-zone">
-            <div className="live-clip-header">
-              <div className="live-clip-title-left">
-                <Sparkles size={14} className="accent-icon" />
-                <strong>{t.sync.liveClipTitle}</strong>
-                {liveClip.kind !== "empty" && (
+      {/* MAIN WORKBENCH: Live Shared Clipboard + Action Buttons + Text Composer + History */}
+      <section className="glass-card beam-composer-card">
+        {/* 1. Exclusive Top Zone: Live Real-Time Shared Clipboard (Drop files here = Ctrl+C!) */}
+        <div
+          data-drop-zone="live-clipboard"
+          className={`live-clipboard-zone ${
+            dropHover?.kind === "live-clipboard" ? "drop-active" : ""
+          }`}
+        >
+          <div className="live-clip-header">
+            <div className="live-clip-title-left">
+              <Sparkles size={14} className="accent-icon" />
+              <strong>{t.sync.liveClipTitle}</strong>
+              {dropHover?.kind === "live-clipboard" ? (
+                <span className="clip-sync-tag synced">
+                  {t.sync.dropClipHint}
+                </span>
+              ) : (
+                liveClip.kind !== "empty" && (
                   <>
                     <span className="clip-kind-tag">
                       {renderLiveKindLabel(liveClip.kind)}
@@ -1189,224 +1264,248 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       {renderLiveStateLabel(liveClip.sync_state)}
                     </span>
                   </>
-                )}
-              </div>
-              {liveClip.kind !== "empty" && (
-                <span className="meta-tag">
-                  {liveClip.source_device && `${liveClip.source_device} · `}
-                  {formatBytes(liveClip.size_bytes)}
-                  {liveClip.updated_at && ` · ${liveClip.updated_at}`}
-                </span>
+                )
               )}
             </div>
+            {liveClip.kind !== "empty" && (
+              <span className="meta-tag">
+                {liveClip.source_device && `${liveClip.source_device} · `}
+                {formatBytes(liveClip.size_bytes)}
+                {liveClip.updated_at && ` · ${liveClip.updated_at}`}
+              </span>
+            )}
+          </div>
 
-            {liveClip.kind === "empty" ? (
-              <p className="live-clip-empty">{t.sync.liveClipEmpty}</p>
-            ) : (
-              <div className="live-clip-content">
-                {(liveClip.kind === "text" || liveClip.kind === "html") && (
-                  <p className="transfer-snippet">
-                    {liveClip.text_preview || liveClip.summary}
-                  </p>
-                )}
+          {liveClip.kind === "empty" ? (
+            <p className="live-clip-empty">{t.sync.liveClipEmpty}</p>
+          ) : (
+            <div className="live-clip-content">
+              {(liveClip.kind === "text" || liveClip.kind === "html") && (
+                <p className="transfer-snippet">
+                  {liveClip.text_preview || liveClip.summary}
+                </p>
+              )}
 
-                {liveClip.kind === "image" && liveClip.image_base64 && (
-                  <div className="live-clip-img-row">
-                    <img
-                      src={liveClip.image_base64}
-                      alt="Clipboard preview"
-                      className="live-clip-thumb"
-                    />
+              {liveClip.kind === "image" && liveClip.image_base64 && (
+                <div className="live-clip-img-row">
+                  <img
+                    src={liveClip.image_base64}
+                    alt="Clipboard preview"
+                    className="live-clip-thumb"
+                  />
+                  <div className="action-btn-group">
+                    <button
+                      className="btn btn-sm btn-outline"
+                      onClick={() =>
+                        onOpenImageInWhiteboard(liveClip.image_base64!)
+                      }
+                    >
+                      <Palette size={13} /> {t.capture.toBoard}
+                    </button>
+                    <button
+                      className="btn btn-sm btn-outline"
+                      onClick={() => onOpenImageInOcr(liveClip.image_base64!)}
+                    >
+                      <ScanText size={13} /> {t.capture.toOcr}
+                    </button>
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      onClick={() =>
+                        saveImageWithDialog(liveClip.image_base64!)
+                      }
+                    >
+                      <Download size={13} /> {t.capture.saveFile}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {liveClip.kind === "files" && (
+                <div className="live-clip-files-row">
+                  <div className="file-chips-wrap">
+                    {liveClip.file_names.map((fn, idx) => (
+                      <span key={idx} className="file-chip-item">
+                        <FileText size={13} /> {fn}
+                      </span>
+                    ))}
+                  </div>
+                  {!platform.is_mobile && liveClip.file_paths.length > 0 && (
                     <div className="action-btn-group">
                       <button
                         className="btn btn-sm btn-outline"
-                        onClick={() =>
-                          onOpenImageInWhiteboard(liveClip.image_base64!)
-                        }
+                        onClick={(e) => {
+                          if (liveClip.file_paths.length > 1) {
+                            openBatchMenuAt(e, "open", liveClip.file_paths);
+                          } else {
+                            openReceivedFile(liveClip.file_paths[0]).catch(
+                              (err) => onToast(String(err), "error")
+                            );
+                          }
+                        }}
                       >
-                        <Palette size={13} /> {t.capture.toBoard}
-                      </button>
-                      <button
-                        className="btn btn-sm btn-outline"
-                        onClick={() => onOpenImageInOcr(liveClip.image_base64!)}
-                      >
-                        <ScanText size={13} /> {t.capture.toOcr}
+                        <ExternalLink size={13} /> {t.sync.openFile}
                       </button>
                       <button
                         className="btn btn-sm btn-ghost"
-                        onClick={() =>
-                          saveImageWithDialog(liveClip.image_base64!)
-                        }
+                        onClick={(e) => {
+                          if (liveClip.file_paths.length > 1) {
+                            openBatchMenuAt(e, "folder", liveClip.file_paths);
+                          } else {
+                            openFileFolder(liveClip.file_paths[0]).catch(
+                              (err) => onToast(String(err), "error")
+                            );
+                          }
+                        }}
                       >
-                        <Download size={13} /> {t.capture.saveFile}
+                        <FolderOpen size={13} /> {t.sync.openFolder}
                       </button>
                     </div>
-                  </div>
-                )}
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
-                {liveClip.kind === "files" && (
-                  <div className="live-clip-files-row">
-                    <div className="file-chips-wrap">
-                      {liveClip.file_names.map((fn, idx) => (
-                        <span key={idx} className="file-chip-item">
-                          <FileText size={13} /> {fn}
-                        </span>
-                      ))}
-                    </div>
-                    {!platform.is_mobile && liveClip.file_paths[0] && (
-                      <div className="action-btn-group">
-                        <button
-                          className="btn btn-sm btn-outline"
-                          onClick={() =>
-                            openReceivedFile(liveClip.file_paths[0]).catch(
-                              (e) => onToast(String(e), "error")
-                            )
-                          }
-                        >
-                          <ExternalLink size={13} /> {t.sync.openFile}
-                        </button>
-                        <button
-                          className="btn btn-sm btn-ghost"
-                          onClick={() =>
-                            openFileFolder(liveClip.file_paths[0]).catch((e) =>
-                              onToast(String(e), "error")
-                            )
-                          }
-                        >
-                          <FolderOpen size={13} /> {t.sync.openFolder}
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
+        {/* 2. Balanced Action Buttons Row: Push Clipboard + Send Photos/Files (Drop Target!) */}
+        <div className="quick-beam-2col">
+          <button
+            className="wide-action-card"
+            disabled={sending}
+            onClick={handleForcePushClipboard}
+          >
+            <div className="wide-card-row1">
+              <ClipboardList size={18} className="accent-icon" />
+              <strong>{t.sync.pushClipTitle}</strong>
+            </div>
+            <span className="wide-card-row2">{t.sync.pushClipSub}</span>
+          </button>
 
-          {/* 2. Two Equal-Width Two-Line Action Buttons: Merged Push Clipboard + Send Photos/Files (Item #3) */}
-          <div className="quick-beam-2col">
+          {!platform.is_mobile ? (
             <button
-              className="wide-action-card"
+              data-drop-zone="send-files"
+              className={`wide-action-card accent ${
+                dropHover?.kind === "send-files" ? "drop-active" : ""
+              }`}
               disabled={sending}
-              onClick={handleForcePushClipboard}
+              onClick={handleDesktopPickAndSendFiles}
             >
               <div className="wide-card-row1">
-                <ClipboardList size={19} className="accent-icon" />
-                <strong>{t.sync.pushClipTitle}</strong>
+                <FileUp size={18} className="accent-icon" />
+                <strong>{t.sync.sendFileTitle}</strong>
               </div>
-              <span className="wide-card-row2">{t.sync.pushClipSub}</span>
+              <span className="wide-card-row2">
+                {dropHover?.kind === "send-files"
+                  ? t.sync.dropSendHint
+                  : t.sync.sendFileSub}
+              </span>
             </button>
-
-            {!platform.is_mobile ? (
-              <button
-                className="wide-action-card accent"
-                disabled={sending}
-                onClick={handleDesktopPickAndSendFiles}
-              >
-                <div className="wide-card-row1">
-                  <FileUp size={19} className="accent-icon" />
-                  <strong>{t.sync.sendFileTitle}</strong>
-                </div>
-                <span className="wide-card-row2">{t.sync.sendFileSub}</span>
-              </button>
-            ) : (
-              <div className="wide-action-card accent mobile-media-card">
-                <div className="wide-card-row1">
-                  <Images size={19} className="accent-icon" />
-                  <strong>{t.sync.sendFileTitle}</strong>
-                </div>
-                <span className="wide-card-row2">{t.sync.sendFileSub}</span>
-                <div className="mobile-media-btns">
-                  <button
-                    className="btn btn-sm btn-primary"
-                    disabled={sending}
-                    onClick={() => photoInputRef.current?.click()}
-                  >
-                    <Images size={13} /> {t.sync.albumMulti}
-                  </button>
-                  <button
-                    className="btn btn-sm btn-secondary"
-                    disabled={sending}
-                    onClick={() => cameraInputRef.current?.click()}
-                  >
-                    <Camera size={13} /> {t.sync.cameraShot}
-                  </button>
-                  <button
-                    className="btn btn-sm btn-outline"
-                    disabled={sending}
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    <FileUp size={13} /> {t.sync.browseFile}
-                  </button>
-                </div>
+          ) : (
+            <div className="wide-action-card accent mobile-media-card">
+              <div className="wide-card-row1">
+                <Images size={18} className="accent-icon" />
+                <strong>{t.sync.sendFileTitle}</strong>
               </div>
-            )}
-          </div>
-
-          {/* Staged Image Bar (from Capture / Whiteboard handoff) */}
-          {stagedImage && (
-            <div className="staged-image-bar">
-              <img src={stagedImage} alt="Staged screenshot" />
-              <div className="staged-image-info">
-                <strong>{t.sync.stagedTitle}</strong>
-                <span>{t.sync.stagedSub}</span>
-              </div>
-              <div className="staged-image-actions">
+              <span className="wide-card-row2">{t.sync.sendFileSub}</span>
+              <div className="mobile-media-btns">
                 <button
                   className="btn btn-sm btn-primary"
                   disabled={sending}
-                  onClick={() => executeSendImage(stagedImage)}
+                  onClick={() => photoInputRef.current?.click()}
                 >
-                  <Send size={13} /> {t.sync.sendNow}
+                  <Images size={13} /> {t.sync.albumMulti}
                 </button>
                 <button
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => onSetStagedImage(null)}
+                  className="btn btn-sm btn-secondary"
+                  disabled={sending}
+                  onClick={() => cameraInputRef.current?.click()}
                 >
-                  {t.sync.remove}
+                  <Camera size={13} /> {t.sync.cameraShot}
+                </button>
+                <button
+                  className="btn btn-sm btn-outline"
+                  disabled={sending}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <FileUp size={13} /> {t.sync.browseFile}
                 </button>
               </div>
             </div>
           )}
+        </div>
 
-          {/* 3. Resizable Text Input Box + Equal-Width Two-Line Send Button Below It (Item #16) */}
-          <div className="text-composer-stack">
-            <textarea
-              rows={3}
-              className="resizable-beam-textarea"
-              placeholder={t.sync.textPlaceholder}
-              value={stagedText}
-              onChange={(e) => onSetStagedText(e.target.value)}
-            />
+        {/* Staged Image Bar (from Capture / Whiteboard handoff) */}
+        {stagedImage && (
+          <div className="staged-image-bar">
+            <img src={stagedImage} alt="Staged screenshot" />
+            <div className="staged-image-info">
+              <strong>{t.sync.stagedTitle}</strong>
+              <span>{t.sync.stagedSub}</span>
+            </div>
+            <div className="staged-image-actions">
+              <button
+                className="btn btn-sm btn-primary"
+                disabled={sending}
+                onClick={() => executeSendImage(stagedImage)}
+              >
+                <Send size={13} /> {t.sync.sendNow}
+              </button>
+              <button
+                className="btn btn-sm btn-ghost"
+                onClick={() => onSetStagedImage(null)}
+              >
+                {t.sync.remove}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* 3. Resizable Text Composer + Well-Proportioned Send Button (Fixed Item #9) */}
+        <div className="text-composer-stack">
+          <textarea
+            rows={3}
+            className="resizable-beam-textarea"
+            placeholder={t.sync.textPlaceholder}
+            value={stagedText}
+            onChange={(e) => onSetStagedText(e.target.value)}
+          />
+          <div className="text-composer-footer">
+            <span className="meta-tag">{t.sync.sendTextSub}</span>
             <button
-              className="wide-action-card send-text-wide-btn"
+              className="btn btn-primary send-text-compact-btn"
               disabled={sending || !stagedText.trim()}
               onClick={() => executeSendText(stagedText)}
             >
-              <div className="wide-card-row1">
-                <Send size={18} className="accent-icon" />
-                <strong>{t.sync.sendTextBtn}</strong>
-              </div>
-              <span className="wide-card-row2">{t.sync.sendTextSub}</span>
+              <Send size={14} /> {t.sync.sendTextBtn}
             </button>
           </div>
+        </div>
 
-          {/* 4. Transfer History with Right-Click & Long-Press Context Menu (Item #17) */}
-          <div className="transfer-history-section">
-            <div className="history-header-row">
-              <h4>
-                {t.sync.historyTitle} ({history.length})
-              </h4>
-              {history.length > 0 && (
-                <span className="meta-tag">{t.sync.historyHint}</span>
-              )}
-            </div>
+        {/* 4. Transfer History with Batch Open / Open Folder Menus & Resend (Items #1 & #8) */}
+        <div className="transfer-history-section">
+          <div className="history-header-row">
+            <h4>
+              {t.sync.historyTitle} ({history.length})
+            </h4>
+            {history.length > 0 && (
+              <span className="meta-tag">{t.sync.historyHint}</span>
+            )}
+          </div>
 
-            <div className="transfer-list">
-              {history.length === 0 ? (
-                <p className="muted-text empty-hist">{t.sync.emptyHistory}</p>
-              ) : (
-                history.map((item) => (
+          <div className="transfer-list">
+            {history.length === 0 ? (
+              <p className="muted-text empty-hist">{t.sync.emptyHistory}</p>
+            ) : (
+              history.map((item) => {
+                const allPaths =
+                  item.file_paths && item.file_paths.length > 0
+                    ? item.file_paths
+                    : item.file_path
+                    ? [item.file_path]
+                    : [];
+                const isMulti = allPaths.length > 1;
+
+                return (
                   <div
                     key={item.id}
                     className="transfer-row"
@@ -1459,7 +1558,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       {item.kind === "file" && (
                         <p className="transfer-filepath">
                           📄 {item.summary}
-                          {item.file_path && <code>{item.file_path}</code>}
+                          {!isMulti && allPaths[0] && <code>{allPaths[0]}</code>}
+                          {isMulti && (
+                            <span className="batch-count-pill">
+                              {allPaths.length} files
+                            </span>
+                          )}
                         </p>
                       )}
                     </div>
@@ -1512,7 +1616,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                           <button
                             className="btn btn-sm btn-ghost"
                             title={t.capture.toOcr}
-                            onClick={() => onOpenImageInOcr(item.image_base64!)}
+                            onClick={() =>
+                              onOpenImageInOcr(item.image_base64!)
+                            }
                           >
                             <ScanText size={14} />
                           </button>
@@ -1529,40 +1635,59 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       )}
 
                       {item.kind === "file" &&
-                        item.file_path &&
+                        allPaths.length > 0 &&
                         !platform.is_mobile && (
                           <>
                             <button
                               className="btn btn-sm btn-outline"
-                              onClick={() =>
-                                openReceivedFile(item.file_path!).catch((e) =>
-                                  onToast(String(e), "error")
-                                )
-                              }
+                              onClick={(e) => {
+                                if (isMulti) {
+                                  openBatchMenuAt(e, "open", allPaths);
+                                } else {
+                                  openReceivedFile(allPaths[0]).catch((err) =>
+                                    onToast(String(err), "error")
+                                  );
+                                }
+                              }}
                             >
                               <ExternalLink size={13} /> {t.sync.openFile}
                             </button>
                             <button
                               className="btn btn-sm btn-ghost"
-                              onClick={() =>
-                                openFileFolder(item.file_path!).catch((e) =>
-                                  onToast(String(e), "error")
-                                )
-                              }
+                              onClick={(e) => {
+                                if (isMulti) {
+                                  openBatchMenuAt(e, "folder", allPaths);
+                                } else {
+                                  openFileFolder(allPaths[0]).catch((err) =>
+                                    onToast(String(err), "error")
+                                  );
+                                }
+                              }}
                             >
                               <FolderOpen size={14} /> {t.sync.openFolder}
                             </button>
+                            {item.direction === "outgoing" && (
+                              <button
+                                className="btn btn-sm btn-ghost"
+                                disabled={sending}
+                                title={t.sync.resendBtn}
+                                onClick={() => executeSendFilePaths(allPaths)}
+                              >
+                                <RotateCcw size={13} /> {t.sync.resendBtn}
+                              </button>
+                            )}
                           </>
                         )}
                     </div>
                   </div>
-                ))
-              )}
-            </div>
+                );
+              })
+            )}
           </div>
-        </section>
-      </div>
+        </div>
+      </section>
 
+      {/* History Right-Click / Long-Press Context Menu */}
       {histCtxMenu && (
         <div
           className="floating-context-menu"
@@ -1581,6 +1706,63 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           >
             <Trash2 size={14} /> {t.common.ctxClearAll}
           </button>
+        </div>
+      )}
+
+      {/* Batch Multi-File Open / Open Folder Popup Menu (Item #8) */}
+      {batchMenu && (
+        <div
+          className="floating-context-menu batch-files-menu"
+          style={{ left: batchMenu.x, top: batchMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="ctx-menu-item accent-item"
+            onClick={() => {
+              const fn =
+                batchMenu.mode === "open"
+                  ? openMultipleFiles
+                  : openMultipleFolders;
+              fn(batchMenu.paths).catch((err) => onToast(String(err), "error"));
+              setBatchMenu(null);
+            }}
+          >
+            {batchMenu.mode === "open" ? (
+              <>
+                <ExternalLink size={14} /> {t.sync.openAllFiles} (
+                {batchMenu.paths.length})
+              </>
+            ) : (
+              <>
+                <FolderOpen size={14} /> {t.sync.openAllFolders}
+              </>
+            )}
+          </button>
+          <div className="ctx-menu-divider" />
+          <div className="batch-menu-scroll">
+            {batchMenu.paths.map((fp, idx) => (
+              <button
+                key={`${fp}-${idx}`}
+                className="ctx-menu-item"
+                title={fp}
+                onClick={() => {
+                  const fn =
+                    batchMenu.mode === "open"
+                      ? openReceivedFile
+                      : openFileFolder;
+                  fn(fp).catch((err) => onToast(String(err), "error"));
+                  setBatchMenu(null);
+                }}
+              >
+                {batchMenu.mode === "open" ? (
+                  <FileText size={13} />
+                ) : (
+                  <FolderOpen size={13} />
+                )}
+                <span className="ctx-filename-truncate">{baseName(fp)}</span>
+              </button>
+            ))}
+          </div>
         </div>
       )}
     </div>

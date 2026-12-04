@@ -1,8 +1,9 @@
 use crate::{
     capture::{
-        decode_base64_bytes_clean, detect_clipboard_change, write_files_clipboard_internal,
-        write_html_clipboard_internal, write_image_clipboard_internal,
-        write_text_clipboard_internal, DetectedClipboard, LiveClipboardState,
+        decode_base64_bytes_clean, detect_clipboard_change, get_clipboard_sequence_number,
+        write_files_clipboard_internal, write_html_clipboard_internal,
+        write_image_clipboard_internal, write_text_clipboard_internal, DetectedClipboard,
+        LiveClipboardState,
     },
     settings::SettingsState,
 };
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::Arc,
@@ -40,6 +41,13 @@ const MOBILE_WEB_HTML: &str = include_str!("mobile_web.html");
 
 /// Max single file size for silent background clipboard file auto-sync (40 MB)
 const MAX_AUTO_SYNC_FILE_BYTES: u64 = 40 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferControl {
+    Running,
+    Paused,
+    Stopped,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalDeviceProfile {
@@ -97,6 +105,10 @@ pub struct TransferRecord {
     pub text_content: Option<String>,
     pub image_base64: Option<String>,
     pub file_path: Option<String>,
+    #[serde(default)]
+    pub file_paths: Vec<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
     pub size_bytes: u64,
 }
 
@@ -123,7 +135,7 @@ pub struct TransferProgressPayload {
     pub total_bytes: u64,
     pub percent: f32,
     pub speed_bps: u64,
-    /// "transferring" | "completed" | "cancelled" | "error"
+    /// "transferring" | "paused" | "stalled" | "completed" | "cancelled" | "error"
     pub status: String,
 }
 
@@ -165,8 +177,11 @@ pub struct P2pState {
     pub history: RwLock<Vec<TransferRecord>>,
     pub live_clipboard: RwLock<LiveClipboardState>,
     pub last_clipboard_fingerprint: RwLock<String>,
+    pub last_clipboard_seq: RwLock<Option<u32>>,
     pub suppress_auto_sync_until: RwLock<Instant>,
-    pub active_cancels: RwLock<HashMap<String, watch::Sender<bool>>>,
+    /// Only peers checked by the user in AirSync participate in real-time shared clipboard!
+    pub selected_sync_peers: RwLock<HashSet<String>>,
+    pub active_controls: RwLock<HashMap<String, watch::Sender<TransferControl>>>,
     pub settings_state: Arc<SettingsState>,
     pub app_handle: AppHandle,
 }
@@ -257,7 +272,6 @@ pub fn resolve_default_save_dir(app_handle: &AppHandle) -> PathBuf {
     }
 }
 
-/// Resolve user-specified save_dir safely on both Desktop and Mobile sandboxes
 pub fn resolve_user_save_dir(app_handle: &AppHandle, requested: &str) -> Result<PathBuf, String> {
     let trimmed = requested.trim();
     if trimmed.is_empty() {
@@ -267,12 +281,9 @@ pub fn resolve_user_save_dir(app_handle: &AppHandle, requested: &str) -> Result<
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
         let req_path = PathBuf::from(trimmed);
-        // 1. If directly writable inside mobile sandbox, allow it!
         if req_path.is_absolute() && std::fs::create_dir_all(&req_path).is_ok() {
             return Ok(req_path);
         }
-        // 2. If user typed a subfolder name (e.g. "CineeCatch" or "MyReceived/CineeCatch"),
-        // anchor it inside the writable Documents container so iOS Files App can access it!
         let clean_rel = trimmed.trim_start_matches('/').trim_start_matches('\\');
         let base = app_handle
             .path()
@@ -317,7 +328,6 @@ impl P2pState {
         let ip = detect_best_physical_lan_ip();
 
         let resolved_save_dir = if !saved.save_dir.trim().is_empty() {
-            // Migrate legacy v0.3 mobile ".../Received" to ".../CineeCatch" if user hadn't customized
             if saved.save_dir.ends_with("/Received") || saved.save_dir.ends_with("\\Received") {
                 resolve_default_save_dir(&app_handle)
             } else {
@@ -339,7 +349,8 @@ impl P2pState {
             saved.device_name.clone()
         };
 
-        // Capture initial clipboard fingerprint & preview so startup doesn't re-broadcast stale clipboard
+        // Record initial OS clipboard sequence number without locking clipboard unnecessarily
+        let init_seq = get_clipboard_sequence_number();
         let (init_fp, init_live) = match detect_clipboard_change(&app_handle, None) {
             Some(det) => (
                 det.fingerprint().to_string(),
@@ -375,8 +386,10 @@ impl P2pState {
             history: RwLock::new(Vec::new()),
             live_clipboard: RwLock::new(init_live),
             last_clipboard_fingerprint: RwLock::new(init_fp),
+            last_clipboard_seq: RwLock::new(init_seq),
             suppress_auto_sync_until: RwLock::new(Instant::now()),
-            active_cancels: RwLock::new(HashMap::new()),
+            selected_sync_peers: RwLock::new(HashSet::new()),
+            active_controls: RwLock::new(HashMap::new()),
             settings_state,
             app_handle,
         })
@@ -384,10 +397,7 @@ impl P2pState {
 
     pub fn suppress_outbound_sync(&self, duration: Duration) {
         *self.suppress_auto_sync_until.write() = Instant::now() + duration;
-        // Also refresh fingerprint after writing incoming clipboard
-        if let Some(det) = detect_clipboard_change(&self.app_handle, None) {
-            *self.last_clipboard_fingerprint.write() = det.fingerprint().to_string();
-        }
+        *self.last_clipboard_seq.write() = get_clipboard_sequence_number();
     }
 
     pub fn update_live_clipboard(&self, next: LiveClipboardState) {
@@ -395,25 +405,38 @@ impl P2pState {
         let _ = self.app_handle.emit("p2p://live-clipboard", &next);
     }
 
-    pub fn register_cancel_token(&self, transfer_id: &str) -> watch::Receiver<bool> {
-        let (tx, rx) = watch::channel(false);
-        self.active_cancels
+    pub fn register_control(&self, transfer_id: &str) -> watch::Receiver<TransferControl> {
+        let (tx, rx) = watch::channel(TransferControl::Running);
+        self.active_controls
             .write()
             .insert(transfer_id.to_string(), tx);
         rx
     }
 
-    pub fn remove_cancel_token(&self, transfer_id: &str) {
-        self.active_cancels.write().remove(transfer_id);
+    pub fn remove_control(&self, transfer_id: &str) {
+        self.active_controls.write().remove(transfer_id);
     }
 
-    pub fn trigger_cancel(&self, transfer_id: &str) -> bool {
-        if let Some(tx) = self.active_cancels.write().remove(transfer_id) {
-            let _ = tx.send(true);
+    pub fn set_control(&self, transfer_id: &str, ctrl: TransferControl) -> bool {
+        if ctrl == TransferControl::Stopped {
+            if let Some(tx) = self.active_controls.write().remove(transfer_id) {
+                let _ = tx.send(TransferControl::Stopped);
+                true
+            } else {
+                false
+            }
+        } else if let Some(tx) = self.active_controls.read().get(transfer_id) {
+            let _ = tx.send(ctrl);
             true
         } else {
             false
         }
+    }
+
+    pub fn find_lan_peer_by_id(&self, device_id: &str) -> Option<PeerDevice> {
+        self.list_peers()
+            .into_iter()
+            .find(|p| p.device_id == device_id)
     }
 
     pub fn list_peers(&self) -> Vec<PeerDevice> {
@@ -440,6 +463,91 @@ impl P2pState {
 
     pub fn push_history_pub(&self, record: TransferRecord) {
         self.push_history(record);
+    }
+
+    /// Merges multiple files sent in the same batch into ONE single TransferRecord!
+    pub fn push_or_merge_file_history(
+        &self,
+        batch_id: Option<String>,
+        direction: &str,
+        peer_name: &str,
+        file_name: &str,
+        saved_path: String,
+        size_bytes: u64,
+    ) {
+        let emitted = {
+            let mut hist = self.history.write();
+            if let Some(ref bid) = batch_id {
+                if let Some(existing) = hist
+                    .iter_mut()
+                    .find(|r| r.batch_id.as_deref() == Some(bid.as_str()) && r.direction == direction)
+                {
+                    if !existing.file_paths.contains(&saved_path) {
+                        existing.file_paths.push(saved_path.clone());
+                    }
+                    existing.size_bytes += size_bytes;
+                    let count = existing.file_paths.len();
+                    let names: Vec<String> = existing
+                        .file_paths
+                        .iter()
+                        .take(3)
+                        .filter_map(|p| {
+                            Path::new(p)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .map(|s| s.to_string())
+                        })
+                        .collect();
+                    existing.summary = if count > 3 {
+                        format!("{} 个文件: {} ...", count, names.join(", "))
+                    } else {
+                        format!("{} 个文件: {}", count, names.join(", "))
+                    };
+                    existing.clone()
+                } else {
+                    let rec = TransferRecord {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        timestamp: Local::now().format("%H:%M:%S").to_string(),
+                        direction: direction.to_string(),
+                        peer_name: peer_name.to_string(),
+                        kind: "file".to_string(),
+                        summary: file_name.to_string(),
+                        text_content: None,
+                        image_base64: None,
+                        file_path: Some(saved_path.clone()),
+                        file_paths: vec![saved_path],
+                        batch_id,
+                        size_bytes,
+                    };
+                    hist.insert(0, rec.clone());
+                    if hist.len() > 50 {
+                        hist.truncate(50);
+                    }
+                    rec
+                }
+            } else {
+                let rec = TransferRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    timestamp: Local::now().format("%H:%M:%S").to_string(),
+                    direction: direction.to_string(),
+                    peer_name: peer_name.to_string(),
+                    kind: "file".to_string(),
+                    summary: file_name.to_string(),
+                    text_content: None,
+                    image_base64: None,
+                    file_path: Some(saved_path.clone()),
+                    file_paths: vec![saved_path],
+                    batch_id: None,
+                    size_bytes,
+                };
+                hist.insert(0, rec.clone());
+                if hist.len() > 50 {
+                    hist.truncate(50);
+                }
+                rec
+            }
+        };
+        let _ = self.app_handle.emit("p2p://transfer", &emitted);
     }
 
     fn push_history(&self, record: TransferRecord) {
@@ -687,7 +795,6 @@ async fn handle_clipboard_push(
                 updated_at: now_str.clone(),
             });
 
-            // Only record in Transfer History when NOT silent auto-sync!
             if !payload.is_auto_sync {
                 state.push_history(TransferRecord {
                     id: uuid::Uuid::new_v4().to_string(),
@@ -699,6 +806,8 @@ async fn handle_clipboard_push(
                     text_content: Some(text),
                     image_base64: None,
                     file_path: None,
+                    file_paths: Vec::new(),
+                    batch_id: None,
                     size_bytes,
                 });
             }
@@ -743,6 +852,8 @@ async fn handle_clipboard_push(
                     text_content: None,
                     image_base64: Some(data_url),
                     file_path: None,
+                    file_paths: Vec::new(),
+                    batch_id: None,
                     size_bytes,
                 });
             }
@@ -854,6 +965,12 @@ async fn handle_file_upload(
         .unwrap_or("")
         .to_string();
 
+    let batch_id = headers
+        .get("x-batch-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string());
+
     let is_auto_clip_file = headers
         .get("x-auto-clipboard")
         .and_then(|v| v.to_str().ok())
@@ -877,7 +994,7 @@ async fn handle_file_upload(
     })?;
 
     let transfer_id = uuid::Uuid::new_v4().to_string();
-    let mut cancel_rx = state.register_cancel_token(&transfer_id);
+    let mut ctrl_rx = state.register_control(&transfer_id);
     let mut stream = body.into_data_stream();
     let mut written: u64 = 0;
     let mut hasher = Sha256::new();
@@ -885,32 +1002,36 @@ async fn handle_file_upload(
     let mut last_emit = Instant::now();
 
     loop {
+        if *ctrl_rx.borrow() == TransferControl::Stopped {
+            drop(out_file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            state.remove_control(&transfer_id);
+            let _ = state.app_handle.emit(
+                "p2p://progress",
+                TransferProgressPayload {
+                    transfer_id,
+                    file_name: safe_name,
+                    direction: "incoming".to_string(),
+                    transferred_bytes: written,
+                    total_bytes,
+                    percent: 0.0,
+                    speed_bps: 0,
+                    status: "cancelled".to_string(),
+                },
+            );
+            return Err((StatusCode::GONE, "Cancelled".to_string()));
+        }
+
         tokio::select! {
-            _ = cancel_rx.changed() => {
-                drop(out_file);
-                let _ = tokio::fs::remove_file(&part_path).await;
-                state.remove_cancel_token(&transfer_id);
-                let _ = state.app_handle.emit(
-                    "p2p://progress",
-                    TransferProgressPayload {
-                        transfer_id,
-                        file_name: safe_name,
-                        direction: "incoming".to_string(),
-                        transferred_bytes: written,
-                        total_bytes,
-                        percent: 0.0,
-                        speed_bps: 0,
-                        status: "cancelled".to_string(),
-                    },
-                );
-                return Err((StatusCode::GONE, "Cancelled".to_string()));
+            _ = ctrl_rx.changed() => {
+                continue;
             }
             next_chunk = stream.next() => {
                 match next_chunk {
                     Some(Ok(chunk)) => {
                         hasher.update(&chunk);
                         out_file.write_all(&chunk).await.map_err(|e| {
-                            state.remove_cancel_token(&transfer_id);
+                            state.remove_control(&transfer_id);
                             (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
                         })?;
                         written += chunk.len() as u64;
@@ -940,7 +1061,7 @@ async fn handle_file_upload(
                         }
                     }
                     Some(Err(e)) => {
-                        state.remove_cancel_token(&transfer_id);
+                        state.remove_control(&transfer_id);
                         drop(out_file);
                         let _ = tokio::fs::remove_file(&part_path).await;
                         return Err((StatusCode::BAD_REQUEST, format!("Stream interrupted: {}", e)));
@@ -951,7 +1072,7 @@ async fn handle_file_upload(
         }
     }
 
-    state.remove_cancel_token(&transfer_id);
+    state.remove_control(&transfer_id);
     out_file
         .flush()
         .await
@@ -959,15 +1080,11 @@ async fn handle_file_upload(
     let _ = out_file.sync_all().await;
     drop(out_file);
 
-    // Verify exact byte count & SHA-256 before moving .part into destination!
     if total_bytes > 0 && written != total_bytes {
         let _ = tokio::fs::remove_file(&part_path).await;
         return Err((
             StatusCode::BAD_REQUEST,
-            format!(
-                "Incomplete file stream ({} / {} bytes)",
-                written, total_bytes
-            ),
+            format!("Incomplete file stream ({} / {} bytes)", written, total_bytes),
         ));
     }
 
@@ -1032,18 +1149,14 @@ async fn handle_file_upload(
             },
         );
 
-        state.push_history(TransferRecord {
-            id: uuid::Uuid::new_v4().to_string(),
-            timestamp: Local::now().format("%H:%M:%S").to_string(),
-            direction: "incoming".to_string(),
-            peer_name: sender_name,
-            kind: "file".to_string(),
-            summary: safe_name,
-            text_content: None,
-            image_base64: None,
-            file_path: Some(saved_str.clone()),
-            size_bytes: written,
-        });
+        state.push_or_merge_file_history(
+            batch_id,
+            "incoming",
+            &sender_name,
+            &safe_name,
+            saved_str.clone(),
+            written,
+        );
     }
 
     Ok(Json(serde_json::json!({
@@ -1154,18 +1267,44 @@ async fn start_discovery_service(state: Arc<P2pState>) {
     }
 }
 
-/// Real-time multi-format clipboard watcher (Plain Text, Rich Text/HTML, Image/Screenshot, Copied Files!)
-/// Updates the Live Clipboard zone and silently syncs to all connected LAN + Cloud peers without cluttering Transfer History!
+/// Zero-interference OS clipboard watcher!
+/// On Windows, uses `GetClipboardSequenceNumber()` which NEVER opens/locks the global clipboard
+/// unless the user actually pressed Ctrl+C, completely eliminating any interference with system copy/paste!
+/// Only syncs to peers currently checked (`selected_sync_peers`) in the Connected Devices list!
 async fn start_clipboard_auto_sync(
     state: Arc<P2pState>,
     cloud_state: Arc<crate::cloud_room::CloudRoomState>,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_millis(1050));
+    let poll_ms = if cfg!(target_os = "windows") {
+        450
+    } else {
+        1300
+    };
+    let mut interval = tokio::time::interval(Duration::from_millis(poll_ms));
     loop {
         interval.tick().await;
 
         if Instant::now() < *state.suppress_auto_sync_until.read() {
+            *state.last_clipboard_seq.write() = get_clipboard_sequence_number();
             continue;
+        }
+
+        // On Windows: ZERO clipboard lock unless OS sequence number incremented!
+        if let Some(seq) = get_clipboard_sequence_number() {
+            let changed = {
+                let mut last = state.last_clipboard_seq.write();
+                if *last == Some(seq) {
+                    false
+                } else {
+                    *last = Some(seq);
+                    true
+                }
+            };
+            if !changed {
+                continue;
+            }
+            // Wait 180ms so the source application finishes writing all formats & releases OpenClipboard!
+            tokio::time::sleep(Duration::from_millis(180)).await;
         }
 
         let prev_fp = state.last_clipboard_fingerprint.read().clone();
@@ -1181,29 +1320,44 @@ async fn start_clipboard_auto_sync(
             (p.auto_sync_clipboard, p.device_name.clone())
         };
 
-        let lan_peers = state.list_peers();
-        let cloud_connected = cloud_state.is_connected_with_peers();
-        let has_peers = !lan_peers.is_empty() || cloud_connected;
+        let selected_ids: HashSet<String> = state.selected_sync_peers.read().clone();
+        let lan_targets: Vec<PeerDevice> = state
+            .list_peers()
+            .into_iter()
+            .filter(|p| selected_ids.contains(&p.device_id))
+            .collect();
 
-        // Always update the local Live Clipboard Preview Zone at top of AirSync Workbench!
-        let sync_badge = if auto_sync && has_peers {
+        let cloud_status = cloud_state.get_status();
+        let cloud_targets: Vec<String> = if cloud_status.connected {
+            cloud_status
+                .peers
+                .into_iter()
+                .filter(|cp| selected_ids.contains(&cp.device_id))
+                .map(|cp| cp.device_id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let has_checked_peers = !lan_targets.is_empty() || !cloud_targets.is_empty();
+
+        let sync_badge = if auto_sync && has_checked_peers {
             "auto_synced"
         } else {
             "local"
         };
         state.update_live_clipboard(detected.to_live_state(&dev_name, sync_badge));
 
-        if !auto_sync || !has_peers {
+        if !auto_sync || !has_checked_peers {
             continue;
         }
 
-        // Dispatch silent auto-sync (`is_auto_sync = true` -> does NOT write to Transfer History!)
         let _ = dispatch_detected_clipboard(
             &state,
             &cloud_state,
             &detected,
-            &lan_peers,
-            None,
+            &lan_targets,
+            Some(&cloud_targets),
             true,
             None,
         )
@@ -1242,48 +1396,20 @@ pub async fn dispatch_detected_clipboard(
             }
             if cloud_state.is_connected() {
                 if let Some(cids) = cloud_target_ids {
-                    if !cids.is_empty() {
-                        for cid in cids {
-                            cloud_state
-                                .send_clipboard_unified(
-                                    "text",
-                                    Some(text.clone()),
-                                    None,
-                                    None,
-                                    Some(cid.clone()),
-                                    "跨网设备".to_string(),
-                                    is_auto_sync,
-                                )
-                                .await?;
-                            sent_count += 1;
-                        }
-                    } else if lan_targets.is_empty() {
+                    for cid in cids {
                         cloud_state
                             .send_clipboard_unified(
                                 "text",
                                 Some(text.clone()),
                                 None,
                                 None,
-                                None,
-                                "口令房间设备".to_string(),
+                                Some(cid.clone()),
+                                "跨网设备".to_string(),
                                 is_auto_sync,
                             )
                             .await?;
                         sent_count += 1;
                     }
-                } else if cloud_state.is_connected_with_peers() {
-                    cloud_state
-                        .send_clipboard_unified(
-                            "text",
-                            Some(text.clone()),
-                            None,
-                            None,
-                            None,
-                            "口令房间设备".to_string(),
-                            is_auto_sync,
-                        )
-                        .await?;
-                    sent_count += 1;
                 }
             }
         }
@@ -1307,48 +1433,20 @@ pub async fn dispatch_detected_clipboard(
             }
             if cloud_state.is_connected() {
                 if let Some(cids) = cloud_target_ids {
-                    if !cids.is_empty() {
-                        for cid in cids {
-                            cloud_state
-                                .send_clipboard_unified(
-                                    "html",
-                                    Some(text.clone()),
-                                    Some(html.clone()),
-                                    None,
-                                    Some(cid.clone()),
-                                    "跨网设备".to_string(),
-                                    is_auto_sync,
-                                )
-                                .await?;
-                            sent_count += 1;
-                        }
-                    } else if lan_targets.is_empty() {
+                    for cid in cids {
                         cloud_state
                             .send_clipboard_unified(
                                 "html",
                                 Some(text.clone()),
                                 Some(html.clone()),
                                 None,
-                                None,
-                                "口令房间设备".to_string(),
+                                Some(cid.clone()),
+                                "跨网设备".to_string(),
                                 is_auto_sync,
                             )
                             .await?;
                         sent_count += 1;
                     }
-                } else if cloud_state.is_connected_with_peers() {
-                    cloud_state
-                        .send_clipboard_unified(
-                            "html",
-                            Some(text.clone()),
-                            Some(html.clone()),
-                            None,
-                            None,
-                            "口令房间设备".to_string(),
-                            is_auto_sync,
-                        )
-                        .await?;
-                    sent_count += 1;
                 }
             }
         }
@@ -1372,48 +1470,20 @@ pub async fn dispatch_detected_clipboard(
             }
             if cloud_state.is_connected() {
                 if let Some(cids) = cloud_target_ids {
-                    if !cids.is_empty() {
-                        for cid in cids {
-                            cloud_state
-                                .send_clipboard_unified(
-                                    "image",
-                                    None,
-                                    None,
-                                    Some(image_base64.clone()),
-                                    Some(cid.clone()),
-                                    "跨网设备".to_string(),
-                                    is_auto_sync,
-                                )
-                                .await?;
-                            sent_count += 1;
-                        }
-                    } else if lan_targets.is_empty() {
+                    for cid in cids {
                         cloud_state
                             .send_clipboard_unified(
                                 "image",
                                 None,
                                 None,
                                 Some(image_base64.clone()),
-                                None,
-                                "口令房间设备".to_string(),
+                                Some(cid.clone()),
+                                "跨网设备".to_string(),
                                 is_auto_sync,
                             )
                             .await?;
                         sent_count += 1;
                     }
-                } else if cloud_state.is_connected_with_peers() {
-                    cloud_state
-                        .send_clipboard_unified(
-                            "image",
-                            None,
-                            None,
-                            Some(image_base64.clone()),
-                            None,
-                            "口令房间设备".to_string(),
-                            is_auto_sync,
-                        )
-                        .await?;
-                    sent_count += 1;
                 }
             }
         }
@@ -1424,6 +1494,11 @@ pub async fn dispatch_detected_clipboard(
             if is_auto_sync && *total_bytes > MAX_AUTO_SYNC_FILE_BYTES {
                 return Ok(0);
             }
+            let batch_id = if !is_auto_sync && paths.len() > 1 {
+                Some(uuid::Uuid::new_v4().to_string())
+            } else {
+                None
+            };
             for fp in paths {
                 let fp_str = fp.to_string_lossy().to_string();
                 for peer in lan_targets {
@@ -1435,45 +1510,25 @@ pub async fn dispatch_detected_clipboard(
                         &fp_str,
                         pin_override.clone(),
                         is_auto_sync,
+                        batch_id.clone(),
                     )
                     .await?;
                     sent_count += 1;
                 }
                 if cloud_state.is_connected() {
                     if let Some(cids) = cloud_target_ids {
-                        if !cids.is_empty() {
-                            for cid in cids {
-                                cloud_state
-                                    .send_file_internal(
-                                        fp_str.clone(),
-                                        Some(cid.clone()),
-                                        "跨网设备".to_string(),
-                                        is_auto_sync,
-                                    )
-                                    .await?;
-                                sent_count += 1;
-                            }
-                        } else if lan_targets.is_empty() {
+                        for cid in cids {
                             cloud_state
                                 .send_file_internal(
                                     fp_str.clone(),
-                                    None,
-                                    "口令房间设备".to_string(),
+                                    Some(cid.clone()),
+                                    "跨网设备".to_string(),
                                     is_auto_sync,
+                                    batch_id.clone(),
                                 )
                                 .await?;
                             sent_count += 1;
                         }
-                    } else if cloud_state.is_connected_with_peers() {
-                        cloud_state
-                            .send_file_internal(
-                                fp_str.clone(),
-                                None,
-                                "口令房间设备".to_string(),
-                                is_auto_sync,
-                            )
-                            .await?;
-                        sent_count += 1;
                     }
                 }
             }
@@ -1577,6 +1632,8 @@ async fn send_clipboard_to_peer_inner(
             text_content: text,
             image_base64,
             file_path: None,
+            file_paths: Vec::new(),
+            batch_id: None,
             size_bytes,
         });
     }
@@ -1584,7 +1641,8 @@ async fn send_clipboard_to_peer_inner(
     Ok(())
 }
 
-async fn send_file_to_peer_inner(
+#[allow(clippy::too_many_arguments)]
+pub async fn send_file_to_peer_inner(
     p2p: &Arc<P2pState>,
     ip: &str,
     port: u16,
@@ -1592,6 +1650,7 @@ async fn send_file_to_peer_inner(
     file_path: &str,
     pin_code: Option<String>,
     is_auto_sync: bool,
+    batch_id: Option<String>,
 ) -> Result<(), String> {
     let path = PathBuf::from(file_path);
     let raw_bytes = tokio::fs::read(&path)
@@ -1615,48 +1674,89 @@ async fn send_file_to_peer_inner(
     let pin_to_use = pin_code.filter(|p| !p.is_empty()).unwrap_or(local_pin);
 
     let transfer_id = uuid::Uuid::new_v4().to_string();
-    let mut cancel_rx = p2p.register_cancel_token(&transfer_id);
+    let mut ctrl_rx = p2p.register_control(&transfer_id);
+    let mut stream_ctrl_rx = ctrl_rx.clone();
+
     let progress_id = transfer_id.clone();
     let progress_name = file_name.clone();
     let app_handle = p2p.app_handle.clone();
 
-    let cursor = std::io::Cursor::new(raw_bytes);
-    let mut sent_bytes: u64 = 0;
-    let started = Instant::now();
-    let mut last_emit = Instant::now();
-    let reader_stream =
-        tokio_util::io::ReaderStream::with_capacity(cursor, 256 * 1024).inspect(move |res| {
-            if let Ok(bytes) = res {
-                sent_bytes += bytes.len() as u64;
-                if !is_auto_sync
-                    && (last_emit.elapsed() >= Duration::from_millis(120)
-                        || sent_bytes >= total_bytes)
-                {
-                    let elapsed = started.elapsed().as_secs_f64().max(0.05);
-                    let speed_bps = (sent_bytes as f64 / elapsed) as u64;
-                    let percent = if total_bytes > 0 {
-                        (sent_bytes as f32 / total_bytes as f32 * 100.0).min(100.0)
-                    } else {
-                        100.0
-                    };
-                    let _ = app_handle.emit(
-                        "p2p://progress",
-                        TransferProgressPayload {
-                            transfer_id: progress_id.clone(),
-                            file_name: progress_name.clone(),
-                            direction: "outgoing".to_string(),
-                            transferred_bytes: sent_bytes,
-                            total_bytes,
-                            percent,
-                            speed_bps,
-                            status: "transferring".to_string(),
-                        },
-                    );
-                    last_emit = Instant::now();
+    let (chunk_tx, chunk_rx) =
+        tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
+
+    // Pausable & cancellable chunk feeder task for LAN HTTP streaming
+    tauri::async_runtime::spawn(async move {
+        let mut sent_bytes: u64 = 0;
+        let started = Instant::now();
+        let mut last_emit = Instant::now();
+
+        for slice in raw_bytes.chunks(256 * 1024) {
+            loop {
+                let ctrl_now = *stream_ctrl_rx.borrow();
+                match ctrl_now {
+                    TransferControl::Running => break,
+                    TransferControl::Stopped => return,
+                    TransferControl::Paused => {
+                        if !is_auto_sync {
+                            let pct = if total_bytes > 0 {
+                                (sent_bytes as f32 / total_bytes as f32 * 100.0).min(99.5)
+                            } else {
+                                0.0
+                            };
+                            let _ = app_handle.emit(
+                                "p2p://progress",
+                                TransferProgressPayload {
+                                    transfer_id: progress_id.clone(),
+                                    file_name: progress_name.clone(),
+                                    direction: "outgoing".to_string(),
+                                    transferred_bytes: sent_bytes,
+                                    total_bytes,
+                                    percent: pct,
+                                    speed_bps: 0,
+                                    status: "paused".to_string(),
+                                },
+                            );
+                        }
+                        if stream_ctrl_rx.changed().await.is_err() {
+                            return;
+                        }
+                    }
                 }
             }
-        });
 
+            if chunk_tx.send(Ok(bytes::Bytes::copy_from_slice(slice))).await.is_err() {
+                return;
+            }
+            sent_bytes += slice.len() as u64;
+            if !is_auto_sync
+                && (last_emit.elapsed() >= Duration::from_millis(120) || sent_bytes >= total_bytes)
+            {
+                let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                let speed_bps = (sent_bytes as f64 / elapsed) as u64;
+                let percent = if total_bytes > 0 {
+                    (sent_bytes as f32 / total_bytes as f32 * 100.0).min(100.0)
+                } else {
+                    100.0
+                };
+                let _ = app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id: progress_id.clone(),
+                        file_name: progress_name.clone(),
+                        direction: "outgoing".to_string(),
+                        transferred_bytes: sent_bytes,
+                        total_bytes,
+                        percent,
+                        speed_bps,
+                        status: "transferring".to_string(),
+                    },
+                );
+                last_emit = Instant::now();
+            }
+        }
+    });
+
+    let body_stream = tokio_stream::wrappers::ReceiverStream::new(chunk_rx);
     let url = format!("http://{}:{}/api/v1/file", ip, port);
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -1669,43 +1769,52 @@ async fn send_file_to_peer_inner(
         .header("x-file-name", urlencoding::encode(&file_name).as_ref())
         .header("x-file-size", total_bytes.to_string())
         .header("x-file-sha256", file_sha256)
-        .header(
-            "x-auto-clipboard",
-            if is_auto_sync { "1" } else { "0" },
-        )
+        .header("x-auto-clipboard", if is_auto_sync { "1" } else { "0" })
         .header("content-length", total_bytes.to_string())
-        .body(reqwest::Body::wrap_stream(reader_stream));
+        .body(reqwest::Body::wrap_stream(body_stream));
 
+    if let Some(ref bid) = batch_id {
+        req = req.header("x-batch-id", bid);
+    }
     if !pin_to_use.is_empty() {
         req = req.header("x-cineecatch-pin", pin_to_use);
     }
 
+    let started = Instant::now();
     let send_fut = req.send();
-    let resp = tokio::select! {
-        _ = cancel_rx.changed() => {
-            p2p.remove_cancel_token(&transfer_id);
-            let _ = p2p.app_handle.emit(
-                "p2p://progress",
-                TransferProgressPayload {
-                    transfer_id,
-                    file_name,
-                    direction: "outgoing".to_string(),
-                    transferred_bytes: 0,
-                    total_bytes,
-                    percent: 0.0,
-                    speed_bps: 0,
-                    status: "cancelled".to_string(),
-                },
-            );
-            return Err("传输已取消".to_string());
+    tokio::pin!(send_fut);
+
+    let resp = loop {
+        tokio::select! {
+            _ = ctrl_rx.changed() => {
+                if *ctrl_rx.borrow() == TransferControl::Stopped {
+                    p2p.remove_control(&transfer_id);
+                    let _ = p2p.app_handle.emit(
+                        "p2p://progress",
+                        TransferProgressPayload {
+                            transfer_id,
+                            file_name,
+                            direction: "outgoing".to_string(),
+                            transferred_bytes: 0,
+                            total_bytes,
+                            percent: 0.0,
+                            speed_bps: 0,
+                            status: "cancelled".to_string(),
+                        },
+                    );
+                    return Err("传输已停止".to_string());
+                }
+            }
+            r = &mut send_fut => {
+                break r.map_err(|e| {
+                    p2p.remove_control(&transfer_id);
+                    format!("文件传输失败: {}", e)
+                })?;
+            }
         }
-        r = send_fut => r.map_err(|e| {
-            p2p.remove_cancel_token(&transfer_id);
-            format!("文件传输失败: {}", e)
-        })?,
     };
 
-    p2p.remove_cancel_token(&transfer_id);
+    p2p.remove_control(&transfer_id);
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -1729,18 +1838,14 @@ async fn send_file_to_peer_inner(
             },
         );
 
-        p2p.push_history(TransferRecord {
-            id: transfer_id,
-            timestamp: Local::now().format("%H:%M:%S").to_string(),
-            direction: "outgoing".to_string(),
-            peer_name: peer_name.to_string(),
-            kind: "file".to_string(),
-            summary: file_name,
-            text_content: None,
-            image_base64: None,
-            file_path: Some(clean_display_path(&path)),
-            size_bytes: total_bytes,
-        });
+        p2p.push_or_merge_file_history(
+            batch_id,
+            "outgoing",
+            peer_name,
+            &file_name,
+            clean_display_path(&path),
+            total_bytes,
+        );
     }
 
     Ok(())
@@ -1764,6 +1869,15 @@ pub fn p2p_get_status(
 }
 
 #[tauri::command]
+pub fn p2p_set_sync_peers(p2p: tauri::State<'_, Arc<P2pState>>, peer_ids: Vec<String>) {
+    let mut guard = p2p.selected_sync_peers.write();
+    guard.clear();
+    for id in peer_ids {
+        guard.insert(id);
+    }
+}
+
+#[tauri::command]
 pub fn p2p_delete_history_item(
     p2p: tauri::State<'_, Arc<P2pState>>,
     id: String,
@@ -1780,8 +1894,113 @@ pub fn p2p_clear_history(p2p: tauri::State<'_, Arc<P2pState>>) -> Vec<TransferRe
     Vec::new()
 }
 
-/// Force-push whatever content is currently in the OS clipboard (Files / RichText / Text / Image)
-/// and explicitly log it into Transfer History!
+/// Expand dropped files & folders into a flat list of regular file paths
+#[tauri::command]
+pub fn expand_paths_recursive(paths: Vec<String>) -> Vec<String> {
+    fn walk(p: &Path, out: &mut Vec<String>) {
+        if p.is_file() {
+            out.push(clean_display_path(p));
+        } else if p.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(p) {
+                let mut children: Vec<PathBuf> =
+                    entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+                children.sort();
+                for child in children {
+                    walk(&child, out);
+                    if out.len() >= 200 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut result = Vec::new();
+    for raw in paths {
+        walk(Path::new(&raw), &mut result);
+    }
+    result
+}
+
+/// Drop files onto Live Shared Clipboard -> writes to OS clipboard (like Ctrl+C) & updates Live Zone!
+#[tauri::command]
+pub async fn copy_files_to_clipboard(
+    p2p: tauri::State<'_, Arc<P2pState>>,
+    cloud: tauri::State<'_, Arc<crate::cloud_room::CloudRoomState>>,
+    paths: Vec<String>,
+) -> Result<LiveClipboardState, String> {
+    let expanded = expand_paths_recursive(paths);
+    if expanded.is_empty() {
+        return Err("未找到有效文件".to_string());
+    }
+    let path_bufs: Vec<PathBuf> = expanded.iter().map(PathBuf::from).collect();
+    let mut names = Vec::new();
+    let mut total_bytes = 0u64;
+    for p in &path_bufs {
+        if let Ok(m) = std::fs::metadata(p) {
+            total_bytes += m.len();
+        }
+        if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+            names.push(n.to_string());
+        }
+    }
+
+    p2p.suppress_outbound_sync(Duration::from_millis(2600));
+    write_files_clipboard_internal(&p2p.app_handle, &path_bufs)?;
+    p2p.suppress_outbound_sync(Duration::from_millis(2600));
+
+    let dev_name = p2p.profile.read().device_name.clone();
+    let selected_ids: HashSet<String> = p2p.selected_sync_peers.read().clone();
+    let lan_targets: Vec<PeerDevice> = p2p
+        .list_peers()
+        .into_iter()
+        .filter(|p| selected_ids.contains(&p.device_id))
+        .collect();
+    let cloud_targets: Vec<String> = cloud
+        .get_status()
+        .peers
+        .into_iter()
+        .filter(|cp| selected_ids.contains(&cp.device_id))
+        .map(|cp| cp.device_id)
+        .collect();
+
+    let has_targets = !lan_targets.is_empty() || !cloud_targets.is_empty();
+    let next_live = LiveClipboardState {
+        kind: "files".to_string(),
+        source_device: dev_name,
+        sync_state: if has_targets { "auto_synced" } else { "local" }.to_string(),
+        summary: names.join(", "),
+        text_preview: None,
+        html_content: None,
+        image_base64: None,
+        file_names: names.clone(),
+        file_paths: expanded,
+        size_bytes: total_bytes,
+        updated_at: Local::now().format("%H:%M:%S").to_string(),
+    };
+    p2p.update_live_clipboard(next_live.clone());
+
+    if has_targets && p2p.profile.read().auto_sync_clipboard {
+        let det = DetectedClipboard::Files {
+            paths: path_bufs,
+            names,
+            total_bytes,
+            fingerprint: uuid::Uuid::new_v4().to_string(),
+        };
+        let _ = dispatch_detected_clipboard(
+            p2p.inner(),
+            cloud.inner(),
+            &det,
+            &lan_targets,
+            Some(&cloud_targets),
+            true,
+            None,
+        )
+        .await;
+    }
+
+    Ok(next_live)
+}
+
 #[tauri::command]
 pub async fn push_current_clipboard_all(
     p2p: tauri::State<'_, Arc<P2pState>>,
@@ -1808,7 +2027,7 @@ pub async fn push_current_clipboard_all(
         &detected,
         &lan_targets,
         Some(&target_cloud_ids),
-        false, // is_auto_sync = false -> force push MUST record in Transfer History!
+        false,
         pin_code,
     )
     .await?;
@@ -1818,7 +2037,7 @@ pub async fn push_current_clipboard_all(
     p2p.update_live_clipboard(next_live.clone());
 
     if sent == 0 {
-        return Err("请先连接口令房间或选择在线目标设备".to_string());
+        return Err("请先勾选至少一台已连接的在线设备".to_string());
     }
     Ok(next_live)
 }
@@ -1881,6 +2100,8 @@ pub fn p2p_share_to_portal(
                 text_content: Some(t),
                 image_base64: None,
                 file_path: None,
+                file_paths: Vec::new(),
+                batch_id: None,
                 size_bytes: size,
             });
         }
@@ -1905,6 +2126,8 @@ pub fn p2p_share_to_portal(
                 text_content: None,
                 image_base64: Some(data_url),
                 file_path: None,
+                file_paths: Vec::new(),
+                batch_id: None,
                 size_bytes: size,
             });
         }
@@ -1917,6 +2140,7 @@ pub fn p2p_share_to_portal(
                 .and_then(|n| n.to_str())
                 .unwrap_or("file.bin")
                 .to_string();
+            let clean = clean_display_path(&path);
             p2p.push_history(TransferRecord {
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp: Local::now().format("%H:%M:%S").to_string(),
@@ -1926,13 +2150,47 @@ pub fn p2p_share_to_portal(
                 summary: fname,
                 text_content: None,
                 image_base64: None,
-                file_path: Some(clean_display_path(&path)),
+                file_path: Some(clean.clone()),
+                file_paths: vec![clean],
+                batch_id: None,
                 size_bytes: meta.len(),
             });
         }
         other => return Err(format!("Unsupported kind: {}", other)),
     }
     Ok(())
+}
+
+/// List selectable writable save directories on mobile (Documents/CineeCatch + subfolders)
+#[tauri::command]
+pub fn list_mobile_save_dirs(app_handle: AppHandle) -> Vec<String> {
+    let base = app_handle
+        .path()
+        .document_dir()
+        .or_else(|_| app_handle.path().app_data_dir())
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let mut dirs = Vec::new();
+    for preset in [
+        "CineeCatch",
+        "CineeCatch/Photos",
+        "CineeCatch/Docs",
+        "CineeCatch/Downloads",
+    ] {
+        let p = base.join(preset);
+        let _ = std::fs::create_dir_all(&p);
+        dirs.push(p.to_string_lossy().to_string());
+    }
+    if let Ok(entries) = std::fs::read_dir(&base) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                let s = entry.path().to_string_lossy().to_string();
+                if !dirs.contains(&s) {
+                    dirs.push(s);
+                }
+            }
+        }
+    }
+    dirs
 }
 
 #[tauri::command]
@@ -2069,6 +2327,7 @@ pub async fn p2p_send_file(
     peer_name: String,
     file_path: String,
     pin_code: Option<String>,
+    batch_id: Option<String>,
 ) -> Result<(), String> {
     send_file_to_peer_inner(
         p2p.inner(),
@@ -2078,11 +2337,11 @@ pub async fn p2p_send_file(
         &file_path,
         pin_code,
         false,
+        batch_id,
     )
     .await
 }
 
-/// Stage uploaded bytes from mobile Photo Library / Camera / File input into writable sandbox temp dir
 #[tauri::command]
 pub async fn stage_temp_upload_file(
     file_name: String,
@@ -2105,12 +2364,34 @@ pub async fn stage_temp_upload_file(
 }
 
 #[tauri::command]
+pub fn pause_active_transfer(
+    p2p: tauri::State<'_, Arc<P2pState>>,
+    cloud: tauri::State<'_, Arc<crate::cloud_room::CloudRoomState>>,
+    transfer_id: String,
+) -> bool {
+    let a = p2p.set_control(&transfer_id, TransferControl::Paused);
+    let b = cloud.set_control(&transfer_id, TransferControl::Paused);
+    a || b
+}
+
+#[tauri::command]
+pub fn resume_active_transfer(
+    p2p: tauri::State<'_, Arc<P2pState>>,
+    cloud: tauri::State<'_, Arc<crate::cloud_room::CloudRoomState>>,
+    transfer_id: String,
+) -> bool {
+    let a = p2p.set_control(&transfer_id, TransferControl::Running);
+    let b = cloud.set_control(&transfer_id, TransferControl::Running);
+    a || b
+}
+
+#[tauri::command]
 pub fn cancel_active_transfer(
     p2p: tauri::State<'_, Arc<P2pState>>,
     cloud: tauri::State<'_, Arc<crate::cloud_room::CloudRoomState>>,
     transfer_id: String,
 ) -> bool {
-    let a = p2p.trigger_cancel(&transfer_id);
+    let a = p2p.set_control(&transfer_id, TransferControl::Stopped);
     let b = cloud.trigger_cancel(&transfer_id);
     a || b
 }
@@ -2165,7 +2446,14 @@ pub fn open_received_file(file_path: String) -> Result<(), String> {
     }
 }
 
-/// Bulletproof cross-platform "Open Containing Folder & Select File"
+#[tauri::command]
+pub fn open_multiple_files(file_paths: Vec<String>) -> Result<(), String> {
+    for fp in file_paths {
+        let _ = open_received_file(fp);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn open_file_folder(file_path: String) -> Result<(), String> {
     let path = PathBuf::from(&file_path);
@@ -2218,9 +2506,6 @@ pub fn open_file_folder(file_path: String) -> Result<(), String> {
                 .spawn()
                 .map_err(|e| format!("打开目录失败: {}", e))?;
         } else {
-            // CRITICAL FIX: `/select,` MUST remain outside quotes via `raw_arg`!
-            // Passing `/select,"D:\...\file_1.jpg"` via Command::arg previously wrapped the entire flag in quotes
-            // whenever paths contained spaces, causing explorer.exe to fall back to Documents/Downloads!
             std::process::Command::new("explorer.exe")
                 .raw_arg(format!("/select,\"{}\"", clean_abs))
                 .spawn()
@@ -2269,6 +2554,22 @@ pub fn open_file_folder(file_path: String) -> Result<(), String> {
         let _ = clean_abs;
         Err("请在系统「文件 (Files)」App -> CineeCatch 目录中浏览".to_string())
     }
+}
+
+#[tauri::command]
+pub fn open_multiple_folders(file_paths: Vec<String>) -> Result<(), String> {
+    let mut opened_dirs = HashSet::new();
+    for fp in file_paths {
+        let p = PathBuf::from(&fp);
+        let dir_key = p
+            .parent()
+            .map(|d| d.to_string_lossy().to_string())
+            .unwrap_or_else(|| fp.clone());
+        if opened_dirs.insert(dir_key) {
+            let _ = open_file_folder(fp);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
