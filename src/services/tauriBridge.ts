@@ -8,6 +8,7 @@ import type {
   CloudRoomStatus,
   LiveClipboardState,
   LocalDeviceProfile,
+  LogEntry,
   MonitorInfo,
   OcrCapabilities,
   OcrResultPayload,
@@ -99,6 +100,49 @@ export async function startRegionCapture(
 export async function getLatestCaptureSnapshot(): Promise<CapturedScreenPayload | null> {
   if (!isTauriRuntime()) return null;
   return invoke<CapturedScreenPayload | null>("get_latest_capture_snapshot");
+}
+
+export async function overlayReadyShow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("overlay_ready_show");
+}
+
+export async function getAppLogs(): Promise<LogEntry[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<LogEntry[]>("get_app_logs");
+}
+
+export async function clearAppLogs(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("clear_app_logs");
+}
+
+export async function exportAppLogsText(): Promise<string> {
+  if (!isTauriRuntime()) return "";
+  return invoke<string>("export_app_logs_text");
+}
+
+export async function saveLogWithDialog(content: string): Promise<string | null> {
+  const defaultName = formatCineeCatchFilename("Log", "log");
+  if (!isTauriRuntime()) {
+    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = defaultName;
+    a.click();
+    URL.revokeObjectURL(url);
+    return defaultName;
+  }
+  const filePath = await save({
+    defaultPath: defaultName,
+    filters: [
+      { name: "Log File", extensions: ["log", "txt"] },
+    ],
+  });
+  if (!filePath) return null;
+  await writeTextFile(filePath, content);
+  return filePath;
 }
 
 export async function finishRegionCapture(

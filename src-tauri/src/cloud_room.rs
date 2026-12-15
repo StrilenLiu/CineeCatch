@@ -4,6 +4,7 @@ use crate::{
         write_html_clipboard_internal, write_image_clipboard_internal,
         write_text_clipboard_internal, LiveClipboardState,
     },
+    logger::{log_error, log_info, log_warn},
     p2p::{
         clean_display_path, resolve_default_save_dir, sanitize_filename_pub,
         send_file_to_peer_inner, unique_dest_path_pub, P2pState, TransferControl,
@@ -34,10 +35,12 @@ use std::{
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, watch};
 
-// 48 KB raw binary chunks + 8-chunk Sliding-Window ARQ over QoS 0:
-// Eliminates rumqttc QoS 1 inflight head-of-line deadlocks and EMQX burst disconnects!
-const CHUNK_RAW_BYTES: usize = 48 * 1024;
-const ARQ_WINDOW_CHUNKS: usize = 8;
+// 16 KB safe binary pieces + BitTorrent/eMule disk-backed resumable piece-bitmap + AIMD adaptive congestion control:
+// Prevents public MQTT broker burst drops while supporting true breakpoint resume across retries/reconnects!
+const CHUNK_RAW_BYTES: usize = 16 * 1024;
+const INIT_WINDOW_CHUNKS: usize = 4;
+const MIN_WINDOW_CHUNKS: usize = 2;
+const MAX_WINDOW_CHUNKS: usize = 12;
 const MAGIC_JSON_FRAME: u8 = 0xCC;
 const MAGIC_BIN_CHUNK: u8 = 0xCB;
 
@@ -54,6 +57,8 @@ struct CloudPeerEntry {
     pub device_id: String,
     pub device_name: String,
     pub os: String,
+    pub local_ip: Option<String>,
+    pub http_port: Option<u16>,
     pub last_seen: Instant,
 }
 
@@ -76,6 +81,10 @@ enum RoomEnvelope {
         sender_name: String,
         os: String,
         reply_needed: bool,
+        #[serde(default)]
+        local_ip: Option<String>,
+        #[serde(default)]
+        http_port: Option<u16>,
     },
     #[serde(rename = "leave")]
     Leave { sender_id: String },
@@ -133,6 +142,8 @@ enum RoomEnvelope {
         complete: bool,
         #[serde(default)]
         missing_chunks: Vec<u32>,
+        #[serde(default)]
+        have_chunks: Vec<u32>,
     },
     #[serde(rename = "chunk_cancel")]
     ChunkCancel {
@@ -145,6 +156,7 @@ enum RoomEnvelope {
 struct ChunkStatusSignal {
     complete: bool,
     missing_chunks: Vec<u32>,
+    have_chunks: Vec<u32>,
 }
 
 struct IncomingAssembly {
@@ -190,6 +202,80 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     hex::encode(h.finalize())
+}
+
+/// Deterministic BitTorrent/eMule-style transfer fingerprint UUID so retries & reconnects
+/// resume the exact same `.part` piece-bitmap on disk instead of starting from 0%!
+fn deterministic_transfer_uuid(
+    sender_id: &str,
+    file_name: &str,
+    total_bytes: u64,
+    payload_sha256: &str,
+) -> uuid::Uuid {
+    let mut h = Sha256::new();
+    h.update(b"cineecatch-resume-v6:");
+    h.update(sender_id.as_bytes());
+    h.update(b":");
+    h.update(file_name.as_bytes());
+    h.update(b":");
+    h.update(total_bytes.to_le_bytes());
+    h.update(b":");
+    h.update(payload_sha256.as_bytes());
+    let digest = h.finalize();
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    uuid::Uuid::from_bytes(b)
+}
+
+fn resume_cache_dir(state: &CloudRoomState) -> PathBuf {
+    let save_dir = state.p2p_state.profile.read().save_dir.clone();
+    let base = if !save_dir.is_empty() {
+        PathBuf::from(&save_dir)
+    } else {
+        resolve_default_save_dir(&state.app_handle)
+    };
+    base.join(".cineecatch_resume")
+}
+
+fn load_resume_pieces_from_disk(
+    state: &CloudRoomState,
+    transfer_id: &str,
+    total_chunks: u32,
+) -> HashMap<u32, Vec<u8>> {
+    let mut out = HashMap::new();
+    let dir = resume_cache_dir(state).join(transfer_id);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                if let Ok(idx) = stem.parse::<u32>() {
+                    if idx < total_chunks {
+                        if let Ok(bytes) = std::fs::read(&p) {
+                            out.insert(idx, bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn persist_resume_piece_to_disk(
+    state: &CloudRoomState,
+    transfer_id: &str,
+    chunk_index: u32,
+    data: &[u8],
+) {
+    let dir = resume_cache_dir(state).join(transfer_id);
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join(format!("{}.piece", chunk_index)), data);
+    }
+}
+
+fn cleanup_resume_pieces_on_disk(state: &CloudRoomState, transfer_id: &str) {
+    let dir = resume_cache_dir(state).join(transfer_id);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn derive_topic_and_key(passphrase: &str) -> (String, [u8; 32]) {
@@ -538,15 +624,27 @@ impl CloudRoomState {
                             continue;
                         }
                         first = false;
-                        let (my_id, my_name, my_os) = {
+                        let (my_id, my_name, my_os, my_ip, my_port) = {
                             let p = hb_state.p2p_state.profile.read();
-                            (p.device_id.clone(), p.device_name.clone(), p.os.clone())
+                            (
+                                p.device_id.clone(),
+                                p.device_name.clone(),
+                                p.os.clone(),
+                                p.local_ip.clone(),
+                                p.http_port,
+                            )
                         };
                         let env = RoomEnvelope::Presence {
                             sender_id: my_id,
                             sender_name: my_name,
                             os: my_os,
                             reply_needed: true,
+                            local_ip: if my_ip.is_empty() || my_ip == "127.0.0.1" {
+                                None
+                            } else {
+                                Some(my_ip)
+                            },
+                            http_port: Some(my_port),
                         };
                         if let Ok(pkt) = encrypt_envelope(&cipher_key, &env) {
                             let _ = hb_client.publish(&hb_topic, QoS::AtMostOnce, false, pkt).await;
@@ -573,9 +671,15 @@ impl CloudRoomState {
                                 *loop_state.last_error.write() = None;
                                 let _ = loop_client.subscribe(&loop_topic, QoS::AtMostOnce).await;
 
-                                let (my_id, my_name, my_os) = {
+                                let (my_id, my_name, my_os, my_ip, my_port) = {
                                     let p = loop_state.p2p_state.profile.read();
-                                    (p.device_id.clone(), p.device_name.clone(), p.os.clone())
+                                    (
+                                        p.device_id.clone(),
+                                        p.device_name.clone(),
+                                        p.os.clone(),
+                                        p.local_ip.clone(),
+                                        p.http_port,
+                                    )
                                 };
                                 if let Ok(pkt) = encrypt_envelope(
                                     &cipher_key,
@@ -584,6 +688,12 @@ impl CloudRoomState {
                                         sender_name: my_name,
                                         os: my_os,
                                         reply_needed: true,
+                                        local_ip: if my_ip.is_empty() || my_ip == "127.0.0.1" {
+                                            None
+                                        } else {
+                                            Some(my_ip)
+                                        },
+                                        http_port: Some(my_port),
                                     },
                                 ) {
                                     let _ = loop_client.publish(&loop_topic, QoS::AtMostOnce, false, pkt).await;
@@ -618,6 +728,7 @@ impl CloudRoomState {
                             }
                             Ok(_) => {}
                             Err(err) => {
+                                log_warn("cloud_room", format!("MQTT disconnected, reconnecting: {}", err));
                                 *loop_state.connected.write() = false;
                                 *loop_state.connecting.write() = true;
                                 *loop_state.last_error.write() = Some(format!("Reconnecting: {}", err));
@@ -748,14 +859,54 @@ impl CloudRoomState {
         is_auto_sync: bool,
         batch_id: Option<String>,
     ) -> Result<(), String> {
-        // Auto-upgrade to direct LAN HTTP (full gigabit speed!) if target device is also on LAN!
+        // Auto-upgrade to direct LAN HTTP (full gigabit speed!) if target device is reachable on LAN!
         if let Some(ref tid) = target_id {
-            if let Some(lan_peer) = self.p2p_state.find_lan_peer_by_id(tid) {
+            // 1. Check discovered LAN peers
+            let mut candidate: Option<(String, u16, String)> = self
+                .p2p_state
+                .find_lan_peer_by_id(tid)
+                .map(|p| (p.ip, p.http_port, p.device_name));
+
+            // 2. Also probe the peer's LAN IP advertised in Cloud Presence (works even when UDP broadcast is blocked!)
+            if candidate.is_none() {
+                let advertised = {
+                    let peers = self.peers.read();
+                    peers.get(tid).and_then(|cp| {
+                        cp.local_ip
+                            .clone()
+                            .zip(cp.http_port)
+                            .map(|(ip, port)| (ip, port, cp.device_name.clone()))
+                    })
+                };
+                if let Some((ip, port, name)) = advertised {
+                    if let Ok(probe_client) = reqwest::Client::builder()
+                        .no_proxy()
+                        .timeout(Duration::from_millis(450))
+                        .build()
+                    {
+                        let url = format!("http://{}:{}/api/v1/info", ip, port);
+                        if let Ok(resp) = probe_client.get(&url).send().await {
+                            if resp.status().is_success() {
+                                log_info(
+                                    "transfer",
+                                    format!(
+                                        "Direct LAN HTTP upgrade via Presence IP {}:{} for {}",
+                                        ip, port, name
+                                    ),
+                                );
+                                candidate = Some((ip, port, name));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((ip, port, name)) = candidate {
                 if send_file_to_peer_inner(
                     &self.p2p_state,
-                    &lan_peer.ip,
-                    lan_peer.http_port,
-                    &lan_peer.device_name,
+                    &ip,
+                    port,
+                    &name,
                     &file_path,
                     None,
                     is_auto_sync,
@@ -831,8 +982,21 @@ impl CloudRoomState {
         };
         let sender_uuid =
             uuid::Uuid::parse_str(&my_id).unwrap_or_else(|_| uuid::Uuid::new_v4());
-        let transfer_uuid = uuid::Uuid::new_v4();
+        // Deterministic BitTorrent/eMule transfer ID so retries/reconnects resume existing disk pieces!
+        let transfer_uuid =
+            deterministic_transfer_uuid(&my_id, &file_name, total_bytes, &payload_sha256);
         let transfer_id = transfer_uuid.to_string();
+
+        log_info(
+            "transfer",
+            format!(
+                "Starting cloud E2EE resumable transfer '{}' ({} bytes, {} pieces of 16KB, id={})",
+                file_name,
+                total_bytes,
+                if raw_bytes.is_empty() { 1 } else { raw_bytes.len().div_ceil(CHUNK_RAW_BYTES) },
+                &transfer_id[..8]
+            ),
+        );
 
         let (ctrl_tx, mut ctrl_rx) = watch::channel(TransferControl::Running);
         self.active_controls
@@ -890,16 +1054,68 @@ impl CloudRoomState {
         let _ = client.publish(&topic, QoS::AtMostOnce, false, start_pkt.clone()).await;
 
         let has_online_peers = !self.peers.read().is_empty();
-        let mut sent_bytes: u64 = 0;
+        // BitTorrent/eMule Breakpoint Resume: wait briefly after ChunkStart for receiver's cached piece bitfield!
+        let mut already_acked: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        if has_online_peers && total_chunks > 1 {
+            if let Ok(Some(sig)) =
+                tokio::time::timeout(Duration::from_millis(450), ack_rx.recv()).await
+            {
+                if sig.complete {
+                    already_acked.extend(0..total_chunks);
+                } else {
+                    for idx in sig.have_chunks {
+                        already_acked.insert(idx);
+                    }
+                }
+                if !already_acked.is_empty() {
+                    log_info(
+                        "transfer",
+                        format!(
+                            "Breakpoint resume hit for '{}': receiver already has {}/{} pieces on disk!",
+                            file_name,
+                            already_acked.len(),
+                            total_chunks
+                        ),
+                    );
+                }
+            }
+        }
 
-        // 2. Sliding-Window ARQ over QoS 0 (48KB × 8 chunks per window — zero head-of-line deadlock!)
-        let mut win_start = 0usize;
+        let mut sent_bytes: u64 = already_acked
+            .iter()
+            .filter_map(|i| chunks.get(*i as usize).map(|s| s.len() as u64))
+            .sum();
+
+        // 2. Adaptive AIMD Sliding-Window ARQ over 16KB pieces (BitTorrent uTP / TCP Reno style!)
+        // Starts conservatively (4 pieces @ 45ms) so public EMQX never drops bursts, then ramps up smoothly!
+        let mut window_size: usize = INIT_WINDOW_CHUNKS;
+        let mut pace_ms: u64 = 45;
+        let mut win_start: usize = 0;
+
         while win_start < chunks.len() {
-            let win_end = (win_start + ARQ_WINDOW_CHUNKS).min(chunks.len());
+            let win_end = (win_start + window_size).min(chunks.len());
             let is_final_win = win_end == chunks.len();
 
+            // Wait up to 6s if MQTT is momentarily reconnecting mid-transfer
+            if !*self.connected.read() {
+                log_warn("transfer", "MQTT reconnecting mid-transfer, waiting for link recovery...");
+                for _ in 0..24 {
+                    if *self.connected.read() {
+                        break;
+                    }
+                    if *ctrl_rx.borrow() == TransferControl::Stopped {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+
+            let mut window_sent_any = false;
             for idx in win_start..win_end {
-                // Honor Pause / Stop cleanly before every single chunk!
+                if already_acked.contains(&(idx as u32)) {
+                    continue;
+                }
+                // Honor Pause / Stop cleanly before every single piece!
                 loop {
                     let ctrl_now = *ctrl_rx.borrow();
                     match ctrl_now {
@@ -935,6 +1151,7 @@ impl CloudRoomState {
                     slice,
                 )?;
                 let _ = client.publish(&topic, QoS::AtMostOnce, false, pkt).await;
+                window_sent_any = true;
                 sent_bytes = (sent_bytes + slice.len() as u64).min(total_bytes);
 
                 let elapsed = started.elapsed().as_secs_f64().max(0.05);
@@ -945,7 +1162,12 @@ impl CloudRoomState {
                     99.0
                 };
                 emit_prog(sent_bytes, percent, speed_bps, "transferring");
-                tokio::time::sleep(Duration::from_millis(8)).await;
+                tokio::time::sleep(Duration::from_millis(pace_ms)).await;
+            }
+
+            if !window_sent_any && !is_final_win {
+                win_start = win_end;
+                continue;
             }
 
             // Window Sync & Selective Repeat ARQ Verification
@@ -966,9 +1188,10 @@ impl CloudRoomState {
 
             if has_online_peers {
                 let mut window_acked = false;
+                let mut had_loss_in_window = false;
                 let mut stall_rounds = 0u32;
 
-                for _round in 0..8 {
+                for _round in 0..10 {
                     // Check Pause / Stop while waiting for window ACK
                     loop {
                         let ctrl_now = *ctrl_rx.borrow();
@@ -1000,15 +1223,30 @@ impl CloudRoomState {
                         _ = ctrl_rx.changed() => {
                             continue;
                         }
-                        msg = tokio::time::timeout(Duration::from_millis(2400), ack_rx.recv()) => {
+                        msg = tokio::time::timeout(Duration::from_millis(2800), ack_rx.recv()) => {
                             match msg {
                                 Ok(Some(sig)) if sig.complete => {
+                                    for i in win_start..win_end {
+                                        already_acked.insert(i as u32);
+                                    }
                                     window_acked = true;
                                     break;
                                 }
                                 Ok(Some(sig)) => {
                                     stall_rounds = 0;
-                                    // Retransmit ONLY missing chunks requested by receiver!
+                                    had_loss_in_window = true;
+                                    // AIMD backoff on packet loss
+                                    window_size = (window_size / 2).max(MIN_WINDOW_CHUNKS);
+                                    pace_ms = (pace_ms + 25).min(120);
+                                    log_warn(
+                                        "transfer",
+                                        format!(
+                                            "Window NACK: retransmitting {} missing pieces (win={}, pace={}ms)",
+                                            sig.missing_chunks.len(),
+                                            window_size,
+                                            pace_ms
+                                        ),
+                                    );
                                     for miss_idx in sig.missing_chunks {
                                         if let Some(slice) = chunks.get(miss_idx as usize) {
                                             if let Ok(rpkt) = encrypt_binary_chunk(
@@ -1019,7 +1257,7 @@ impl CloudRoomState {
                                                 slice,
                                             ) {
                                                 let _ = client.publish(&topic, QoS::AtMostOnce, false, rpkt).await;
-                                                tokio::time::sleep(Duration::from_millis(8)).await;
+                                                tokio::time::sleep(Duration::from_millis(pace_ms)).await;
                                             }
                                         }
                                     }
@@ -1027,6 +1265,9 @@ impl CloudRoomState {
                                 }
                                 _ => {
                                     stall_rounds += 1;
+                                    had_loss_in_window = true;
+                                    window_size = (window_size / 2).max(MIN_WINDOW_CHUNKS);
+                                    pace_ms = (pace_ms + 20).min(120);
                                     if stall_rounds >= 2 {
                                         let pct = if total_bytes > 0 {
                                             (sent_bytes as f32 / total_bytes as f32 * 100.0).min(99.0)
@@ -1035,10 +1276,16 @@ impl CloudRoomState {
                                         };
                                         emit_prog(sent_bytes, pct, 0, "stalled");
                                     }
+                                    log_warn(
+                                        "transfer",
+                                        format!(
+                                            "WindowSync timeout round {} at piece {}/{} (win={}, pace={}ms)",
+                                            stall_rounds, win_end, total_chunks, window_size, pace_ms
+                                        ),
+                                    );
                                     // Re-send ChunkStart + WindowSync in case broker reconnected mid-window
-                                    if win_start == 0 {
-                                        let _ = client.publish(&topic, QoS::AtMostOnce, false, start_pkt.clone()).await;
-                                    }
+                                    let _ = client.publish(&topic, QoS::AtMostOnce, false, start_pkt.clone()).await;
+                                    tokio::time::sleep(Duration::from_millis(60)).await;
                                     let _ = client.publish(&topic, QoS::AtMostOnce, false, sync_pkt.clone()).await;
                                 }
                             }
@@ -1050,12 +1297,34 @@ impl CloudRoomState {
                     self.active_controls.write().remove(&transfer_id);
                     self.ack_waiters.write().remove(&transfer_id);
                     emit_prog(sent_bytes, 0.0, 0, "error");
-                    return Err("传输超时无响应（对方可能离线或网络中断），请点击重试或重传一次".to_string());
+                    log_error(
+                        "transfer",
+                        format!(
+                            "Transfer '{}' timed out at {}/{} pieces (cached on receiver for resume)",
+                            file_name, win_end, total_chunks
+                        ),
+                    );
+                    return Err("传输超时无响应（已保存断点进度，点击重试可从断点续传）".to_string());
+                }
+
+                // AIMD additive increase on clean window!
+                if !had_loss_in_window {
+                    window_size = (window_size + 2).min(MAX_WINDOW_CHUNKS);
+                    pace_ms = pace_ms.saturating_sub(6).max(15);
                 }
             }
 
             win_start = win_end;
         }
+
+        log_info(
+            "transfer",
+            format!(
+                "Transfer '{}' completed & SHA-256 verified in {:.2}s",
+                file_name,
+                started.elapsed().as_secs_f64()
+            ),
+        );
 
         self.active_controls.write().remove(&transfer_id);
         self.ack_waiters.write().remove(&transfer_id);
@@ -1124,6 +1393,7 @@ async fn try_finalize_assembly_if_complete(
                     target_sender_id: asm.sender_id.clone(),
                     complete: false,
                     missing_chunks: missing.into_iter().take(64).collect(),
+                    have_chunks: Vec::new(),
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &nack) {
                     let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
@@ -1158,6 +1428,7 @@ async fn try_finalize_assembly_if_complete(
                 target_sender_id: sender_id,
                 complete: false,
                 missing_chunks: all_missing,
+                have_chunks: Vec::new(),
             };
             if let Ok(pkt) = encrypt_envelope(cipher_key, &nack) {
                 let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
@@ -1166,11 +1437,15 @@ async fn try_finalize_assembly_if_complete(
         }
     }
 
+    // Clean up disk breakpoint cache once SHA-256 verified!
+    cleanup_resume_pieces_on_disk(state, transfer_id);
+
     let ack = RoomEnvelope::ChunkStatus {
         transfer_id: transfer_id.to_string(),
         target_sender_id: asm.sender_id.clone(),
         complete: true,
         missing_chunks: Vec::new(),
+        have_chunks: Vec::new(),
     };
     if let Ok(pkt) = encrypt_envelope(cipher_key, &ack) {
         let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
@@ -1336,6 +1611,10 @@ async fn handle_binary_chunk(
         if !asm.received_chunks.contains_key(&chunk_index) {
             asm.received_bytes += data.len() as u64;
             asm.received_chunks.insert(chunk_index, data.to_vec());
+            // Persist piece to disk for true BitTorrent/迅雷 breakpoint resume!
+            if asm.kind == "file" {
+                persist_resume_piece_to_disk(state, &transfer_uuid, chunk_index, data);
+            }
 
             if !asm.is_auto_sync {
                 let elapsed = asm.started_at.elapsed().as_secs_f64().max(0.05);
@@ -1403,6 +1682,8 @@ async fn handle_decrypted_envelope(
             sender_name,
             os,
             reply_needed,
+            local_ip,
+            http_port,
         } => {
             if sender_id == my_id {
                 return;
@@ -1416,6 +1697,8 @@ async fn handle_decrypted_envelope(
                         device_id: sender_id,
                         device_name: sender_name,
                         os,
+                        local_ip,
+                        http_port,
                         last_seen: Instant::now(),
                     },
                 );
@@ -1423,11 +1706,21 @@ async fn handle_decrypted_envelope(
             };
 
             if reply_needed {
+                let (my_ip, my_port) = {
+                    let p = state.p2p_state.profile.read();
+                    (p.local_ip.clone(), p.http_port)
+                };
                 let reply = RoomEnvelope::Presence {
                     sender_id: my_id,
                     sender_name: my_name,
                     os: my_os,
                     reply_needed: false,
+                    local_ip: if my_ip.is_empty() || my_ip == "127.0.0.1" {
+                        None
+                    } else {
+                        Some(my_ip)
+                    },
+                    http_port: Some(my_port),
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &reply) {
                     let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
@@ -1537,27 +1830,49 @@ async fn handle_decrypted_envelope(
                     return;
                 }
             }
-            if assemblies.contains_key(&transfer_id) {
-                return;
+            // Load any previously cached pieces from disk for true BitTorrent/eMule breakpoint resume!
+            let existing_chunks = if let Some(existing) = assemblies.get(&transfer_id) {
+                existing.received_chunks.keys().copied().collect::<Vec<u32>>()
+            } else {
+                let disk_pieces = if kind == "file" {
+                    load_resume_pieces_from_disk(state, &transfer_id, total_chunks)
+                } else {
+                    HashMap::new()
+                };
+                let disk_bytes: u64 = disk_pieces.values().map(|v| v.len() as u64).sum();
+                let have_list: Vec<u32> = disk_pieces.keys().copied().collect();
+                assemblies.insert(
+                    transfer_id.clone(),
+                    IncomingAssembly {
+                        sender_id: sender_id.clone(),
+                        sender_name,
+                        kind,
+                        file_name: file_name.clone(),
+                        total_bytes,
+                        total_chunks,
+                        expected_sha256: sha256,
+                        is_auto_sync,
+                        batch_id,
+                        end_signaled: false,
+                        received_chunks: disk_pieces,
+                        received_bytes: disk_bytes,
+                        started_at: Instant::now(),
+                    },
+                );
+                have_list
+            };
+            if !existing_chunks.is_empty() {
+                let resume_ack = RoomEnvelope::ChunkStatus {
+                    transfer_id: transfer_id.clone(),
+                    target_sender_id: sender_id,
+                    complete: existing_chunks.len() == total_chunks as usize,
+                    missing_chunks: Vec::new(),
+                    have_chunks: existing_chunks,
+                };
+                if let Ok(pkt) = encrypt_envelope(cipher_key, &resume_ack) {
+                    let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
+                }
             }
-            assemblies.insert(
-                transfer_id.clone(),
-                IncomingAssembly {
-                    sender_id,
-                    sender_name,
-                    kind,
-                    file_name: file_name.clone(),
-                    total_bytes,
-                    total_chunks,
-                    expected_sha256: sha256,
-                    is_auto_sync,
-                    batch_id,
-                    end_signaled: false,
-                    received_chunks: HashMap::new(),
-                    received_bytes: 0,
-                    started_at: Instant::now(),
-                },
-            );
             if !is_auto_sync {
                 let _ = state.app_handle.emit(
                     "p2p://progress",
@@ -1618,6 +1933,7 @@ async fn handle_decrypted_envelope(
                     target_sender_id: asm.sender_id.clone(),
                     complete: missing.is_empty(),
                     missing_chunks: missing,
+                    have_chunks: Vec::new(),
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &resp) {
                     let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
@@ -1686,6 +2002,7 @@ async fn handle_decrypted_envelope(
             target_sender_id,
             complete,
             missing_chunks,
+            have_chunks,
         } => {
             if target_sender_id != my_id {
                 return;
@@ -1694,6 +2011,7 @@ async fn handle_decrypted_envelope(
                 let _ = tx.send(ChunkStatusSignal {
                     complete,
                     missing_chunks,
+                    have_chunks,
                 });
             }
         }

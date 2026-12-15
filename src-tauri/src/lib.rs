@@ -1,5 +1,6 @@
 pub mod capture;
 pub mod cloud_room;
+pub mod logger;
 pub mod ocr;
 pub mod p2p;
 pub mod settings;
@@ -113,6 +114,7 @@ pub fn run() {
             capture::capture_fullscreen,
             capture::start_region_capture,
             capture::get_latest_capture_snapshot,
+            capture::overlay_ready_show,
             capture::finish_region_capture,
             capture::copy_image_to_clipboard,
             capture::read_image_from_clipboard,
@@ -151,6 +153,9 @@ pub fn run() {
             cloud_room::cloud_send_file,
             settings::get_app_settings,
             settings::save_app_settings,
+            logger::get_app_logs,
+            logger::clear_app_logs,
+            logger::export_app_logs_text,
         ])
         .build(tauri::generate_context!())
         .expect("error while building CineeCatch application");
@@ -239,7 +244,7 @@ fn setup_desktop_features(
     if let Some(default_icon) = app.default_window_icon().cloned() {
         let _tray = TrayIconBuilder::new()
             .icon(default_icon)
-            .tooltip("CineeCatch v0.5.0")
+            .tooltip("CineeCatch v0.6.0")
             .menu(&menu)
             .on_menu_event(move |app_handle, event| match event.id.as_ref() {
                 "capture" => {

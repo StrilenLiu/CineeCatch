@@ -20,12 +20,24 @@ pub struct MonitorInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub label: String,
+    pub kind: String, // "element" | "titlebar" | "window" | "taskbar" | "screen"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapturedScreenPayload {
     pub image_base64: String,
     pub width: u32,
     pub height: u32,
     pub scale_factor: f32,
     pub monitor_name: String,
+    #[serde(default)]
+    pub snap_rects: Vec<SnapRect>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -669,6 +681,221 @@ pub fn list_monitors(app: AppHandle) -> Result<Vec<MonitorInfo>, String> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn collect_snap_rects(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<SnapRect> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, EnumWindows, GetClassNameW, GetTitleBarInfo, GetWindowRect,
+        GetWindowTextW, IsIconic, IsWindowVisible, TITLEBARINFO,
+    };
+
+    struct CollectCtx {
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: i32,
+        mon_h: i32,
+        rects: Vec<SnapRect>,
+        win_count: usize,
+    }
+
+    unsafe fn clamp_rect(
+        r: RECT,
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: i32,
+        mon_h: i32,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let x1 = (r.left - mon_x).max(0).min(mon_w);
+        let y1 = (r.top - mon_y).max(0).min(mon_h);
+        let x2 = (r.right - mon_x).max(0).min(mon_w);
+        let y2 = (r.bottom - mon_y).max(0).min(mon_h);
+        let w = x2 - x1;
+        let h = y2 - y1;
+        if w >= 12 && h >= 12 {
+            Some((x1 as f32, y1 as f32, w as f32, h as f32))
+        } else {
+            None
+        }
+    }
+
+    unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut CollectCtx);
+        if ctx.rects.len() >= 180 {
+            return BOOL(0);
+        }
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_ok() {
+            if let Some((x, y, w, h)) = clamp_rect(r, ctx.mon_x, ctx.mon_y, ctx.mon_w, ctx.mon_h) {
+                if w < ctx.mon_w as f32 * 0.98 || h < ctx.mon_h as f32 * 0.98 {
+                    let mut cls = [0u16; 64];
+                    let clen = GetClassNameW(hwnd, &mut cls);
+                    let cls_name = String::from_utf16_lossy(&cls[..clen as usize]);
+                    ctx.rects.push(SnapRect {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        label: if cls_name.is_empty() {
+                            "UI Element".to_string()
+                        } else {
+                            cls_name
+                        },
+                        kind: "element".to_string(),
+                    });
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe extern "system" fn enum_top_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut CollectCtx);
+        if ctx.win_count >= 28 || ctx.rects.len() >= 180 {
+            return BOOL(0);
+        }
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        // Skip UWP/DWM cloaked (hidden virtual desktop) windows
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return BOOL(1);
+        }
+
+        let mut r = RECT::default();
+        let got_dwm = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !got_dwm && GetWindowRect(hwnd, &mut r).is_err() {
+            return BOOL(1);
+        }
+
+        let Some((x, y, w, h)) = clamp_rect(r, ctx.mon_x, ctx.mon_y, ctx.mon_w, ctx.mon_h) else {
+            return BOOL(1);
+        };
+
+        let mut title_buf = [0u16; 128];
+        let tlen = GetWindowTextW(hwnd, &mut title_buf);
+        let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
+
+        let mut cls_buf = [0u16; 64];
+        let clen = GetClassNameW(hwnd, &mut cls_buf);
+        let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
+
+        if title == "CineeCatch Capture" {
+            return BOOL(1);
+        }
+
+        let kind = if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
+            "taskbar"
+        } else {
+            "window"
+        };
+
+        let label = if !title.trim().is_empty() {
+            title.trim().to_string()
+        } else if kind == "taskbar" {
+            "Taskbar / 任务栏".to_string()
+        } else {
+            cls
+        };
+
+        ctx.win_count += 1;
+        ctx.rects.push(SnapRect {
+            x,
+            y,
+            width: w,
+            height: h,
+            label: label.clone(),
+            kind: kind.to_string(),
+        });
+
+        // Add Titlebar rect for normal windows
+        if kind == "window" && h > 72.0 {
+            let mut tbi = TITLEBARINFO {
+                cbSize: std::mem::size_of::<TITLEBARINFO>() as u32,
+                ..Default::default()
+            };
+            if GetTitleBarInfo(hwnd, &mut tbi).is_ok() {
+                if let Some((tx, ty, tw, th)) =
+                    clamp_rect(tbi.rcTitleBar, ctx.mon_x, ctx.mon_y, ctx.mon_w, ctx.mon_h)
+                {
+                    if th >= 16.0 && th <= 80.0 {
+                        ctx.rects.push(SnapRect {
+                            x: tx,
+                            y: ty,
+                            width: tw,
+                            height: th,
+                            label: format!("{} · Titlebar", label),
+                            kind: "titlebar".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Enumerate child controls/panels for top 8 foreground windows
+        if ctx.win_count <= 8 {
+            let _ = EnumChildWindows(hwnd, Some(enum_child_proc), LPARAM(lparam.0));
+        }
+
+        BOOL(1)
+    }
+
+    let mut ctx = CollectCtx {
+        mon_x,
+        mon_y,
+        mon_w: mon_w as i32,
+        mon_h: mon_h as i32,
+        rects: Vec::new(),
+        win_count: 0,
+    };
+
+    unsafe {
+        let _ = EnumWindows(Some(enum_top_proc), LPARAM(&mut ctx as *mut CollectCtx as isize));
+    }
+
+    // Always include full monitor screen as fallback snap target
+    ctx.rects.push(SnapRect {
+        x: 0.0,
+        y: 0.0,
+        width: mon_w as f32,
+        height: mon_h as f32,
+        label: "Full Screen / 整屏".to_string(),
+        kind: "screen".to_string(),
+    });
+
+    ctx.rects
+}
+
+#[cfg(not(target_os = "windows"))]
+fn collect_snap_rects(_mon_x: i32, _mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<SnapRect> {
+    vec![SnapRect {
+        x: 0.0,
+        y: 0.0,
+        width: mon_w as f32,
+        height: mon_h as f32,
+        label: "Full Screen / 整屏".to_string(),
+        kind: "screen".to_string(),
+    }]
+}
+
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn capture_monitor_snapshot(_app: &AppHandle, monitor_id: Option<u32>) -> Result<CapturedScreenPayload, String> {
     let monitors = xcap::Monitor::all().map_err(|e| format!("获取屏幕列表失败: {}", e))?;
@@ -689,12 +916,15 @@ fn capture_monitor_snapshot(_app: &AppHandle, monitor_id: Option<u32>) -> Result
             .unwrap_or(&monitors[0])
     };
 
+    let mon_x = target.x().unwrap_or(0);
+    let mon_y = target.y().unwrap_or(0);
     let xcap_img = target
         .capture_image()
         .map_err(|e| format!("屏幕画面捕获失败: {}", e))?;
 
     let w = xcap_img.width();
     let h = xcap_img.height();
+    let snap_rects = collect_snap_rects(mon_x, mon_y, w, h);
     let raw = xcap_img.into_raw();
     let rgba =
         RgbaImage::from_raw(w, h, raw).ok_or_else(|| "转换屏幕像素缓冲区失败".to_string())?;
@@ -706,6 +936,7 @@ fn capture_monitor_snapshot(_app: &AppHandle, monitor_id: Option<u32>) -> Result
         height: h,
         scale_factor: target.scale_factor().unwrap_or(1.0),
         monitor_name: target.name().unwrap_or_else(|_| "Display".to_string()),
+        snap_rects,
     })
 }
 
@@ -746,12 +977,14 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<u32>) -> Result<
         .unwrap_or(2.0);
 
     let data_url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
+    let snap_rects = collect_snap_rects(0, 0, w, h);
     Ok(CapturedScreenPayload {
         image_base64: data_url,
         width: w,
         height: h,
         scale_factor,
         monitor_name: format!("Display {}", display_idx),
+        snap_rects,
     })
 }
 
@@ -835,7 +1068,8 @@ pub async fn trigger_region_capture_flow(
         *cap_state.latest_snapshot.write() = Some(snapshot);
         *cap_state.restore_main_on_close.write() = restore_main;
 
-        let overlay = tauri::WebviewWindowBuilder::new(
+        // Build hidden first so the frozen screenshot paints completely BEFORE showing (ZERO black flash!)
+        let _overlay = tauri::WebviewWindowBuilder::new(
             &app,
             "capture-overlay",
             tauri::WebviewUrl::App("index.html?window=capture".into()),
@@ -846,12 +1080,23 @@ pub async fn trigger_region_capture_flow(
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
+        .visible(false)
         .focused(true)
         .build()
         .map_err(|e| format!("创建全屏框选窗口失败: {}", e))?;
 
-        let _ = overlay.show();
-        let _ = overlay.set_focus();
+        // Fallback safety show in case frontend paint signal is delayed > 900ms
+        let fallback_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            if let Some(w) = fallback_app.get_webview_window("capture-overlay") {
+                if !w.is_visible().unwrap_or(true) {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+        });
+
         Ok(())
     }
 
@@ -877,6 +1122,17 @@ pub fn get_latest_capture_snapshot(
     cap_state: tauri::State<'_, Arc<CaptureState>>,
 ) -> Option<CapturedScreenPayload> {
     cap_state.latest_snapshot.read().clone()
+}
+
+#[tauri::command]
+pub fn overlay_ready_show(app: AppHandle) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(overlay) = app.get_webview_window("capture-overlay") {
+        let _ = overlay.show();
+        let _ = overlay.set_focus();
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = app;
 }
 
 #[tauri::command]

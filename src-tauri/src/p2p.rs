@@ -1921,18 +1921,125 @@ pub fn expand_paths_recursive(paths: Vec<String>) -> Vec<String> {
     result
 }
 
-/// Drop files onto Live Shared Clipboard -> writes to OS clipboard (like Ctrl+C) & updates Live Zone!
+/// Drop files onto Live Shared Clipboard:
+/// - If a single image file (.png/.jpg/.jpeg/.webp/.bmp/.gif) is dropped -> automatically decodes
+///   the image pixels into the OS clipboard bitmap (Ctrl+V ready!), previews it in Live Clipboard,
+///   and syncs the image bitmap to checked peers!
+/// - Otherwise -> writes file list to OS clipboard (CF_HDROP) & syncs to checked peers!
 #[tauri::command]
 pub async fn copy_files_to_clipboard(
     p2p: tauri::State<'_, Arc<P2pState>>,
     cloud: tauri::State<'_, Arc<crate::cloud_room::CloudRoomState>>,
-    paths: Vec<String>,
+    file_paths: Vec<String>,
 ) -> Result<LiveClipboardState, String> {
-    let expanded = expand_paths_recursive(paths);
+    let expanded = expand_paths_recursive(file_paths);
     if expanded.is_empty() {
         return Err("未找到有效文件".to_string());
     }
     let path_bufs: Vec<PathBuf> = expanded.iter().map(PathBuf::from).collect();
+    let dev_name = p2p.profile.read().device_name.clone();
+    let selected_ids: HashSet<String> = p2p.selected_sync_peers.read().clone();
+    let lan_targets: Vec<PeerDevice> = p2p
+        .list_peers()
+        .into_iter()
+        .filter(|p| selected_ids.contains(&p.device_id))
+        .collect();
+    let cloud_targets: Vec<String> = cloud
+        .get_status()
+        .peers
+        .into_iter()
+        .filter(|cp| selected_ids.contains(&cp.device_id))
+        .map(|cp| cp.device_id)
+        .collect();
+    let has_targets = !lan_targets.is_empty() || !cloud_targets.is_empty();
+
+    // Check if a single image file was dropped -> read & put actual image content into clipboard!
+    let is_single_image = path_bufs.len() == 1
+        && path_bufs[0]
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"
+                )
+            })
+            .unwrap_or(false);
+
+    if is_single_image {
+        let img_path = &path_bufs[0];
+        let raw_file = tokio::fs::read(img_path)
+            .await
+            .map_err(|e| format!("读取图像文件失败: {}", e))?;
+        use base64::Engine as _;
+        let dyn_img = image::load_from_memory(&raw_file)
+            .map_err(|e| format!("解码图像内容失败: {}", e))?;
+        let img_w = dyn_img.width();
+        let img_h = dyn_img.height();
+        let mut png_bytes = Vec::new();
+        dyn_img
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .map_err(|e| format!("编码剪贴板图像失败: {}", e))?;
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+        let size_bytes = png_bytes.len() as u64;
+        let fname = img_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Image")
+            .to_string();
+
+        p2p.suppress_outbound_sync(Duration::from_millis(2600));
+        write_image_clipboard_internal(&p2p.app_handle, &data_url)?;
+        p2p.suppress_outbound_sync(Duration::from_millis(2600));
+
+        crate::logger::log_info(
+            "clipboard",
+            format!("Decoded dropped image '{}' into OS clipboard ({} bytes)", fname, size_bytes),
+        );
+
+        let next_live = LiveClipboardState {
+            kind: "image".to_string(),
+            source_device: dev_name,
+            sync_state: if has_targets { "auto_synced" } else { "local" }.to_string(),
+            summary: fname,
+            text_preview: None,
+            html_content: None,
+            image_base64: Some(data_url.clone()),
+            file_names: Vec::new(),
+            file_paths: Vec::new(),
+            size_bytes,
+            updated_at: Local::now().format("%H:%M:%S").to_string(),
+        };
+        p2p.update_live_clipboard(next_live.clone());
+
+        if has_targets && p2p.profile.read().auto_sync_clipboard {
+            let det = DetectedClipboard::Image {
+                image_base64: data_url,
+                width: img_w,
+                height: img_h,
+                size_bytes,
+                fingerprint: uuid::Uuid::new_v4().to_string(),
+            };
+            let _ = dispatch_detected_clipboard(
+                p2p.inner(),
+                cloud.inner(),
+                &det,
+                &lan_targets,
+                Some(&cloud_targets),
+                true,
+                None,
+            )
+            .await;
+        }
+        return Ok(next_live);
+    }
+
     let mut names = Vec::new();
     let mut total_bytes = 0u64;
     for p in &path_bufs {
@@ -1948,22 +2055,6 @@ pub async fn copy_files_to_clipboard(
     write_files_clipboard_internal(&p2p.app_handle, &path_bufs)?;
     p2p.suppress_outbound_sync(Duration::from_millis(2600));
 
-    let dev_name = p2p.profile.read().device_name.clone();
-    let selected_ids: HashSet<String> = p2p.selected_sync_peers.read().clone();
-    let lan_targets: Vec<PeerDevice> = p2p
-        .list_peers()
-        .into_iter()
-        .filter(|p| selected_ids.contains(&p.device_id))
-        .collect();
-    let cloud_targets: Vec<String> = cloud
-        .get_status()
-        .peers
-        .into_iter()
-        .filter(|cp| selected_ids.contains(&cp.device_id))
-        .map(|cp| cp.device_id)
-        .collect();
-
-    let has_targets = !lan_targets.is_empty() || !cloud_targets.is_empty();
     let next_live = LiveClipboardState {
         kind: "files".to_string(),
         source_device: dev_name,
@@ -2163,13 +2254,13 @@ pub fn p2p_share_to_portal(
 
 /// List selectable writable save directories on mobile (Documents/CineeCatch + subfolders)
 #[tauri::command]
-pub fn list_mobile_save_dirs(app_handle: AppHandle) -> Vec<String> {
+pub fn list_mobile_save_dirs(app_handle: AppHandle) -> Vec<(String, String)> {
     let base = app_handle
         .path()
         .document_dir()
         .or_else(|_| app_handle.path().app_data_dir())
         .unwrap_or_else(|_| std::env::temp_dir());
-    let mut dirs = Vec::new();
+    let mut dirs: Vec<(String, String)> = Vec::new();
     for preset in [
         "CineeCatch",
         "CineeCatch/Photos",
@@ -2178,14 +2269,18 @@ pub fn list_mobile_save_dirs(app_handle: AppHandle) -> Vec<String> {
     ] {
         let p = base.join(preset);
         let _ = std::fs::create_dir_all(&p);
-        dirs.push(p.to_string_lossy().to_string());
+        dirs.push((preset.to_string(), p.to_string_lossy().to_string()));
     }
     if let Ok(entries) = std::fs::read_dir(&base) {
         for entry in entries.flatten() {
             if entry.path().is_dir() {
+                let name = entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_string();
                 let s = entry.path().to_string_lossy().to_string();
-                if !dirs.contains(&s) {
-                    dirs.push(s);
+                if !dirs.iter().any(|(_, existing)| existing == &s) {
+                    dirs.push((name, s));
                 }
             }
         }

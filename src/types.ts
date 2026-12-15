@@ -70,12 +70,29 @@ export interface MonitorInfo {
   is_primary: boolean;
 }
 
+export interface SnapRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  label: string;
+  kind: string;
+}
+
 export interface CapturedScreenPayload {
   image_base64: string;
   width: number;
   height: number;
   scale_factor: number;
   monitor_name: string;
+  snap_rects?: SnapRect[];
+}
+
+export interface LogEntry {
+  timestamp: string;
+  level: string;
+  module: string;
+  message: string;
 }
 
 export interface CaptureCompletedEvent {

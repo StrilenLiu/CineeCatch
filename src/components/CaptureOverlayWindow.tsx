@@ -16,10 +16,18 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import type { AnnotationShape, CapturedScreenPayload, DrawTool, Point } from "../types";
+import type {
+  AnnotationShape,
+  CapturedScreenPayload,
+  DrawTool,
+  Point,
+  SnapRect,
+} from "../types";
 import {
   finishRegionCapture,
+  formatCineeCatchFilename,
   getLatestCaptureSnapshot,
+  overlayReadyShow,
   saveImageWithDialog,
 } from "../services/tauriBridge";
 import { drawSingleShape } from "../utils/canvasEngine";
@@ -31,17 +39,111 @@ interface CropBox {
   h: number;
 }
 
-const COLORS = ["#ff3b30", "#ff9500", "#ffcc00", "#34c759", "#007aff", "#af52de", "#ffffff"];
+type HandleKind =
+  | "nw"
+  | "n"
+  | "ne"
+  | "e"
+  | "se"
+  | "s"
+  | "sw"
+  | "w"
+  | "move"
+  | null;
+
+type DragAction =
+  | { type: "create"; origin: Point; snapFallback: CropBox | null }
+  | { type: "move"; origin: Point; startCrop: CropBox }
+  | {
+      type: "resize";
+      handle: Exclude<HandleKind, "move" | null>;
+      origin: Point;
+      startCrop: CropBox;
+    }
+  | null;
+
+const COLORS = [
+  "#ff3b30",
+  "#ff9500",
+  "#ffcc00",
+  "#34c759",
+  "#007aff",
+  "#af52de",
+  "#ffffff",
+];
+
+const HANDLE_HIT = 10;
+
+function hitTestHandle(pt: Point, crop: CropBox): HandleKind {
+  const { x, y, w, h } = crop;
+  const r = x + w;
+  const b = y + h;
+  const mx = x + w / 2;
+  const my = y + h / 2;
+
+  const near = (ax: number, ay: number) =>
+    Math.abs(pt.x - ax) <= HANDLE_HIT && Math.abs(pt.y - ay) <= HANDLE_HIT;
+
+  if (near(x, y)) return "nw";
+  if (near(r, y)) return "ne";
+  if (near(x, b)) return "sw";
+  if (near(r, b)) return "se";
+  if (near(mx, y) || (Math.abs(pt.y - y) <= 6 && pt.x > x + HANDLE_HIT && pt.x < r - HANDLE_HIT))
+    return "n";
+  if (near(mx, b) || (Math.abs(pt.y - b) <= 6 && pt.x > x + HANDLE_HIT && pt.x < r - HANDLE_HIT))
+    return "s";
+  if (near(x, my) || (Math.abs(pt.x - x) <= 6 && pt.y > y + HANDLE_HIT && pt.y < b - HANDLE_HIT))
+    return "w";
+  if (near(r, my) || (Math.abs(pt.x - r) <= 6 && pt.y > y + HANDLE_HIT && pt.y < b - HANDLE_HIT))
+    return "e";
+
+  if (pt.x >= x && pt.x <= r && pt.y >= y && pt.y <= b) return "move";
+  return null;
+}
+
+function cursorForHandle(h: HandleKind, hasTool: boolean): string {
+  if (hasTool) return "crosshair";
+  switch (h) {
+    case "nw":
+    case "se":
+      return "nwse-resize";
+    case "ne":
+    case "sw":
+      return "nesw-resize";
+    case "n":
+    case "s":
+      return "ns-resize";
+    case "e":
+    case "w":
+      return "ew-resize";
+    case "move":
+      return "move";
+    default:
+      return "crosshair";
+  }
+}
 
 export const CaptureOverlayWindow: React.FC = () => {
   const [snapshot, setSnapshot] = useState<CapturedScreenPayload | null>(null);
   const [imgEl, setImgEl] = useState<HTMLImageElement | null>(null);
   const [crop, setCrop] = useState<CropBox | null>(null);
-  const [isSelecting, setIsSelecting] = useState(false);
-  const [dragOrigin, setDragOrigin] = useState<Point | null>(null);
+  const [hoverSnap, setHoverSnap] = useState<
+    (CropBox & { label: string; kind: string }) | null
+  >(null);
+  const [dragAction, setDragAction] = useState<DragAction>(null);
+  const [hoverHandle, setHoverHandle] = useState<HandleKind>(null);
   const [cursorPos, setCursorPos] = useState<Point>({ x: 0, y: 0 });
+  const [loupePoint, setLoupePoint] = useState<Point | null>(null);
+  const [pixelInfo, setPixelInfo] = useState<{
+    px: number;
+    py: number;
+    hex: string;
+    rgb: string;
+  } | null>(null);
 
-  const [activeTool, setActiveTool] = useState<Exclude<DrawTool, "select"> | null>(null);
+  const [activeTool, setActiveTool] = useState<
+    Exclude<DrawTool, "select"> | null
+  >(null);
   const [strokeColor, setStrokeColor] = useState("#ff3b30");
   const [strokeWidth, setStrokeWidth] = useState(3);
   const [shapes, setShapes] = useState<AnnotationShape[]>([]);
@@ -51,6 +153,9 @@ export const CaptureOverlayWindow: React.FC = () => {
   const [textInputVal, setTextInputVal] = useState("");
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pixelSamplerRef = useRef<CanvasRenderingContext2D | null>(null);
+  const revealedRef = useRef(false);
 
   useEffect(() => {
     getLatestCaptureSnapshot().then((snap) => {
@@ -60,17 +165,51 @@ export const CaptureOverlayWindow: React.FC = () => {
       }
       setSnapshot(snap);
       const img = new Image();
-      img.onload = () => setImgEl(img);
+      img.onload = () => {
+        // Prepare offscreen 1:1 pixel sampler for instant HEX/RGB color & loupe magnification
+        const sampler = document.createElement("canvas");
+        sampler.width = img.naturalWidth;
+        sampler.height = img.naturalHeight;
+        const sctx = sampler.getContext("2d", { willReadFrequently: true });
+        if (sctx) {
+          sctx.drawImage(img, 0, 0);
+          pixelSamplerRef.current = sctx;
+        }
+        setImgEl(img);
+      };
       img.src = snap.image_base64;
     });
   }, []);
+
+  // Reveal overlay window ONLY AFTER screenshot has painted onto canvas (ZERO black flash!)
+  useEffect(() => {
+    if (!imgEl || revealedRef.current) return;
+    revealedRef.current = true;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        overlayReadyShow().catch(() => {});
+      });
+    });
+  }, [imgEl]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        finishRegionCapture("cancel");
-      } else if (e.key === "Enter" && crop && crop.w > 4 && crop.h > 4 && !textInputPos) {
+        if (crop) {
+          setCrop(null);
+          setShapes([]);
+          setActiveTool(null);
+        } else {
+          finishRegionCapture("cancel");
+        }
+      } else if (
+        e.key === "Enter" &&
+        crop &&
+        crop.w > 4 &&
+        crop.h > 4 &&
+        !textInputPos
+      ) {
         e.preventDefault();
         handleComplete("copy");
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
@@ -79,13 +218,78 @@ export const CaptureOverlayWindow: React.FC = () => {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && crop) {
         e.preventDefault();
         handleSaveFile();
+      } else if (crop && !textInputPos) {
+        // 1px arrow key nudge for pixel-level positioning
+        const step = e.shiftKey ? 10 : 1;
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          setCrop((c) => (c ? { ...c, x: Math.max(0, c.x - step) } : c));
+        } else if (e.key === "ArrowRight") {
+          e.preventDefault();
+          setCrop((c) =>
+            c ? { ...c, x: Math.min(window.innerWidth - c.w, c.x + step) } : c
+          );
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          setCrop((c) => (c ? { ...c, y: Math.max(0, c.y - step) } : c));
+        } else if (e.key === "ArrowDown") {
+          e.preventDefault();
+          setCrop((c) =>
+            c ? { ...c, y: Math.min(window.innerHeight - c.h, c.y + step) } : c
+          );
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   });
 
-  // Render full-screen canvas with dark mask + cropped bright area + shapes
+  // Smart-snap hit test against Win32 / OS window & element rectangles
+  const findBestSnapAt = (
+    mx: number,
+    my: number
+  ): (CropBox & { label: string; kind: string }) | null => {
+    if (!snapshot?.snap_rects || !imgEl) return null;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const scaleX = imgEl.naturalWidth / vw;
+    const scaleY = imgEl.naturalHeight / vh;
+
+    let best: (CropBox & { label: string; kind: string; area: number }) | null =
+      null;
+
+    for (const r of snapshot.snap_rects as SnapRect[]) {
+      const rx = r.x / scaleX;
+      const ry = r.y / scaleY;
+      const rw = r.width / scaleX;
+      const rh = r.height / scaleY;
+      if (mx >= rx && mx <= rx + rw && my >= ry && my <= ry + rh) {
+        const area = rw * rh;
+        if (!best || area < best.area) {
+          best = {
+            x: rx,
+            y: ry,
+            w: rw,
+            h: rh,
+            label: r.label,
+            kind: r.kind,
+            area,
+          };
+        }
+      }
+    }
+    if (!best) return null;
+    return {
+      x: best.x,
+      y: best.y,
+      w: best.w,
+      h: best.h,
+      label: best.label,
+      kind: best.kind,
+    };
+  };
+
+  // Render full-screen canvas with frozen desktop + smart snap OR editable 8-handle crop + annotations
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !imgEl) return;
@@ -100,54 +304,178 @@ export const CaptureOverlayWindow: React.FC = () => {
     if (!ctx) return;
     ctx.scale(dpr, dpr);
 
-    // Draw base frozen desktop screenshot
+    // 1. Frozen desktop image
     ctx.drawImage(imgEl, 0, 0, vw, vh);
 
-    // Dim mask outside crop
-    ctx.fillStyle = "rgba(8, 12, 22, 0.52)";
-    if (!crop || crop.w < 2 || crop.h < 2) {
+    const activeBox = crop && crop.w >= 2 && crop.h >= 2 ? crop : hoverSnap;
+
+    // 2. Dim mask outside active box
+    ctx.fillStyle = "rgba(8, 12, 22, 0.46)";
+    if (!activeBox) {
       ctx.fillRect(0, 0, vw, vh);
     } else {
-      ctx.fillRect(0, 0, vw, crop.y);
-      ctx.fillRect(0, crop.y + crop.h, vw, vh - (crop.y + crop.h));
-      ctx.fillRect(0, crop.y, crop.x, crop.h);
-      ctx.fillRect(crop.x + crop.w, crop.y, vw - (crop.x + crop.w), crop.h);
+      ctx.fillRect(0, 0, vw, activeBox.y);
+      ctx.fillRect(
+        0,
+        activeBox.y + activeBox.h,
+        vw,
+        vh - (activeBox.y + activeBox.h)
+      );
+      ctx.fillRect(0, activeBox.y, activeBox.x, activeBox.h);
+      ctx.fillRect(
+        activeBox.x + activeBox.w,
+        activeBox.y,
+        vw - (activeBox.x + activeBox.w),
+        activeBox.h
+      );
 
-      // Clip annotations inside crop region
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(crop.x, crop.y, crop.w, crop.h);
-      ctx.clip();
+      if (crop && crop.w >= 2 && crop.h >= 2) {
+        // Clip annotations inside crop region
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(crop.x, crop.y, crop.w, crop.h);
+        ctx.clip();
 
-      for (const s of shapes) {
-        drawSingleShape(ctx, s, false);
-      }
-      if (draftShape) {
-        drawSingleShape(ctx, draftShape, false);
-      }
-      ctx.restore();
+        for (const s of shapes) {
+          drawSingleShape(ctx, s, false);
+        }
+        if (draftShape) {
+          drawSingleShape(ctx, draftShape, false);
+        }
+        ctx.restore();
 
-      // Crisp selection border + corner handles
-      ctx.strokeStyle = "#4f8cff";
-      ctx.lineWidth = 1.8;
-      ctx.strokeRect(crop.x, crop.y, crop.w, crop.h);
+        // Selection border + 8 resize handles (4 corners + 4 edge midpoints)
+        ctx.strokeStyle = "#4f8cff";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(crop.x, crop.y, crop.w, crop.h);
 
-      const handleSize = 7;
-      ctx.fillStyle = "#ffffff";
-      const corners = [
-        [crop.x, crop.y],
-        [crop.x + crop.w, crop.y],
-        [crop.x, crop.y + crop.h],
-        [crop.x + crop.w, crop.y + crop.h],
-      ];
-      for (const [cx, cy] of corners) {
-        ctx.fillRect(cx - handleSize / 2, cy - handleSize / 2, handleSize, handleSize);
-        ctx.strokeRect(cx - handleSize / 2, cy - handleSize / 2, handleSize, handleSize);
+        const hs = 8;
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = "#4f8cff";
+        ctx.lineWidth = 1.6;
+        const handles = [
+          [crop.x, crop.y],
+          [crop.x + crop.w / 2, crop.y],
+          [crop.x + crop.w, crop.y],
+          [crop.x + crop.w, crop.y + crop.h / 2],
+          [crop.x + crop.w, crop.y + crop.h],
+          [crop.x + crop.w / 2, crop.y + crop.h],
+          [crop.x, crop.y + crop.h],
+          [crop.x, crop.y + crop.h / 2],
+        ];
+        for (const [hx, hy] of handles) {
+          ctx.fillRect(hx - hs / 2, hy - hs / 2, hs, hs);
+          ctx.strokeRect(hx - hs / 2, hy - hs / 2, hs, hs);
+        }
+      } else if (hoverSnap) {
+        // Auto-snapped window/element highlight frame
+        ctx.strokeStyle = "#22d3ee";
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(hoverSnap.x, hoverSnap.y, hoverSnap.w, hoverSnap.h);
       }
     }
-  }, [imgEl, crop, shapes, draftShape]);
+  }, [imgEl, crop, hoverSnap, shapes, draftShape]);
 
-  const exportCroppedDataUrl = (): { dataUrl: string; width: number; height: number } | null => {
+  // Render 12× Pixel-Level Magnifier Loupe around active cursor / corner / edge!
+  useEffect(() => {
+    const lCanvas = loupeCanvasRef.current;
+    if (!lCanvas || !imgEl || !loupePoint) return;
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const scaleX = imgEl.naturalWidth / vw;
+    const scaleY = imgEl.naturalHeight / vh;
+
+    const px = Math.max(
+      0,
+      Math.min(imgEl.naturalWidth - 1, Math.round(loupePoint.x * scaleX))
+    );
+    const py = Math.max(
+      0,
+      Math.min(imgEl.naturalHeight - 1, Math.round(loupePoint.y * scaleY))
+    );
+
+    const ctx = lCanvas.getContext("2d");
+    if (!ctx) return;
+
+    const lw = lCanvas.width; // 156
+    const lh = lCanvas.height; // 108
+    const zoom = 12;
+    const sampleW = lw / zoom; // 13 px
+    const sampleH = lh / zoom; // 9 px
+
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = "#0b101b";
+    ctx.fillRect(0, 0, lw, lh);
+
+    ctx.drawImage(
+      imgEl,
+      px - sampleW / 2,
+      py - sampleH / 2,
+      sampleW,
+      sampleH,
+      0,
+      0,
+      lw,
+      lh
+    );
+
+    // Subtle pixel grid
+    ctx.strokeStyle = "rgba(255,255,255,0.12)";
+    ctx.lineWidth = 0.5;
+    for (let x = 0; x <= lw; x += zoom) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, lh);
+      ctx.stroke();
+    }
+    for (let y = 0; y <= lh; y += zoom) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(lw, y);
+      ctx.stroke();
+    }
+
+    // Precision center crosshair + 1-pixel target box
+    const cx = Math.floor(lw / 2 / zoom) * zoom;
+    const cy = Math.floor(lh / 2 / zoom) * zoom;
+    ctx.strokeStyle = "#22d3ee";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(cx + zoom / 2, 0);
+    ctx.lineTo(cx + zoom / 2, lh);
+    ctx.moveTo(0, cy + zoom / 2);
+    ctx.lineTo(lw, cy + zoom / 2);
+    ctx.stroke();
+    ctx.strokeStyle = "#ff3b30";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(cx, cy, zoom, zoom);
+
+    if (pixelSamplerRef.current) {
+      try {
+        const d = pixelSamplerRef.current.getImageData(px, py, 1, 1).data;
+        const hex =
+          "#" +
+          [d[0], d[1], d[2]]
+            .map((v) => v.toString(16).padStart(2, "0").toUpperCase())
+            .join("");
+        setPixelInfo({
+          px,
+          py,
+          hex,
+          rgb: `${d[0]}, ${d[1]}, ${d[2]}`,
+        });
+      } catch {
+        // ignore
+      }
+    }
+  }, [imgEl, loupePoint]);
+
+  const exportCroppedDataUrl = (): {
+    dataUrl: string;
+    width: number;
+    height: number;
+  } | null => {
     if (!imgEl || !crop || crop.w < 2 || crop.h < 2) return null;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
@@ -195,25 +523,28 @@ export const CaptureOverlayWindow: React.FC = () => {
   ) => {
     const exported = exportCroppedDataUrl();
     if (!exported) return;
-    await finishRegionCapture(action, exported.dataUrl, exported.width, exported.height);
+    await finishRegionCapture(
+      action,
+      exported.dataUrl,
+      exported.width,
+      exported.height
+    );
   };
 
   const handleSaveFile = async () => {
     const exported = exportCroppedDataUrl();
     if (!exported) return;
-    const saved = await saveImageWithDialog(exported.dataUrl);
+    const saved = await saveImageWithDialog(
+      exported.dataUrl,
+      formatCineeCatchFilename("Capture", "png")
+    );
     if (saved) {
-      await finishRegionCapture("preview", exported.dataUrl, exported.width, exported.height);
+      await finishRegionCapture("cancel");
     }
   };
 
-  const handleSelectFullscreen = () => {
-    setCrop({ x: 0, y: 0, w: window.innerWidth, h: window.innerHeight });
-  };
-
-  const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button === 2) {
-      // Right-click resets selection or exits
       if (crop) {
         setCrop(null);
         setShapes([]);
@@ -226,20 +557,17 @@ export const CaptureOverlayWindow: React.FC = () => {
 
     const pt = { x: e.clientX, y: e.clientY };
 
-    if (textInputPos) {
-      commitTextInput();
-      return;
-    }
+    // Annotation drawing inside committed crop
+    if (crop && activeTool) {
+      if (
+        pt.x < crop.x ||
+        pt.x > crop.x + crop.w ||
+        pt.y < crop.y ||
+        pt.y > crop.y + crop.h
+      ) {
+        return;
+      }
 
-    // If an annotation tool is active and pointer is inside crop box, draw shape
-    if (
-      activeTool &&
-      crop &&
-      pt.x >= crop.x &&
-      pt.x <= crop.x + crop.w &&
-      pt.y >= crop.y &&
-      pt.y <= crop.y + crop.h
-    ) {
       if (activeTool === "badge") {
         setShapes((prev) => [
           ...prev,
@@ -255,84 +583,186 @@ export const CaptureOverlayWindow: React.FC = () => {
         setBadgeCounter((n) => n + 1);
         return;
       }
+
       if (activeTool === "text") {
         setTextInputPos(pt);
         setTextInputVal("");
         return;
       }
 
-      const id = crypto.randomUUID();
-      if (activeTool === "pen" || activeTool === "highlighter" || activeTool === "mosaic") {
-        setDraftShape({
-          id,
-          tool: activeTool,
-          color: strokeColor,
-          strokeWidth,
-          points: [pt],
-        });
-      } else {
-        setDraftShape({
-          id,
-          tool: activeTool,
-          color: strokeColor,
-          strokeWidth,
-          start: pt,
-          end: pt,
-        });
-      }
+      setDraftShape({
+        id: crypto.randomUUID(),
+        tool: activeTool,
+        color: strokeColor,
+        strokeWidth: activeTool === "highlighter" ? strokeWidth * 4 : strokeWidth,
+        points:
+          activeTool === "pen" || activeTool === "highlighter" ? [pt] : undefined,
+        start: pt,
+        end: pt,
+      });
       return;
     }
 
-    // Otherwise start selecting region (if no crop yet or re-selecting outside)
-    if (!crop || (!activeTool && (pt.x < crop.x || pt.x > crop.x + crop.w || pt.y < crop.y || pt.y > crop.y + crop.h))) {
-      setShapes([]);
-      setDragOrigin(pt);
-      setIsSelecting(true);
-      setCrop({ x: pt.x, y: pt.y, w: 0, h: 0 });
+    // If crop already exists, check if user grabbed a corner/edge handle or inside to move!
+    if (crop) {
+      const hit = hitTestHandle(pt, crop);
+      if (hit === "move") {
+        setDragAction({ type: "move", origin: pt, startCrop: { ...crop } });
+        setLoupePoint(null);
+        return;
+      }
+      if (hit) {
+        setDragAction({
+          type: "resize",
+          handle: hit,
+          origin: pt,
+          startCrop: { ...crop },
+        });
+        setLoupePoint(pt);
+        return;
+      }
+      // Clicked outside existing crop -> start fresh selection
     }
+
+    // Start new region drag (with smart-snap fallback if user just clicks without dragging!)
+    const snap = findBestSnapAt(pt.x, pt.y);
+    setDragAction({
+      type: "create",
+      origin: pt,
+      snapFallback: snap ? { x: snap.x, y: snap.y, w: snap.w, h: snap.h } : null,
+    });
+    setCrop({ x: pt.x, y: pt.y, w: 0, h: 0 });
+    setShapes([]);
+    setActiveTool(null);
+    setLoupePoint(pt);
   };
 
-  const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const pt = { x: e.clientX, y: e.clientY };
     setCursorPos(pt);
 
     if (draftShape) {
-      if (draftShape.points) {
+      if (draftShape.tool === "pen" || draftShape.tool === "highlighter") {
         setDraftShape({
           ...draftShape,
-          points: [...draftShape.points, pt],
+          points: [...(draftShape.points ?? []), pt],
         });
       } else {
-        setDraftShape({
-          ...draftShape,
-          end: pt,
-        });
+        setDraftShape({ ...draftShape, end: pt });
       }
       return;
     }
 
-    if (isSelecting && dragOrigin) {
-      const x = Math.min(dragOrigin.x, pt.x);
-      const y = Math.min(dragOrigin.y, pt.y);
-      const w = Math.abs(pt.x - dragOrigin.x);
-      const h = Math.abs(pt.y - dragOrigin.y);
+    if (dragAction?.type === "create") {
+      const x = Math.min(dragAction.origin.x, pt.x);
+      const y = Math.min(dragAction.origin.y, pt.y);
+      const w = Math.abs(pt.x - dragAction.origin.x);
+      const h = Math.abs(pt.y - dragAction.origin.y);
       setCrop({ x, y, w, h });
+      setLoupePoint(pt);
+      return;
+    }
+
+    if (dragAction?.type === "move") {
+      const dx = pt.x - dragAction.origin.x;
+      const dy = pt.y - dragAction.origin.y;
+      const nx = Math.max(
+        0,
+        Math.min(window.innerWidth - dragAction.startCrop.w, dragAction.startCrop.x + dx)
+      );
+      const ny = Math.max(
+        0,
+        Math.min(window.innerHeight - dragAction.startCrop.h, dragAction.startCrop.y + dy)
+      );
+      setCrop({
+        x: nx,
+        y: ny,
+        w: dragAction.startCrop.w,
+        h: dragAction.startCrop.h,
+      });
+      return;
+    }
+
+    if (dragAction?.type === "resize") {
+      const s = dragAction.startCrop;
+      let left = s.x;
+      let top = s.y;
+      let right = s.x + s.w;
+      let bottom = s.y + s.h;
+
+      const h = dragAction.handle;
+      if (h.includes("w")) left = Math.max(0, Math.min(window.innerWidth, pt.x));
+      if (h.includes("e")) right = Math.max(0, Math.min(window.innerWidth, pt.x));
+      if (h.includes("n")) top = Math.max(0, Math.min(window.innerHeight, pt.y));
+      if (h.includes("s")) bottom = Math.max(0, Math.min(window.innerHeight, pt.y));
+
+      const nx = Math.min(left, right);
+      const ny = Math.min(top, bottom);
+      const nw = Math.max(4, Math.abs(right - left));
+      const nh = Math.max(4, Math.abs(bottom - top));
+      setCrop({ x: nx, y: ny, w: nw, h: nh });
+
+      // Focus pixel magnifier on the exact corner/edge being dragged!
+      const focusX = h.includes("w")
+        ? left
+        : h.includes("e")
+        ? right
+        : pt.x;
+      const focusY = h.includes("n")
+        ? top
+        : h.includes("s")
+        ? bottom
+        : pt.y;
+      setLoupePoint({ x: focusX, y: focusY });
+      return;
+    }
+
+    // Idle hover:
+    if (!crop) {
+      setHoverSnap(findBestSnapAt(pt.x, pt.y));
+      setLoupePoint(pt);
+    } else if (!activeTool) {
+      const h = hitTestHandle(pt, crop);
+      setHoverHandle(h);
+      // Show loupe automatically when hovering near any corner/edge handle too!
+      if (h && h !== "move") {
+        setLoupePoint(pt);
+      } else {
+        setLoupePoint(null);
+      }
+    } else {
+      setLoupePoint(null);
     }
   };
 
-  const onPointerUp = () => {
+  const handlePointerUp = () => {
     if (draftShape) {
       setShapes((prev) => [...prev, draftShape]);
       setDraftShape(null);
       return;
     }
-    if (isSelecting) {
-      setIsSelecting(false);
-      setDragOrigin(null);
+
+    if (dragAction?.type === "create") {
+      // If user clicked without dragging (>5px), snap immediately to the auto-detected window/element!
+      if (crop && (crop.w < 6 || crop.h < 6)) {
+        if (dragAction.snapFallback) {
+          setCrop(dragAction.snapFallback);
+        } else {
+          setCrop(null);
+        }
+      }
+      setDragAction(null);
+      setLoupePoint(null);
+      return;
+    }
+
+    if (dragAction) {
+      setDragAction(null);
+      setLoupePoint(null);
     }
   };
 
-  const commitTextInput = () => {
+  const commitTextShape = () => {
     if (textInputPos && textInputVal.trim()) {
       setShapes((prev) => [
         ...prev,
@@ -350,199 +780,249 @@ export const CaptureOverlayWindow: React.FC = () => {
     setTextInputVal("");
   };
 
-  // Compute toolbar position so it never clips off-screen
-  const toolbarStyle = (): React.CSSProperties => {
-    if (!crop) return { display: "none" };
-    const toolbarWidth = 640;
-    const left = Math.max(
-      12,
-      Math.min(window.innerWidth - toolbarWidth - 12, crop.x + crop.w - toolbarWidth)
-    );
-    const spaceBelow = window.innerHeight - (crop.y + crop.h);
-    const top = spaceBelow > 95 ? crop.y + crop.h + 10 : Math.max(12, crop.y - 86);
-    return { left, top };
+  const selectFullScreen = () => {
+    setCrop({ x: 0, y: 0, w: window.innerWidth, h: window.innerHeight });
+    setLoupePoint(null);
   };
 
+  // Compute smart toolbar position below or above selection
+  const toolbarStyle: React.CSSProperties = crop
+    ? {
+        left: Math.max(
+          12,
+          Math.min(crop.x + crop.w - 540, window.innerWidth - 560)
+        ),
+        top:
+          crop.y + crop.h + 56 < window.innerHeight
+            ? crop.y + crop.h + 10
+            : Math.max(12, crop.y - 54),
+      }
+    : {};
+
+  // Compute physical pixel dimensions for measurement badge
+  const scaleX = imgEl ? imgEl.naturalWidth / window.innerWidth : 1;
+  const scaleY = imgEl ? imgEl.naturalHeight / window.innerHeight : 1;
+  const displayBox = crop && crop.w >= 2 && crop.h >= 2 ? crop : hoverSnap;
+  const physW = displayBox ? Math.round(displayBox.w * scaleX) : 0;
+  const physH = displayBox ? Math.round(displayBox.h * scaleY) : 0;
+
+  // Smart loupe position (avoid edges)
+  const loupeStyle: React.CSSProperties = loupePoint
+    ? {
+        left:
+          loupePoint.x + 195 < window.innerWidth
+            ? loupePoint.x + 20
+            : Math.max(12, loupePoint.x - 186),
+        top:
+          loupePoint.y + 175 < window.innerHeight
+            ? loupePoint.y + 20
+            : Math.max(12, loupePoint.y - 168),
+      }
+    : {};
+
+  const showLoupe =
+    !!loupePoint &&
+    (!crop ||
+      dragAction?.type === "create" ||
+      dragAction?.type === "resize" ||
+      (hoverHandle !== null && hoverHandle !== "move"));
+
   return (
-    <div
-      className="overlay-root"
-      onContextMenu={(e) => e.preventDefault()}
-      onDoubleClick={() => {
-        if (crop && crop.w > 6 && crop.h > 6 && !activeTool) {
-          handleComplete("copy");
-        }
-      }}
-    >
+    <div className="overlay-root" onContextMenu={(e) => e.preventDefault()}>
       <canvas
         ref={canvasRef}
         className="overlay-canvas"
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
+        style={{
+          cursor: cursorForHandle(hoverHandle, !!activeTool),
+        }}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onDoubleClick={() => {
+          if (crop && crop.w > 4 && crop.h > 4 && !activeTool) {
+            handleComplete("copy");
+          }
+        }}
       />
 
-      {/* Top instruction pill when no selection yet */}
-      {(!crop || crop.w < 5) && (
+      {/* Top Hint Pill before selection */}
+      {!crop && (
         <div className="overlay-hint-pill">
-          <span>拖拽框选截图区域 · 右键或 Esc 取消 · </span>
-          <button className="link-inline-btn" onClick={handleSelectFullscreen}>
-            <Maximize2 size={13} /> 全屏选取
-          </button>
+          <span>
+            点击自动捕捉窗口/元素，或拖拽自定义框选 · Esc 取消 ·{" "}
+            <button className="link-inline-btn" onClick={selectFullScreen}>
+              <Maximize2 size={13} /> 截取全屏
+            </button>
+          </span>
           <span className="coord-badge">
-            ({Math.round(cursorPos.x)}, {Math.round(cursorPos.y)})
+            {Math.round(cursorPos.x * scaleX)}, {Math.round(cursorPos.y * scaleY)}
           </span>
         </div>
       )}
 
-      {/* Pixel size tag */}
-      {crop && crop.w >= 5 && crop.h >= 5 && (
+      {/* Pixel-Precision Size & Smart-Snap Label Badge */}
+      {displayBox && displayBox.w > 8 && displayBox.h > 8 && (
         <div
           className="crop-size-badge"
           style={{
-            left: crop.x,
-            top: Math.max(6, crop.y - 28),
+            left: Math.max(8, displayBox.x),
+            top: Math.max(8, displayBox.y - 28),
           }}
         >
-          {Math.round(crop.w * (snapshot?.scale_factor || 1))} ×{" "}
-          {Math.round(crop.h * (snapshot?.scale_factor || 1))} px
+          {physW} × {physH} px
+          {!crop && hoverSnap?.label ? ` · ${hoverSnap.label}` : ""}
         </div>
       )}
 
-      {/* Inline text editor */}
+      {/* 12× Pixel-Level Magnifier Loupe with Crosshair, Coords & HEX/RGB */}
+      {showLoupe && (
+        <div className="capture-loupe-card" style={loupeStyle}>
+          <canvas
+            ref={loupeCanvasRef}
+            width={156}
+            height={108}
+            className="capture-loupe-canvas"
+          />
+          {pixelInfo && (
+            <div className="capture-loupe-meta">
+              <div className="loupe-row">
+                <span
+                  className="loupe-color-swatch"
+                  style={{ background: pixelInfo.hex }}
+                />
+                <code>{pixelInfo.hex}</code>
+                <span>
+                  ({pixelInfo.px}, {pixelInfo.py})
+                </span>
+              </div>
+              {crop && crop.w > 2 && crop.h > 2 && (
+                <div className="loupe-row dim">
+                  <span>
+                    {physW} × {physH} px
+                  </span>
+                  <span>RGB({pixelInfo.rgb})</span>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Floating Inline Text Editor */}
       {textInputPos && (
-        <textarea
+        <input
           autoFocus
-          className="canvas-inline-textarea"
+          className="overlay-text-input"
           style={{
             left: textInputPos.x,
-            top: textInputPos.y,
+            top: textInputPos.y - 14,
             color: strokeColor,
           }}
-          placeholder="输入批注文字 (Ctrl+Enter 确认)"
+          placeholder="输入标注文字 (Enter)"
           value={textInputVal}
           onChange={(e) => setTextInputVal(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.ctrlKey || !e.shiftKey)) {
-              e.preventDefault();
-              commitTextInput();
-            }
+            if (e.key === "Enter") commitTextShape();
+            if (e.key === "Escape") setTextInputPos(null);
           }}
-          onBlur={commitTextInput}
+          onBlur={commitTextShape}
         />
       )}
 
       {/* Floating Annotation & Action Toolbar */}
-      {crop && crop.w >= 10 && crop.h >= 10 && !isSelecting && (
-        <div
-          className="overlay-toolbar"
-          style={toolbarStyle()}
-          onPointerDown={(e) => e.stopPropagation()}
-        >
-          <div className="overlay-tool-row">
-            {(
-              [
-                ["rect", Square, "矩形框"],
-                ["ellipse", Circle, "椭圆圈"],
-                ["arrow", ArrowUpRight, "箭头"],
-                ["pen", Pencil, "自由画笔"],
-                ["highlighter", Highlighter, "荧光笔"],
-                ["mosaic", Grid, "马赛克脱敏"],
-                ["badge", Hash, "序号标贴"],
-                ["text", Type, "文字批注"],
-              ] as const
-            ).map(([id, Icon, label]) => (
+      {crop && crop.w > 8 && crop.h > 8 && !dragAction && (
+        <div className="overlay-toolbar" style={toolbarStyle}>
+          <div className="overlay-tool-group">
+            {[
+              { id: "rect" as const, Icon: Square, tip: "矩形" },
+              { id: "ellipse" as const, Icon: Circle, tip: "椭圆" },
+              { id: "arrow" as const, Icon: ArrowUpRight, tip: "箭头" },
+              { id: "pen" as const, Icon: Pencil, tip: "画笔" },
+              { id: "highlighter" as const, Icon: Highlighter, tip: "荧光笔" },
+              { id: "mosaic" as const, Icon: Grid, tip: "马赛克" },
+              { id: "badge" as const, Icon: Hash, tip: "序号" },
+              { id: "text" as const, Icon: Type, tip: "文字" },
+            ].map(({ id, Icon, tip }) => (
               <button
                 key={id}
-                title={label}
+                title={tip}
                 className={`ov-btn ${activeTool === id ? "active" : ""}`}
                 onClick={() => setActiveTool(activeTool === id ? null : id)}
               >
-                <Icon size={16} />
+                <Icon size={15} />
               </button>
             ))}
 
-            <div className="ov-divider" />
-
             <button
-              title="撤销标注 (Ctrl+Z)"
+              title="撤销 (Ctrl+Z)"
               className="ov-btn"
-              disabled={shapes.length === 0}
               onClick={() => setShapes((prev) => prev.slice(0, -1))}
             >
-              <Undo2 size={16} />
+              <Undo2 size={15} />
             </button>
+          </div>
 
-            <div className="ov-divider" />
+          <div className="overlay-divider" />
 
+          <div className="overlay-color-group">
+            {COLORS.map((c) => (
+              <button
+                key={c}
+                className={`ov-color-dot ${strokeColor === c ? "active" : ""}`}
+                style={{ background: c }}
+                onClick={() => setStrokeColor(c)}
+              />
+            ))}
+            <input
+              type="range"
+              min={2}
+              max={10}
+              value={strokeWidth}
+              onChange={(e) => setStrokeWidth(Number(e.target.value))}
+              className="ov-width-slider"
+              title="粗细"
+            />
+          </div>
+
+          <div className="overlay-divider" />
+
+          <div className="overlay-action-group">
             <button
-              title="转入白板精修"
-              className="ov-btn text-btn"
-              onClick={() => handleComplete("whiteboard")}
-            >
-              白板
-            </button>
-            <button
-              title="OCR 提取图中文字"
-              className="ov-btn text-btn"
-              onClick={() => handleComplete("ocr")}
-            >
-              <ScanText size={15} /> 图转文
-            </button>
-            <button
-              title="隔空发送到局域网设备"
-              className="ov-btn text-btn"
-              onClick={() => handleComplete("p2p")}
-            >
-              <Send size={14} /> 隔空传
-            </button>
-            <button
-              title="保存为图像文件 (Ctrl+S)"
+              title="保存到本地 (Ctrl+S)"
               className="ov-btn"
               onClick={handleSaveFile}
             >
-              <Download size={16} />
+              <Download size={15} />
             </button>
             <button
-              title="取消截图 (Esc)"
+              title="图转文字 OCR"
+              className="ov-btn"
+              onClick={() => handleComplete("ocr")}
+            >
+              <ScanText size={15} />
+            </button>
+            <button
+              title="隔空投送"
+              className="ov-btn"
+              onClick={() => handleComplete("p2p")}
+            >
+              <Send size={15} />
+            </button>
+            <button
+              title="取消 (Esc)"
               className="ov-btn danger"
               onClick={() => finishRegionCapture("cancel")}
             >
-              <X size={16} />
+              <X size={15} />
             </button>
             <button
-              title="写入内存剪贴板并完成 (Enter / 双击)"
-              className="ov-btn primary"
+              title="完成并复制到剪贴板 (Enter)"
+              className="ov-btn confirm"
               onClick={() => handleComplete("copy")}
             >
               <Check size={16} /> 复制
             </button>
           </div>
-
-          {activeTool && (
-            <div className="overlay-sub-row">
-              <div className="color-dots">
-                {COLORS.map((c) => (
-                  <button
-                    key={c}
-                    className={`color-dot ${strokeColor === c ? "selected" : ""}`}
-                    style={{ backgroundColor: c }}
-                    onClick={() => setStrokeColor(c)}
-                  />
-                ))}
-              </div>
-              <div className="stroke-widths">
-                {[2, 4, 7].map((w) => (
-                  <button
-                    key={w}
-                    className={`width-pill ${strokeWidth === w ? "selected" : ""}`}
-                    onClick={() => setStrokeWidth(w)}
-                  >
-                    <span style={{ width: w * 2, height: w * 2 }} />
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
       )}
     </div>

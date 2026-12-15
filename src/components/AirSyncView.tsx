@@ -147,6 +147,53 @@ function hitTestDropElement(x: number, y: number): Element | null {
   return null;
 }
 
+const PEER_PREFS_STORAGE_KEY = "cineecatch_peer_sync_prefs_v1";
+
+function loadPeerSyncPrefs(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(PEER_PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePeerSyncPref(deviceId: string, checked: boolean) {
+  try {
+    const prefs = loadPeerSyncPrefs();
+    prefs[deviceId] = checked;
+    localStorage.setItem(PEER_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function computeCheckedIds(deviceIds: string[]): string[] {
+  const prefs = loadPeerSyncPrefs();
+  let mutated = false;
+  const checked: string[] = [];
+  for (const id of deviceIds) {
+    if (Object.prototype.hasOwnProperty.call(prefs, id)) {
+      if (prefs[id]) checked.push(id);
+    } else {
+      // Brand new device never configured before: default checked once & remember
+      prefs[id] = true;
+      mutated = true;
+      checked.push(id);
+    }
+  }
+  if (mutated) {
+    try {
+      localStorage.setItem(PEER_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore
+    }
+  }
+  return checked;
+}
+
 export const AirSyncView: React.FC<AirSyncViewProps> = ({
   lang,
   platform,
@@ -178,7 +225,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   const [selectedLanIds, setSelectedLanIds] = useState<string[]>([]);
   const [selectedCloudIds, setSelectedCloudIds] = useState<string[]>([]);
-  const knownPeerIdsRef = useRef<Set<string>>(new Set());
 
   const [cloudStatus, setCloudStatus] = useState<CloudRoomStatus>({
     connected: false,
@@ -253,28 +299,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       setLiveClip(liveClipboard);
       setCloudStatus(cStat);
 
-      // Auto-select newly discovered peers once (preserving user's manual unchecks!)
-      setSelectedLanIds((prev) => {
-        const valid = prev.filter((id) =>
-          pList.some((p) => p.device_id === id)
-        );
-        const newlySeen = pList
-          .filter((p) => !knownPeerIdsRef.current.has(`lan:${p.device_id}`))
-          .map((p) => p.device_id);
-        newlySeen.forEach((id) => knownPeerIdsRef.current.add(`lan:${id}`));
-        return Array.from(new Set([...valid, ...newlySeen]));
-      });
-
-      setSelectedCloudIds((prev) => {
-        const valid = prev.filter((id) =>
-          cStat.peers.some((cp) => cp.device_id === id)
-        );
-        const newlySeen = cStat.peers
-          .filter((cp) => !knownPeerIdsRef.current.has(`cloud:${cp.device_id}`))
-          .map((cp) => cp.device_id);
-        newlySeen.forEach((id) => knownPeerIdsRef.current.add(`cloud:${id}`));
-        return Array.from(new Set([...valid, ...newlySeen]));
-      });
+      // Strictly obey persisted user check/uncheck preferences (never auto-recheck an unchecked device!)
+      setSelectedLanIds(computeCheckedIds(pList.map((p) => p.device_id)));
+      setSelectedCloudIds(
+        computeCheckedIds(cStat.peers.map((cp) => cp.device_id))
+      );
     } catch {
       // ignore
     }
@@ -292,28 +321,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
     subscribeTauriEvent<PeerDevice[]>("p2p://peers-updated", (list) => {
       setPeers(list);
-      setSelectedLanIds((prev) => {
-        const valid = prev.filter((id) => list.some((p) => p.device_id === id));
-        const newlySeen = list
-          .filter((p) => !knownPeerIdsRef.current.has(`lan:${p.device_id}`))
-          .map((p) => p.device_id);
-        newlySeen.forEach((id) => knownPeerIdsRef.current.add(`lan:${id}`));
-        return Array.from(new Set([...valid, ...newlySeen]));
-      });
+      setSelectedLanIds(computeCheckedIds(list.map((p) => p.device_id)));
     }).then((fn) => (unlistenPeers = fn));
 
     subscribeTauriEvent<CloudRoomStatus>("cloud://status", (st) => {
       setCloudStatus(st);
-      setSelectedCloudIds((prev) => {
-        const valid = prev.filter((id) =>
-          st.peers.some((p) => p.device_id === id)
-        );
-        const newlySeen = st.peers
-          .filter((cp) => !knownPeerIdsRef.current.has(`cloud:${cp.device_id}`))
-          .map((cp) => cp.device_id);
-        newlySeen.forEach((id) => knownPeerIdsRef.current.add(`cloud:${id}`));
-        return Array.from(new Set([...valid, ...newlySeen]));
-      });
+      setSelectedCloudIds(
+        computeCheckedIds(st.peers.map((cp) => cp.device_id))
+      );
     }).then((fn) => (unlistenCloud = fn));
 
     subscribeTauriEvent<LiveClipboardState>("p2p://live-clipboard", (lc) => {
@@ -400,13 +415,17 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           const peerKind = hit?.getAttribute("data-drop-peer-kind");
           const zone = hit?.getAttribute("data-drop-zone");
 
-          // Zone 1: Dropped onto Live Shared Clipboard -> equivalent to Ctrl+C!
+          // Zone 1: Dropped onto Live Shared Clipboard -> auto-decode image OR write files to clipboard!
           if (zone === "live-clipboard") {
             try {
               const lc = await copyFilesToClipboard(droppedPaths);
               setLiveClip(lc);
               onToast(
-                lang === "zh"
+                lc.kind === "image"
+                  ? lang === "zh"
+                    ? "已自动读取图像内容写入系统剪贴板并同步"
+                    : "Decoded image into OS clipboard & synced"
+                  : lang === "zh"
                   ? `已将 ${droppedPaths.length} 个文件写入剪贴板并同步给已勾选设备`
                   : `Copied ${droppedPaths.length} file(s) to Live Clipboard`,
                 "success"
@@ -613,15 +632,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   };
 
   const toggleLanPeer = (id: string) => {
-    setSelectedLanIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-    );
+    setSelectedLanIds((prev) => {
+      const nextChecked = !prev.includes(id);
+      savePeerSyncPref(id, nextChecked);
+      return nextChecked ? [...prev, id] : prev.filter((x) => x !== id);
+    });
   };
 
   const toggleCloudPeer = (id: string) => {
-    setSelectedCloudIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-    );
+    setSelectedCloudIds((prev) => {
+      const nextChecked = !prev.includes(id);
+      savePeerSyncPref(id, nextChecked);
+      return nextChecked ? [...prev, id] : prev.filter((x) => x !== id);
+    });
   };
 
   // Unified Force-Push Clipboard Content

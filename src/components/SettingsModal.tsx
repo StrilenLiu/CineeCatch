@@ -2,6 +2,8 @@ import React, { useEffect, useState } from "react";
 import {
   CheckCircle2,
   ClipboardPaste,
+  Download,
+  FileText,
   FileUp,
   FolderOpen,
   FolderPlus,
@@ -17,9 +19,11 @@ import {
   QrCode as QrCodeIcon,
   Radio,
   RefreshCw,
+  ScrollText,
   Settings,
   ShieldCheck,
   Smartphone,
+  Trash2,
   X,
 } from "lucide-react";
 import type {
@@ -28,15 +32,19 @@ import type {
   CloudRoomStatus,
   LangCode,
   LocalDeviceProfile,
+  LogEntry,
   PlatformInfo,
   QrPortalInfo,
   ThemeMode,
 } from "../types";
 import {
+  clearAppLogs,
   cloudGetStatus,
   cloudJoinRoom,
   cloudLeaveRoom,
   copyTextToClipboard,
+  exportAppLogsText,
+  getAppLogs,
   listMobileSaveDirs,
   p2pAddManualPeer,
   p2pGetQrPortal,
@@ -48,6 +56,7 @@ import {
   readImageFromClipboard,
   readTextFromClipboard,
   saveAppSettings,
+  saveLogWithDialog,
 } from "../services/tauriBridge";
 import { getText } from "../i18n";
 
@@ -100,6 +109,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     Array<{ name: string; path: string }>
   >([]);
   const [newSubdirName, setNewSubdirName] = useState("");
+
+  // Diagnostic Logs Viewer modal (Item #4)
+  const [showLogsModal, setShowLogsModal] = useState(false);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+
+  const handleOpenLogsModal = async () => {
+    try {
+      const items = await getAppLogs();
+      setLogs(items);
+      setShowLogsModal(true);
+    } catch (err) {
+      onToast(String(err), "error");
+    }
+  };
+
+  const handleExportLogs = async () => {
+    try {
+      const content = await exportAppLogsText();
+      const saved = await saveLogWithDialog(content);
+      if (saved) {
+        onToast(
+          form.language === "zh"
+            ? `日志已导出至：${saved}`
+            : `Logs exported to: ${saved}`,
+          "success"
+        );
+      }
+    } catch (err) {
+      onToast(String(err), "error");
+    }
+  };
+
+  const handleClearLogs = async () => {
+    await clearAppLogs().catch(() => {});
+    const items = await getAppLogs().catch(() => []);
+    setLogs(items);
+  };
 
   const t = getText(form.language);
 
@@ -336,7 +382,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.5.0)
+            (v0.6.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -734,6 +780,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </label>
             </div>
           </div>
+
+          {/* Section 5: Diagnostic Logs (View & Export Logs, Item #4) */}
+          <div className="settings-section">
+            <h4>
+              <ScrollText size={15} /> {t.settings.logsSection}
+            </h4>
+            <p className="field-hint-mini" style={{ marginBottom: 8 }}>
+              {t.settings.logsDesc}
+            </p>
+            <div className="action-btn-group">
+              <button
+                className="btn btn-sm btn-secondary"
+                onClick={handleOpenLogsModal}
+              >
+                <FileText size={13} /> {t.settings.viewLogsBtn}
+              </button>
+              <button
+                className="btn btn-sm btn-outline"
+                onClick={handleExportLogs}
+              >
+                <Download size={13} /> {t.settings.exportLogsBtn}
+              </button>
+            </div>
+          </div>
         </div>
 
         <div className="settings-modal-footer">
@@ -821,6 +891,79 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Diagnostic Logs Modal (Item #4) */}
+      {showLogsModal && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            e.stopPropagation();
+            setShowLogsModal(false);
+          }}
+        >
+          <div
+            className="glass-card logs-modal-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-header-bar">
+              <h3>
+                <ScrollText size={17} className="accent-icon" />{" "}
+                {t.settings.logsModalTitle} ({logs.length})
+              </h3>
+              <div className="action-btn-group">
+                <button
+                  className="btn btn-sm btn-outline"
+                  onClick={handleOpenLogsModal}
+                >
+                  <RefreshCw size={13} /> {t.sync.refreshBtn}
+                </button>
+                <button
+                  className="btn btn-sm btn-secondary"
+                  onClick={handleExportLogs}
+                >
+                  <Download size={13} /> {t.settings.exportLogsBtn}
+                </button>
+                <button
+                  className="btn btn-sm btn-ghost"
+                  onClick={handleClearLogs}
+                >
+                  <Trash2 size={13} /> {t.settings.clearLogsBtn}
+                </button>
+                <button
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setShowLogsModal(false)}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+
+            <div className="logs-scroll-box">
+              {logs.length === 0 ? (
+                <p className="muted-text" style={{ padding: 12 }}>
+                  {t.settings.logsEmpty}
+                </p>
+              ) : (
+                logs.map((entry, idx) => (
+                  <div
+                    key={`${entry.timestamp}-${idx}`}
+                    className={`log-line log-${entry.level.toLowerCase()}`}
+                  >
+                    <span className="log-ts">{entry.timestamp}</span>
+                    <span
+                      className={`log-level-badge ${entry.level.toLowerCase()}`}
+                    >
+                      {entry.level}
+                    </span>
+                    <span className="log-mod">[{entry.module}]</span>
+                    <span className="log-msg">{entry.message}</span>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>

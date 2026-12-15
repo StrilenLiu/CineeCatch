@@ -35,7 +35,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.5.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.6.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>BitTorrent/迅雷级真断点续传与自适应拥塞控制</strong>：采用确定性文件指纹 + 磁盘分片缓存 (`.cineecatch_resume`) + 16KB 安全分片 AIMD 拥塞控制，断网/重试直接从已有分片续传不归零；同时支持跨网信令发现局域网 IP 自动升级满速 HTTP 直传。
+                  </li>
+                  <li>
+                    <strong>专业级无闪黑框选截图</strong>：先渲染完冻屏再显窗，彻底消除黑屏闪烁；新增<strong>自动捕捉窗口/标题栏/子元素/任务栏/整屏</strong>、选区随时移动与<strong>四角四边 8 锚点缩放</strong>、拖拽角边自动弹出 <strong>12× 像素级放大镜 + 坐标/HEX/RGB 精准测量</strong>。
+                  </li>
+                  <li>
+                    <strong>交互与日志完善 & 树莓派 ARM64 Linux 支持</strong>：设备勾选/取消状态永久记忆；拖入图像文件至实时共享剪贴板自动解码图像内容写入剪贴板；设置新增「运行日志」查看与导出；桌面端推送剪贴板与发送文件改为双排全宽长按钮；CI 新增 <strong>Linux ARM64 (`.deb` / `.AppImage`)</strong> 原生兼容树莓派 Raspbian 64 位系统。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.5.0</h4>
                 <ul>
                   <li>
                     <strong>高速防卡死滑动窗口传输 & 完整传输控制</strong>：跨网大文件升级为 48KB 滑动窗口选择重传 (ARQ) 协议 + 同局域网自动满速 HTTP 升级，彻底消除传一半卡死问题；传输栏支持实时<strong>暂停、继续、重试、停止</strong>，历史记录支持一键<strong>重传一次</strong>。
@@ -116,7 +131,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.5.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.6.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>BitTorrent/Thunder-Style Breakpoint Resume & AIMD Pacing</strong>: Deterministic file IDs + disk piece caching + 16 KB AIMD congestion control let retries resume right from received pieces, plus Cloud Presence LAN IP probing for instant gigabit HTTP upgrades.
+                  </li>
+                  <li>
+                    <strong>Pro Zero-Flash Smart-Snap Capture Overlay</strong>: Zero black flash before capture; automatic snapping to windows, titlebars, UI controls, taskbar & fullscreen; movable 8-handle resizable selection; 12× pixel-level magnifier loupe with HEX/RGB & pixel measurements.
+                  </li>
+                  <li>
+                    <strong>UX, Diagnostics & Raspberry Pi ARM64 Linux</strong>: Permanently remembered peer check/uncheck states; dropping an image file onto Live Clipboard decodes actual image pixels into OS clipboard; Diagnostic Logs viewer & exporter in Settings; stacked full-width AirSync buttons; native <strong>Linux ARM64 (`.deb` / `.AppImage`)</strong> builds for Raspberry Pi OS.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.5.0</h4>
                 <ul>
                   <li>
                     <strong>Fast Non-Stalling Sliding-Window ARQ & Full Transfer Controls</strong>:
