@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
-  Check,
   Circle,
+  Copy,
   Download,
   Grid,
   Hash,
@@ -27,6 +27,7 @@ import {
   finishRegionCapture,
   formatCineeCatchFilename,
   getLatestCaptureSnapshot,
+  makeId,
   overlayReadyShow,
   saveImageWithDialog,
 } from "../services/tauriBridge";
@@ -154,6 +155,7 @@ export const CaptureOverlayWindow: React.FC = () => {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
   const pixelSamplerRef = useRef<CanvasRenderingContext2D | null>(null);
   const revealedRef = useRef(false);
 
@@ -420,35 +422,27 @@ export const CaptureOverlayWindow: React.FC = () => {
       lh
     );
 
-    // Subtle pixel grid
-    ctx.strokeStyle = "rgba(255,255,255,0.12)";
-    ctx.lineWidth = 0.5;
-    for (let x = 0; x <= lw; x += zoom) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, lh);
-      ctx.stroke();
-    }
-    for (let y = 0; y <= lh; y += zoom) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(lw, y);
-      ctx.stroke();
-    }
-
-    // Precision center crosshair + 1-pixel target box
+    // Clean 12x magnified pixels — NO thin grid lines or lines crossing the center pixel! (Item #7)
     const cx = Math.floor(lw / 2 / zoom) * zoom;
     const cy = Math.floor(lh / 2 / zoom) * zoom;
-    ctx.strokeStyle = "#22d3ee";
+    const midX = cx + zoom / 2;
+    const midY = cy + zoom / 2;
+    ctx.strokeStyle = "rgba(34, 211, 238, 0.8)";
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.moveTo(cx + zoom / 2, 0);
-    ctx.lineTo(cx + zoom / 2, lh);
-    ctx.moveTo(0, cy + zoom / 2);
-    ctx.lineTo(lw, cy + zoom / 2);
+    // Stop crosshair cleanly at outer edges of the center red pixel box
+    ctx.moveTo(midX, 0);
+    ctx.lineTo(midX, cy);
+    ctx.moveTo(midX, cy + zoom);
+    ctx.lineTo(midX, lh);
+    ctx.moveTo(0, midY);
+    ctx.lineTo(cx, midY);
+    ctx.moveTo(cx + zoom, midY);
+    ctx.lineTo(lw, midY);
     ctx.stroke();
+
     ctx.strokeStyle = "#ff3b30";
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 1.6;
     ctx.strokeRect(cx, cy, zoom, zoom);
 
     if (pixelSamplerRef.current) {
@@ -572,7 +566,7 @@ export const CaptureOverlayWindow: React.FC = () => {
         setShapes((prev) => [
           ...prev,
           {
-            id: crypto.randomUUID(),
+            id: makeId(),
             tool: "badge",
             color: strokeColor,
             strokeWidth,
@@ -591,7 +585,7 @@ export const CaptureOverlayWindow: React.FC = () => {
       }
 
       setDraftShape({
-        id: crypto.randomUUID(),
+        id: makeId(),
         tool: activeTool,
         color: strokeColor,
         strokeWidth: activeTool === "highlighter" ? strokeWidth * 4 : strokeWidth,
@@ -767,7 +761,7 @@ export const CaptureOverlayWindow: React.FC = () => {
       setShapes((prev) => [
         ...prev,
         {
-          id: crypto.randomUUID(),
+          id: makeId(),
           tool: "text",
           color: strokeColor,
           strokeWidth,
@@ -785,18 +779,26 @@ export const CaptureOverlayWindow: React.FC = () => {
     setLoupePoint(null);
   };
 
-  // Compute smart toolbar position below or above selection
+  // Smart single-row toolbar placement: ALWAYS stays 100% inside viewport! (Item #6)
+  const estToolbarW = toolbarRef.current?.offsetWidth || 620;
+  const estToolbarH = toolbarRef.current?.offsetHeight || 42;
   const toolbarStyle: React.CSSProperties = crop
-    ? {
-        left: Math.max(
-          12,
-          Math.min(crop.x + crop.w - 540, window.innerWidth - 560)
-        ),
-        top:
-          crop.y + crop.h + 56 < window.innerHeight
-            ? crop.y + crop.h + 10
-            : Math.max(12, crop.y - 54),
-      }
+    ? (() => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const left = Math.max(
+          8,
+          Math.min(crop.x + crop.w - estToolbarW, vw - estToolbarW - 8)
+        );
+        let top = crop.y + crop.h + 10;
+        if (top + estToolbarH + 8 > vh) {
+          top = crop.y - estToolbarH - 10;
+        }
+        if (top < 8) {
+          top = Math.max(8, Math.min(crop.y + crop.h - estToolbarH - 10, vh - estToolbarH - 8));
+        }
+        return { left, top };
+      })()
     : {};
 
   // Compute physical pixel dimensions for measurement badge
@@ -929,9 +931,13 @@ export const CaptureOverlayWindow: React.FC = () => {
         />
       )}
 
-      {/* Floating Annotation & Action Toolbar */}
+      {/* Floating Single-Row Annotation & Action Toolbar (Item #6) */}
       {crop && crop.w > 8 && crop.h > 8 && !dragAction && (
-        <div className="overlay-toolbar" style={toolbarStyle}>
+        <div
+          ref={toolbarRef}
+          className="overlay-toolbar overlay-toolbar-single"
+          style={toolbarStyle}
+        >
           <div className="overlay-tool-group">
             {[
               { id: "rect" as const, Icon: Square, tip: "矩形" },
@@ -968,20 +974,23 @@ export const CaptureOverlayWindow: React.FC = () => {
             {COLORS.map((c) => (
               <button
                 key={c}
+                title={c}
                 className={`ov-color-dot ${strokeColor === c ? "active" : ""}`}
                 style={{ background: c }}
                 onClick={() => setStrokeColor(c)}
               />
             ))}
-            <input
-              type="range"
-              min={2}
-              max={10}
+            <select
+              className="ov-width-select"
+              title="线条粗细"
               value={strokeWidth}
               onChange={(e) => setStrokeWidth(Number(e.target.value))}
-              className="ov-width-slider"
-              title="粗细"
-            />
+            >
+              <option value={2}>2px</option>
+              <option value={3}>3px</option>
+              <option value={5}>5px</option>
+              <option value={8}>8px</option>
+            </select>
           </div>
 
           <div className="overlay-divider" />
@@ -1017,10 +1026,10 @@ export const CaptureOverlayWindow: React.FC = () => {
             </button>
             <button
               title="完成并复制到剪贴板 (Enter)"
-              className="ov-btn confirm"
+              className="ov-btn confirm icon-only"
               onClick={() => handleComplete("copy")}
             >
-              <Check size={16} /> 复制
+              <Copy size={16} />
             </button>
           </div>
         </div>

@@ -43,6 +43,7 @@ const MIN_WINDOW_CHUNKS: usize = 2;
 const MAX_WINDOW_CHUNKS: usize = 12;
 const MAGIC_JSON_FRAME: u8 = 0xCC;
 const MAGIC_BIN_CHUNK: u8 = 0xCB;
+const MAGIC_RELAY_BLOB: u8 = 0xCE;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudPeer {
@@ -150,6 +151,40 @@ enum RoomEnvelope {
         transfer_id: String,
         sender_id: String,
     },
+    #[serde(rename = "relay_file_offer")]
+    RelayFileOffer {
+        transfer_id: String,
+        target_id: Option<String>,
+        sender_id: String,
+        sender_name: String,
+        kind: String, // "image" | "file"
+        file_name: String,
+        total_bytes: u64,
+        sha256: String,
+        download_url: String,
+        #[serde(default)]
+        is_auto_sync: bool,
+        #[serde(default)]
+        batch_id: Option<String>,
+    },
+    #[serde(rename = "relay_progress")]
+    RelayProgress {
+        transfer_id: String,
+        target_sender_id: String,
+        received_bytes: u64,
+        total_bytes: u64,
+        done: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct RelayProgressSignal {
+    received_bytes: u64,
+    total_bytes: u64,
+    done: bool,
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -192,10 +227,111 @@ pub struct CloudRoomState {
     last_error: RwLock<Option<String>>,
     active_controls: RwLock<HashMap<String, watch::Sender<TransferControl>>>,
     ack_waiters: RwLock<HashMap<String, mpsc::UnboundedSender<ChunkStatusSignal>>>,
+    relay_waiters: RwLock<HashMap<String, mpsc::UnboundedSender<RelayProgressSignal>>>,
     cancelled_ids: RwLock<Vec<String>>,
     app_handle: AppHandle,
     p2p_state: Arc<P2pState>,
     settings_state: Arc<SettingsState>,
+}
+
+/// Upload AES-256-GCM encrypted opaque ciphertext blob over reliable HTTPS TCP
+/// (trying 3 fast ephemeral HTTPS relays in order — servers ONLY ever see random ciphertext!).
+async fn upload_encrypted_blob_https(enc_blob: Vec<u8>) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_secs(12))
+        .user_agent("CineeCatch/0.7.0")
+        .build()
+        .map_err(|e| format!("HTTPS client init failed: {}", e))?;
+
+    let mut errors = Vec::new();
+
+    // Host 1: tmpfiles.org (fast global CDN, 1h ephemeral)
+    {
+        let part = reqwest::multipart::Part::bytes(enc_blob.clone())
+            .file_name("payload.ccenc")
+            .mime_str("application/octet-stream")
+            .map_err(|e| e.to_string())?;
+        let form = reqwest::multipart::Form::new().part("file", part);
+        match client
+            .post("https://tmpfiles.org/api/v1/upload")
+            .multipart(form)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    if let Some(raw_url) = v
+                        .get("data")
+                        .and_then(|d| d.get("url"))
+                        .and_then(|u| u.as_str())
+                    {
+                        let dl_url = raw_url
+                            .replace("http://tmpfiles.org/", "https://tmpfiles.org/dl/")
+                            .replace("https://tmpfiles.org/", "https://tmpfiles.org/dl/");
+                        return Ok(dl_url);
+                    }
+                }
+                errors.push("tmpfiles: unexpected JSON".to_string());
+            }
+            Ok(resp) => errors.push(format!("tmpfiles: HTTP {}", resp.status())),
+            Err(e) => errors.push(format!("tmpfiles: {}", e)),
+        }
+    }
+
+    // Host 2: litterbox.catbox.moe (1h ephemeral HTTPS relay)
+    {
+        let part = reqwest::multipart::Part::bytes(enc_blob.clone())
+            .file_name("payload.ccenc")
+            .mime_str("application/octet-stream")
+            .map_err(|e| e.to_string())?;
+        let form = reqwest::multipart::Form::new()
+            .text("reqtype", "fileupload")
+            .text("time", "1h")
+            .part("fileToUpload", part);
+        match client
+            .post("https://litterbox.catbox.moe/resources/internals/api.php")
+            .multipart(form)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(txt) = resp.text().await {
+                    let trimmed = txt.trim();
+                    if trimmed.starts_with("https://") {
+                        return Ok(trimmed.to_string());
+                    }
+                }
+                errors.push("litterbox: invalid URL".to_string());
+            }
+            Ok(resp) => errors.push(format!("litterbox: HTTP {}", resp.status())),
+            Err(e) => errors.push(format!("litterbox: {}", e)),
+        }
+    }
+
+    // Host 3: 0x0.st
+    {
+        let part = reqwest::multipart::Part::bytes(enc_blob)
+            .file_name("payload.ccenc")
+            .mime_str("application/octet-stream")
+            .map_err(|e| e.to_string())?;
+        let form = reqwest::multipart::Form::new().part("file", part);
+        match client.post("https://0x0.st").multipart(form).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(txt) = resp.text().await {
+                    let trimmed = txt.trim();
+                    if trimmed.starts_with("https://") {
+                        return Ok(trimmed.to_string());
+                    }
+                }
+                errors.push("0x0.st: invalid URL".to_string());
+            }
+            Ok(resp) => errors.push(format!("0x0.st: HTTP {}", resp.status())),
+            Err(e) => errors.push(format!("0x0.st: {}", e)),
+        }
+    }
+
+    Err(errors.join(" | "))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -425,6 +561,7 @@ impl CloudRoomState {
             last_error: RwLock::new(None),
             active_controls: RwLock::new(HashMap::new()),
             ack_waiters: RwLock::new(HashMap::new()),
+            relay_waiters: RwLock::new(HashMap::new()),
             cancelled_ids: RwLock::new(Vec::new()),
             app_handle,
             p2p_state,
@@ -1034,9 +1171,169 @@ impl CloudRoomState {
             }
         };
 
-        emit_prog(0, 1.0, 0, "transferring");
+        emit_prog(0, 2.0, 0, "transferring");
 
-        // 1. Send ChunkStart (twice with 60ms spacing over QoS 0 for instant reliable start)
+        let has_online_peers = !self.peers.read().is_empty();
+
+        // FAST CROSS-NETWORK LANE (v0.7.0):
+        // Encrypt entire payload locally with AES-256-GCM, upload over reliable HTTPS TCP (2-15 MB/s!),
+        // send tiny 300-byte encrypted RelayFileOffer over MQTT, and synchronize progress 0->50%->100%
+        // in lockstep with receiver's live download progress!
+        if has_online_peers && total_bytes > 16 * 1024 {
+            if let Ok(enc_blob) = encrypt_raw_bytes(MAGIC_RELAY_BLOB, &cipher_key, &raw_bytes) {
+                emit_prog(total_bytes / 10, 12.0, 0, "transferring");
+                match upload_encrypted_blob_https(enc_blob).await {
+                    Ok(download_url) => {
+                        let up_elapsed = started.elapsed().as_secs_f64().max(0.05);
+                        let up_speed = (total_bytes as f64 / up_elapsed) as u64;
+                        emit_prog(total_bytes / 2, 50.0, up_speed, "transferring");
+                        log_info(
+                            "transfer",
+                            format!(
+                                "E2EE HTTPS relay uploaded '{}' ({} bytes) in {:.2}s, notifying receiver",
+                                file_name, total_bytes, up_elapsed
+                            ),
+                        );
+
+                        let (rtx, mut rrx) = mpsc::unbounded_channel::<RelayProgressSignal>();
+                        self.relay_waiters
+                            .write()
+                            .insert(transfer_id.clone(), rtx);
+
+                        let offer = RoomEnvelope::RelayFileOffer {
+                            transfer_id: transfer_id.clone(),
+                            target_id: target_id.clone(),
+                            sender_id: my_id.clone(),
+                            sender_name: my_name.clone(),
+                            kind: kind.to_string(),
+                            file_name: file_name.clone(),
+                            total_bytes,
+                            sha256: payload_sha256.clone(),
+                            download_url,
+                            is_auto_sync,
+                            batch_id: batch_id.clone(),
+                        };
+                        if let Ok(offer_pkt) = encrypt_envelope(&cipher_key, &offer) {
+                            let _ = client
+                                .publish(&topic, QoS::AtMostOnce, false, offer_pkt.clone())
+                                .await;
+
+                            let mut relay_done = false;
+                            let mut relay_err: Option<String> = None;
+                            let mut idle_ticks = 0u32;
+
+                            while idle_ticks < 24 {
+                                if *ctrl_rx.borrow() == TransferControl::Stopped {
+                                    self.active_controls.write().remove(&transfer_id);
+                                    self.ack_waiters.write().remove(&transfer_id);
+                                    self.relay_waiters.write().remove(&transfer_id);
+                                    emit_prog(0, 0.0, 0, "cancelled");
+                                    return Err("传输已停止".to_string());
+                                }
+                                tokio::select! {
+                                    _ = ctrl_rx.changed() => continue,
+                                    sig = tokio::time::timeout(Duration::from_millis(2500), rrx.recv()) => {
+                                        match sig {
+                                            Ok(Some(rp)) => {
+                                                idle_ticks = 0;
+                                                if let Some(err) = rp.error {
+                                                    relay_err = Some(err);
+                                                    break;
+                                                }
+                                                let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                                                if rp.done {
+                                                    relay_done = true;
+                                                    emit_prog(total_bytes, 100.0, (total_bytes as f64 / elapsed) as u64, "completed");
+                                                    break;
+                                                } else {
+                                                    let dl_frac = if rp.total_bytes > 0 {
+                                                        (rp.received_bytes as f32 / rp.total_bytes as f32).clamp(0.0, 1.0)
+                                                    } else {
+                                                        0.5
+                                                    };
+                                                    let synced_pct = 50.0 + dl_frac * 49.0;
+                                                    let synced_bytes = (total_bytes / 2) + (rp.received_bytes / 2);
+                                                    emit_prog(synced_bytes.min(total_bytes), synced_pct, (synced_bytes as f64 / elapsed) as u64, "transferring");
+                                                }
+                                            }
+                                            _ => {
+                                                idle_ticks += 1;
+                                                if idle_ticks <= 2 {
+                                                    // Re-send offer in case MQTT packet dropped
+                                                    let _ = client.publish(&topic, QoS::AtMostOnce, false, offer_pkt.clone()).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            self.relay_waiters.write().remove(&transfer_id);
+
+                            if relay_done {
+                                self.active_controls.write().remove(&transfer_id);
+                                self.ack_waiters.write().remove(&transfer_id);
+                                log_info(
+                                    "transfer",
+                                    format!(
+                                        "E2EE HTTPS relay transfer '{}' synced & verified 100% in {:.2}s",
+                                        file_name,
+                                        started.elapsed().as_secs_f64()
+                                    ),
+                                );
+                                if !is_auto_sync {
+                                    if kind == "file" {
+                                        self.p2p_state.push_or_merge_file_history(
+                                            batch_id,
+                                            "outgoing",
+                                            &format!("{} (跨网)", target_label),
+                                            &file_name,
+                                            local_file_path.unwrap_or_default(),
+                                            total_bytes,
+                                        );
+                                    } else {
+                                        self.p2p_state.push_history_pub(TransferRecord {
+                                            id: transfer_id,
+                                            timestamp: Local::now().format("%H:%M:%S").to_string(),
+                                            direction: "outgoing".to_string(),
+                                            peer_name: format!("{} (跨网)", target_label),
+                                            kind: kind.to_string(),
+                                            summary: "Image".to_string(),
+                                            text_content: None,
+                                            image_base64: image_preview_data_url,
+                                            file_path: None,
+                                            file_paths: Vec::new(),
+                                            batch_id: None,
+                                            size_bytes: total_bytes,
+                                        });
+                                    }
+                                }
+                                return Ok(());
+                            } else {
+                                log_warn(
+                                    "transfer",
+                                    format!(
+                                        "HTTPS relay receiver fallback ({:?}), switching to 16KB AIMD MQTT piece-bitmap",
+                                        relay_err
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log_warn(
+                            "transfer",
+                            format!(
+                                "HTTPS relay upload unavailable ({}), falling back to 16KB AIMD MQTT",
+                                e
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 1. Send ChunkStart (MQTT Fallback Lane)
         let start_env = RoomEnvelope::ChunkStart {
             transfer_id: transfer_id.clone(),
             target_id: target_id.clone(),
@@ -1053,7 +1350,6 @@ impl CloudRoomState {
         let start_pkt = encrypt_envelope(&cipher_key, &start_env)?;
         let _ = client.publish(&topic, QoS::AtMostOnce, false, start_pkt.clone()).await;
 
-        let has_online_peers = !self.peers.read().is_empty();
         // BitTorrent/eMule Breakpoint Resume: wait briefly after ChunkStart for receiver's cached piece bitfield!
         let mut already_acked: std::collections::HashSet<u32> = std::collections::HashSet::new();
         if has_online_peers && total_chunks > 1 {
@@ -2014,6 +2310,300 @@ async fn handle_decrypted_envelope(
                     have_chunks,
                 });
             }
+        }
+
+        RoomEnvelope::RelayProgress {
+            transfer_id,
+            target_sender_id,
+            received_bytes,
+            total_bytes,
+            done,
+            error,
+        } => {
+            if target_sender_id != my_id {
+                return;
+            }
+            if let Some(tx) = state.relay_waiters.read().get(&transfer_id) {
+                let _ = tx.send(RelayProgressSignal {
+                    received_bytes,
+                    total_bytes,
+                    done,
+                    error,
+                });
+            }
+        }
+
+        RoomEnvelope::RelayFileOffer {
+            transfer_id,
+            target_id,
+            sender_id,
+            sender_name,
+            kind,
+            file_name,
+            total_bytes,
+            sha256,
+            download_url,
+            is_auto_sync,
+            batch_id,
+        } => {
+            if sender_id == my_id {
+                return;
+            }
+            if let Some(ref tid) = target_id {
+                if tid != &my_id {
+                    return;
+                }
+            }
+            // Prevent duplicate spawns if offer was retransmitted
+            if state.cancelled_ids.read().contains(&transfer_id) {
+                return;
+            }
+            state.cancelled_ids.write().push(transfer_id.clone());
+            if state.cancelled_ids.read().len() > 200 {
+                state.cancelled_ids.write().drain(0..100);
+            }
+
+            let dl_state = state.clone();
+            let dl_client = client.clone();
+            let dl_topic = topic.to_string();
+            let dl_key = *cipher_key;
+
+            tauri::async_runtime::spawn(async move {
+                use futures_util::StreamExt;
+                let started = Instant::now();
+                let mut last_sync = Instant::now();
+
+                let send_rp = |rec: u64, done: bool, err: Option<String>| {
+                    let env = RoomEnvelope::RelayProgress {
+                        transfer_id: transfer_id.clone(),
+                        target_sender_id: sender_id.clone(),
+                        received_bytes: rec,
+                        total_bytes,
+                        done,
+                        error: err,
+                    };
+                    let c = dl_client.clone();
+                    let t = dl_topic.clone();
+                    let k = dl_key;
+                    async move {
+                        if let Ok(pkt) = encrypt_envelope(&k, &env) {
+                            let _ = c.publish(&t, QoS::AtMostOnce, false, pkt).await;
+                        }
+                    }
+                };
+
+                let emit_in = |rec: u64, pct: f32, speed: u64, status: &str| {
+                    if !is_auto_sync {
+                        let _ = dl_state.app_handle.emit(
+                            "p2p://progress",
+                            TransferProgressPayload {
+                                transfer_id: transfer_id.clone(),
+                                file_name: file_name.clone(),
+                                direction: "incoming".to_string(),
+                                transferred_bytes: rec,
+                                total_bytes,
+                                percent: pct,
+                                speed_bps: speed,
+                                status: status.to_string(),
+                            },
+                        );
+                    }
+                };
+
+                emit_in(total_bytes / 2, 50.0, 0, "transferring");
+                send_rp(0, false, None).await;
+
+                let http = match reqwest::Client::builder()
+                    .timeout(Duration::from_secs(90))
+                    .user_agent("CineeCatch/0.7.0")
+                    .build()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        send_rp(0, false, Some(e.to_string())).await;
+                        return;
+                    }
+                };
+
+                let resp = match http.get(&download_url).send().await {
+                    Ok(r) if r.status().is_success() => r,
+                    Ok(r) => {
+                        let msg = format!("Relay HTTP {}", r.status());
+                        log_warn("transfer", &msg);
+                        send_rp(0, false, Some(msg)).await;
+                        return;
+                    }
+                    Err(e) => {
+                        let msg = format!("Relay download failed: {}", e);
+                        log_warn("transfer", &msg);
+                        send_rp(0, false, Some(msg)).await;
+                        return;
+                    }
+                };
+
+                let mut enc_buf = Vec::with_capacity(total_bytes as usize + 64);
+                let mut stream = resp.bytes_stream();
+                while let Some(chunk_res) = stream.next().await {
+                    match chunk_res {
+                        Ok(b) => {
+                            enc_buf.extend_from_slice(&b);
+                            let rec = (enc_buf.len() as u64).min(total_bytes);
+                            if last_sync.elapsed() >= Duration::from_millis(320) {
+                                last_sync = Instant::now();
+                                let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                                let spd = (rec as f64 / elapsed) as u64;
+                                let frac = if total_bytes > 0 {
+                                    (rec as f32 / total_bytes as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.5
+                                };
+                                emit_in(rec, 50.0 + frac * 49.0, spd, "transferring");
+                                send_rp(rec, false, None).await;
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Relay stream error: {}", e);
+                            log_warn("transfer", &msg);
+                            send_rp(0, false, Some(msg)).await;
+                            return;
+                        }
+                    }
+                }
+
+                let full_data = match decrypt_raw_bytes(&dl_key, &enc_buf) {
+                    Ok((MAGIC_RELAY_BLOB, plain)) => plain,
+                    _ => {
+                        send_rp(0, false, Some("AES-256-GCM decrypt failed".to_string())).await;
+                        return;
+                    }
+                };
+
+                if !sha256.is_empty() && !sha256_hex(&full_data).eq_ignore_ascii_case(&sha256) {
+                    send_rp(0, false, Some("SHA-256 mismatch".to_string())).await;
+                    return;
+                }
+
+                let (auto_apply, save_dir) = {
+                    let p = dl_state.p2p_state.profile.read();
+                    (p.auto_apply_clipboard, p.save_dir.clone())
+                };
+                let now_str = Local::now().format("%H:%M:%S").to_string();
+
+                if kind == "image" {
+                    let data_url = format!("data:image/png;base64,{}", BASE64.encode(&full_data));
+                    if auto_apply {
+                        dl_state
+                            .p2p_state
+                            .suppress_outbound_sync(Duration::from_millis(2800));
+                        let _ = write_image_clipboard_internal(&dl_state.app_handle, &data_url);
+                        dl_state
+                            .p2p_state
+                            .suppress_outbound_sync(Duration::from_millis(2800));
+                    }
+                    dl_state.p2p_state.update_live_clipboard(LiveClipboardState {
+                        kind: "image".to_string(),
+                        source_device: format!("{} (跨网)", sender_name),
+                        sync_state: "received".to_string(),
+                        summary: "Image".to_string(),
+                        text_preview: None,
+                        html_content: None,
+                        image_base64: Some(data_url.clone()),
+                        file_names: Vec::new(),
+                        file_paths: Vec::new(),
+                        size_bytes: full_data.len() as u64,
+                        updated_at: now_str.clone(),
+                    });
+                    if !is_auto_sync {
+                        dl_state.p2p_state.push_history_pub(TransferRecord {
+                            id: transfer_id.clone(),
+                            timestamp: now_str,
+                            direction: "incoming".to_string(),
+                            peer_name: format!("{} (跨网)", sender_name),
+                            kind: "image".to_string(),
+                            summary: "Image".to_string(),
+                            text_content: None,
+                            image_base64: Some(data_url),
+                            file_path: None,
+                            file_paths: Vec::new(),
+                            batch_id: None,
+                            size_bytes: full_data.len() as u64,
+                        });
+                    }
+                } else {
+                    let mut dir = PathBuf::from(&save_dir);
+                    if tokio::fs::create_dir_all(&dir).await.is_err() {
+                        dir = resolve_default_save_dir(&dl_state.app_handle);
+                        let _ = tokio::fs::create_dir_all(&dir).await;
+                    }
+                    let safe_name = sanitize_filename_pub(&file_name);
+                    let dest = unique_dest_path_pub(&dir, &safe_name);
+                    let part_path =
+                        dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
+                    if tokio::fs::write(&part_path, &full_data).await.is_ok()
+                        && tokio::fs::rename(&part_path, &dest).await.is_ok()
+                    {
+                        let saved_str = clean_display_path(&dest);
+                        if is_auto_sync {
+                            if auto_apply {
+                                dl_state
+                                    .p2p_state
+                                    .suppress_outbound_sync(Duration::from_millis(3000));
+                                let _ = write_files_clipboard_internal(
+                                    &dl_state.app_handle,
+                                    std::slice::from_ref(&dest),
+                                );
+                                dl_state
+                                    .p2p_state
+                                    .suppress_outbound_sync(Duration::from_millis(3000));
+                            }
+                            dl_state.p2p_state.update_live_clipboard(LiveClipboardState {
+                                kind: "files".to_string(),
+                                source_device: format!("{} (跨网)", sender_name),
+                                sync_state: "received".to_string(),
+                                summary: safe_name.clone(),
+                                text_preview: None,
+                                html_content: None,
+                                image_base64: None,
+                                file_names: vec![safe_name],
+                                file_paths: vec![saved_str],
+                                size_bytes: full_data.len() as u64,
+                                updated_at: now_str,
+                            });
+                        } else {
+                            dl_state.p2p_state.push_or_merge_file_history(
+                                batch_id,
+                                "incoming",
+                                &format!("{} (跨网)", sender_name),
+                                &safe_name,
+                                saved_str,
+                                full_data.len() as u64,
+                            );
+                        }
+                    } else {
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        send_rp(0, false, Some("Write file failed".to_string())).await;
+                        return;
+                    }
+                }
+
+                let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                emit_in(
+                    full_data.len() as u64,
+                    100.0,
+                    (full_data.len() as f64 / elapsed) as u64,
+                    "completed",
+                );
+                send_rp(full_data.len() as u64, true, None).await;
+                log_info(
+                    "transfer",
+                    format!(
+                        "Received '{}' via E2EE HTTPS relay ({} bytes, {:.2}s)",
+                        file_name,
+                        full_data.len(),
+                        elapsed
+                    ),
+                );
+            });
         }
     }
 }

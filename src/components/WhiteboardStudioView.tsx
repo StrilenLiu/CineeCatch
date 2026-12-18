@@ -31,6 +31,7 @@ import type {
 import {
   copyImageToClipboard,
   formatCineeCatchFilename,
+  makeId,
   pickLocalImageAsDataUrl,
   readImageFromClipboard,
   saveImageWithDialog,
@@ -224,7 +225,11 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     if (tool === "select") {
       for (let i = shapes.length - 1; i >= 0; i--) {
         if (hitTestShape(shapes[i], pt)) {
-          e.currentTarget.setPointerCapture(e.pointerId);
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // Safari/older WKWebView fallback
+          }
           setSelectedId(shapes[i].id);
           setDragMoveLast(pt);
           setUndoStack((prev) => [...prev.slice(-39), shapes]);
@@ -236,14 +241,18 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
       return;
     }
 
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Safari/older WKWebView fallback
+    }
     setSelectedId(null);
 
     if (tool === "badge") {
       pushHistory([
         ...shapes,
         {
-          id: crypto.randomUUID(),
+          id: makeId(),
           tool: "badge",
           color,
           strokeWidth,
@@ -265,7 +274,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
       return;
     }
 
-    const id = crypto.randomUUID();
+    const id = makeId();
     if (tool === "pen" || tool === "highlighter" || tool === "mosaic") {
       setDraftShape({
         id,
@@ -329,7 +338,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
       pushHistory([
         ...shapes,
         {
-          id: crypto.randomUUID(),
+          id: makeId(),
           tool: "text",
           color,
           strokeWidth,
@@ -546,9 +555,9 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
         </div>
       </div>
 
-      {/* Compact Sub-bar: Background (Dots default first!) & Actions */}
+      {/* Compact Sub-bar: Equal-Width Button Groups (Item #2) */}
       <div className="glass-card studio-subbar">
-        <div className="action-btn-group centered-wrap">
+        <div className="wb-equal-row-3">
           <button
             className="btn btn-sm btn-outline"
             onClick={handleNewBlankBoard}
@@ -567,35 +576,35 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
           >
             <FolderOpen size={14} /> {t.board.importBg}
           </button>
-
-          {!bgImgEl && (
-            <div className="bg-style-pills">
-              {(
-                [
-                  ["dots", t.board.bgDots],
-                  ["grid", t.board.bgGrid],
-                  ["white", t.board.bgWhite],
-                  ["dark", t.board.bgDark],
-                ] as const
-              ).map(([bgKey, label]) => (
-                <button
-                  key={bgKey}
-                  className={`pill-btn ${boardBg === bgKey ? "active" : ""}`}
-                  onClick={() => {
-                    setBoardBg(bgKey);
-                    if (bgKey === "dark" && color === "#111827") {
-                      setColor("#ffffff");
-                    }
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
         </div>
 
-        <div className="action-btn-group centered-wrap">
+        {!bgImgEl && (
+          <div className="bg-style-pills centered-pills">
+            {(
+              [
+                ["dots", t.board.bgDots],
+                ["grid", t.board.bgGrid],
+                ["white", t.board.bgWhite],
+                ["dark", t.board.bgDark],
+              ] as const
+            ).map(([bgKey, label]) => (
+              <button
+                key={bgKey}
+                className={`pill-btn ${boardBg === bgKey ? "active" : ""}`}
+                onClick={() => {
+                  setBoardBg(bgKey);
+                  if (bgKey === "dark" && color === "#111827") {
+                    setColor("#ffffff");
+                  }
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="wb-equal-row-4">
           <button
             className="btn btn-sm btn-outline"
             onClick={() => {

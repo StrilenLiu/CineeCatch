@@ -1275,6 +1275,16 @@ async fn start_clipboard_auto_sync(
     state: Arc<P2pState>,
     cloud_state: Arc<crate::cloud_room::CloudRoomState>,
 ) {
+    // On iOS 16+, polling UIPasteboard in a timer triggers the OS "CineeCatch pasted from ..." banner
+    // every second! Instead, iOS triggers a single one-shot `p2p_sync_clipboard_once` on foreground focus.
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (state, cloud_state);
+        return;
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
     let poll_ms = if cfg!(target_os = "windows") {
         450
     } else {
@@ -1363,6 +1373,66 @@ async fn start_clipboard_auto_sync(
         )
         .await;
     }
+    }
+}
+
+/// One-shot clipboard sync triggered on iOS foreground focus (eliminates endless iOS "粘贴自" banners!)
+#[tauri::command]
+pub async fn p2p_sync_clipboard_once(
+    p2p: tauri::State<'_, Arc<P2pState>>,
+    cloud: tauri::State<'_, Arc<crate::cloud_room::CloudRoomState>>,
+) -> Result<bool, String> {
+    if Instant::now() < *p2p.suppress_auto_sync_until.read() {
+        return Ok(false);
+    }
+    let (auto_sync, dev_name) = {
+        let p = p2p.profile.read();
+        (p.auto_sync_clipboard, p.device_name.clone())
+    };
+    if !auto_sync {
+        return Ok(false);
+    }
+    let prev_fp = p2p.last_clipboard_fingerprint.read().clone();
+    let Some(detected) = detect_clipboard_change(&p2p.app_handle, Some(&prev_fp)) else {
+        return Ok(false);
+    };
+    *p2p.last_clipboard_fingerprint.write() = detected.fingerprint().to_string();
+
+    let selected_ids: HashSet<String> = p2p.selected_sync_peers.read().clone();
+    let lan_targets: Vec<PeerDevice> = p2p
+        .list_peers()
+        .into_iter()
+        .filter(|p| selected_ids.contains(&p.device_id))
+        .collect();
+    let cloud_status = cloud.get_status();
+    let cloud_targets: Vec<String> = if cloud_status.connected {
+        cloud_status
+            .peers
+            .into_iter()
+            .filter(|cp| selected_ids.contains(&cp.device_id))
+            .map(|cp| cp.device_id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let has_checked = !lan_targets.is_empty() || !cloud_targets.is_empty();
+    p2p.update_live_clipboard(
+        detected.to_live_state(&dev_name, if has_checked { "auto_synced" } else { "local" }),
+    );
+    if has_checked {
+        let _ = dispatch_detected_clipboard(
+            p2p.inner(),
+            cloud.inner(),
+            &detected,
+            &lan_targets,
+            Some(&cloud_targets),
+            true,
+            None,
+        )
+        .await;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub async fn dispatch_detected_clipboard(

@@ -2637,3 +2637,185 @@ textarea:focus,
     max-width: none;
   }
 }
+
+
+/* ===== v0.7.0 Minimalist UI, Equal-Width Button Groups, Toggle Switch, Single-Row Capture Bar & Mobile Sheet ===== */
+
+/* Equal-width action button grids (Item #2) */
+.hero-actions-grid {
+  display: grid;
+  gap: 9px;
+  width: 100%;
+}
+
+.hero-actions-grid.cols-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.hero-actions-grid.cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.hero-actions-grid .btn {
+  width: 100%;
+  justify-content: center;
+  min-width: 0;
+}
+
+.wb-equal-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+}
+
+.wb-equal-row-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+}
+
+.wb-equal-row-3 .btn,
+.wb-equal-row-4 .btn {
+  width: 100%;
+  justify-content: center;
+  min-width: 0;
+}
+
+.centered-pills {
+  margin: 4px auto;
+  justify-content: center;
+}
+
+/* Left-Right Toggle Switch for Hide Window on Capture (Item #3) */
+.toggle-switch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.ios-toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 38px;
+  height: 22px;
+  border-radius: 99px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-input);
+  transition: background 0.18s ease, border-color 0.18s ease;
+  padding: 2px;
+}
+
+.ios-toggle.on {
+  background: linear-gradient(135deg, #4f8cff, #7c5cff);
+  border-color: transparent;
+}
+
+.ios-toggle-knob {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transform: translateX(0);
+  transition: transform 0.18s ease;
+}
+
+.ios-toggle.on .ios-toggle-knob {
+  transform: translateX(16px);
+}
+
+/* Minimalist Compact Peer Card & Action Cards (Items #1 & #15) */
+.peer-item.compact-peer {
+  padding: 8px 11px;
+  min-height: 44px;
+}
+
+.wide-action-card.compact-wide-btn {
+  min-height: 46px;
+  padding: 10px 14px;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Mobile Action Sheet Modal for "发送照片或文件" (Item #15) */
+.mobile-pick-sheet {
+  width: min(360px, 90vw);
+  padding: 14px 16px;
+}
+
+.mobile-pick-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Single-Row Compact Capture Overlay Toolbar (Item #6) */
+.overlay-toolbar.overlay-toolbar-single {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  white-space: nowrap;
+  max-width: calc(100vw - 16px);
+  overflow-x: auto;
+}
+
+.overlay-toolbar-single .overlay-tool-group,
+.overlay-toolbar-single .overlay-color-group,
+.overlay-toolbar-single .overlay-action-group {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.overlay-toolbar-single .ov-color-dot {
+  width: 15px;
+  height: 15px;
+  min-width: 15px;
+  min-height: 15px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  padding: 0;
+}
+
+.ov-width-select {
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  font-size: 11.5px;
+  outline: none;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ov-width-select option {
+  background: #111827;
+  color: #f8fafc;
+}
+
+.ov-btn.confirm.icon-only {
+  padding: 5px 10px;
+}
+
+@media (max-width: 720px) {
+  .hero-actions-grid.cols-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .wb-equal-row-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

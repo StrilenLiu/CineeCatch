@@ -92,7 +92,7 @@ export const I18N = {
     },
     sync: {
       roomTitle: "跨网加密口令互联",
-      connectedBadge: "已加密连通 · 在线",
+      connectedBadge: "已连接 · 实时检测中",
       connectingBadge: "连接节点中...",
       disconnectedBadge: "未连接",
       roomDesc:
@@ -128,7 +128,7 @@ export const I18N = {
       statePushed: "已强推同步",
       pushClipTitle: "推送剪贴板内容",
       pushClipSub: "强制推送当前文本、富文本、图像或文件，并写入收发记录",
-      sendFileTitle: "发送照片 / 文件",
+      sendFileTitle: "发送照片或文件",
       sendFileSub: "点击选择或直接拖拽文件/文件夹至此发送至已勾选设备",
       dropPeerHint: "松开即可直接发送至此设备",
       dropClipHint: "松开即可写入剪贴板并同步",
@@ -315,7 +315,7 @@ export const I18N = {
     },
     sync: {
       roomTitle: "Cross-Network Encrypted Room",
-      connectedBadge: "Encrypted · Peers:",
+      connectedBadge: "Connected · Live",
       connectingBadge: "Connecting...",
       disconnectedBadge: "Disconnected",
       roomDesc:
@@ -353,7 +353,7 @@ export const I18N = {
       pushClipTitle: "Push Clipboard Content",
       pushClipSub:
         "Force-push current text, rich text, image, or files & record in history",
-      sendFileTitle: "Send Photos / Files",
+      sendFileTitle: "Send Photos or Files",
       sendFileSub:
         "Click to pick or drag & drop files/folders here to send to checked peers",
       dropPeerHint: "Drop to send directly to this device",

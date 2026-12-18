@@ -244,6 +244,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     directTarget?: DirectTarget;
   } | null>(null);
   const [sending, setSending] = useState(false);
+  const [showMobilePickSheet, setShowMobilePickSheet] = useState(false);
 
   // Desktop Drag-and-Drop hover target
   const [dropHover, setDropHover] = useState<DropHoverTarget>(null);
@@ -1016,39 +1017,25 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         onChange={handleMobileFilesChosen}
       />
 
-      {/* TOP SECTION: Connected Devices (Checked = Color Auto-Sync, Unchecked = Grayscale, Item #2 & #3) */}
+      {/* TOP SECTION: Connected Devices (Minimalist: tooltips hold details, ONLY Refresh btn per Items #1 & #16) */}
       <section className="glass-card top-peers-card">
         <div className="card-header-bar" style={{ marginBottom: 6 }}>
-          <div className="top-peers-title-group">
-            <h3>
-              <Wifi size={16} className="accent-icon" /> {t.sync.peersTitle} (
-              {totalOnlineCount})
-            </h3>
-            {totalOnlineCount > 0 && (
-              <span className="meta-tag">{t.sync.peersSyncHint}</span>
-            )}
-          </div>
-          <div className="action-btn-group">
-            <button className="btn btn-sm btn-outline" onClick={refreshStatus}>
-              <RefreshCw size={13} /> {t.sync.refreshBtn}
-            </button>
-            <button
-              className="btn btn-sm btn-secondary"
-              onClick={onOpenSettings}
-            >
-              <Settings size={13} /> {t.nav.settings}
-            </button>
-          </div>
+          <h3 title={t.sync.peersSyncHint}>
+            <Wifi size={16} className="accent-icon" /> {t.sync.peersTitle} (
+            {totalOnlineCount})
+          </h3>
+          <button
+            className="btn btn-sm btn-outline"
+            title={t.sync.refreshBtn}
+            onClick={refreshStatus}
+          >
+            <RefreshCw size={13} /> {t.sync.refreshBtn}
+          </button>
         </div>
 
         {totalOnlineCount === 0 ? (
-          <div className="empty-peers-inline">
-            <div>
-              <strong>{t.sync.noPeersTitle}</strong>
-              <span className="muted-text" style={{ marginLeft: 8 }}>
-                {t.sync.noPeersHint}
-              </span>
-            </div>
+          <div className="empty-peers-inline" title={t.sync.noPeersHint}>
+            <strong>{t.sync.noPeersTitle}</strong>
             <button
               className="btn btn-sm btn-primary"
               onClick={onOpenSettings}
@@ -1069,24 +1056,20 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   key={`cloud-${cp.device_id}`}
                   data-drop-peer-id={cp.device_id}
                   data-drop-peer-kind="cloud"
-                  className={`peer-item cloud-peer ${
+                  title={`${t.sync.cloudTag} · AES-256 · ${cp.os.toUpperCase()} · ${t.sync.peersSyncHint}`}
+                  className={`peer-item cloud-peer compact-peer ${
                     isSelected ? "selected" : "unchecked"
                   } ${isDropTarget ? "drop-active" : ""}`}
                   onClick={() => toggleCloudPeer(cp.device_id)}
                 >
                   <div className="peer-icon cloud">
-                    {isMobile ? <Smartphone size={18} /> : <Laptop size={18} />}
+                    {isMobile ? <Smartphone size={17} /> : <Laptop size={17} />}
                   </div>
                   <div className="peer-meta">
                     <div className="peer-title">
                       <strong>{cp.device_name}</strong>
-                      <span className="net-tag cloud">{t.sync.cloudTag}</span>
                     </div>
-                    <span>
-                      {isDropTarget
-                        ? t.sync.dropPeerHint
-                        : `AES-256 · ${cp.os.toUpperCase()}`}
-                    </span>
+                    {isDropTarget && <span>{t.sync.dropPeerHint}</span>}
                   </div>
                   <input type="checkbox" checked={isSelected} readOnly />
                 </div>
@@ -1104,27 +1087,23 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   key={`lan-${peer.device_id}`}
                   data-drop-peer-id={peer.device_id}
                   data-drop-peer-kind="lan"
-                  className={`peer-item ${
+                  title={`${t.sync.lanTag} · ${peer.ip}:${peer.http_port} · ${peer.os.toUpperCase()} · ${t.sync.peersSyncHint}`}
+                  className={`peer-item compact-peer ${
                     isSelected ? "selected" : "unchecked"
                   } ${isDropTarget ? "drop-active" : ""}`}
                   onClick={() => toggleLanPeer(peer.device_id)}
                 >
                   <div className="peer-icon">
-                    {isMobile ? <Smartphone size={18} /> : <Laptop size={18} />}
+                    {isMobile ? <Smartphone size={17} /> : <Laptop size={17} />}
                   </div>
                   <div className="peer-meta">
                     <div className="peer-title">
                       <strong>{peer.device_name}</strong>
-                      <span className="net-tag lan">{t.sync.lanTag}</span>
                       {peer.pin_required && (
                         <Lock size={12} className="warn-icon" />
                       )}
                     </div>
-                    <span>
-                      {isDropTarget
-                        ? t.sync.dropPeerHint
-                        : `${peer.ip}:${peer.http_port} · ${peer.os.toUpperCase()}`}
-                    </span>
+                    {isDropTarget && <span>{t.sync.dropPeerHint}</span>}
                   </div>
                   <input type="checkbox" checked={isSelected} readOnly />
                 </div>
@@ -1390,10 +1369,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           )}
         </div>
 
-        {/* 2. Balanced Action Buttons Row: Push Clipboard + Send Photos/Files (Drop Target!) */}
+        {/* 2. Two Stacked Minimalist Full-Width Action Buttons (Items #1, #6, #15) */}
         <div className="quick-beam-2col">
           <button
-            className="wide-action-card"
+            className="wide-action-card compact-wide-btn"
+            title={t.sync.pushClipSub}
             disabled={sending}
             onClick={handleForcePushClipboard}
           >
@@ -1401,60 +1381,36 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <ClipboardList size={18} className="accent-icon" />
               <strong>{t.sync.pushClipTitle}</strong>
             </div>
-            <span className="wide-card-row2">{t.sync.pushClipSub}</span>
           </button>
 
-          {!platform.is_mobile ? (
-            <button
-              data-drop-zone="send-files"
-              className={`wide-action-card accent ${
-                dropHover?.kind === "send-files" ? "drop-active" : ""
-              }`}
-              disabled={sending}
-              onClick={handleDesktopPickAndSendFiles}
-            >
-              <div className="wide-card-row1">
+          <button
+            data-drop-zone="send-files"
+            className={`wide-action-card compact-wide-btn accent ${
+              dropHover?.kind === "send-files" ? "drop-active" : ""
+            }`}
+            title={t.sync.sendFileSub}
+            disabled={sending}
+            onClick={() => {
+              if (platform.is_mobile) {
+                setShowMobilePickSheet(true);
+              } else {
+                handleDesktopPickAndSendFiles();
+              }
+            }}
+          >
+            <div className="wide-card-row1">
+              {platform.is_mobile ? (
+                <Images size={18} className="accent-icon" />
+              ) : (
                 <FileUp size={18} className="accent-icon" />
-                <strong>{t.sync.sendFileTitle}</strong>
-              </div>
-              <span className="wide-card-row2">
+              )}
+              <strong>
                 {dropHover?.kind === "send-files"
                   ? t.sync.dropSendHint
-                  : t.sync.sendFileSub}
-              </span>
-            </button>
-          ) : (
-            <div className="wide-action-card accent mobile-media-card">
-              <div className="wide-card-row1">
-                <Images size={18} className="accent-icon" />
-                <strong>{t.sync.sendFileTitle}</strong>
-              </div>
-              <span className="wide-card-row2">{t.sync.sendFileSub}</span>
-              <div className="mobile-media-btns">
-                <button
-                  className="btn btn-sm btn-primary"
-                  disabled={sending}
-                  onClick={() => photoInputRef.current?.click()}
-                >
-                  <Images size={13} /> {t.sync.albumMulti}
-                </button>
-                <button
-                  className="btn btn-sm btn-secondary"
-                  disabled={sending}
-                  onClick={() => cameraInputRef.current?.click()}
-                >
-                  <Camera size={13} /> {t.sync.cameraShot}
-                </button>
-                <button
-                  className="btn btn-sm btn-outline"
-                  disabled={sending}
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  <FileUp size={13} /> {t.sync.browseFile}
-                </button>
-              </div>
+                  : t.sync.sendFileTitle}
+              </strong>
             </div>
-          )}
+          </button>
         </div>
 
         {/* Staged Image Bar (from Capture / Whiteboard handoff) */}
@@ -1709,6 +1665,58 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </div>
         </div>
       </section>
+
+      {/* Mobile Action Sheet for "发送照片或文件" (Item #15) */}
+      {showMobilePickSheet && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setShowMobilePickSheet(false)}
+        >
+          <div
+            className="glass-card mobile-pick-sheet"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-header-bar" style={{ marginBottom: 8 }}>
+              <h3>{t.sync.sendFileTitle}</h3>
+              <button
+                className="btn btn-sm btn-ghost"
+                onClick={() => setShowMobilePickSheet(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="mobile-pick-options">
+              <button
+                className="btn btn-primary btn-block"
+                onClick={() => {
+                  setShowMobilePickSheet(false);
+                  photoInputRef.current?.click();
+                }}
+              >
+                <Images size={16} /> {t.sync.albumMulti}
+              </button>
+              <button
+                className="btn btn-secondary btn-block"
+                onClick={() => {
+                  setShowMobilePickSheet(false);
+                  cameraInputRef.current?.click();
+                }}
+              >
+                <Camera size={16} /> {t.sync.cameraShot}
+              </button>
+              <button
+                className="btn btn-outline btn-block"
+                onClick={() => {
+                  setShowMobilePickSheet(false);
+                  fileInputRef.current?.click();
+                }}
+              >
+                <FileUp size={16} /> {t.sync.browseFile}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* History Right-Click / Long-Press Context Menu */}
       {histCtxMenu && (

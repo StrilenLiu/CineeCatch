@@ -6,7 +6,6 @@ import {
   Crop,
   Download,
   FolderOpen,
-  Monitor,
   Palette,
   ScanText,
   Send,
@@ -16,7 +15,6 @@ import {
 import type {
   CaptureHistoryItem,
   LangCode,
-  MonitorInfo,
   PlatformInfo,
 } from "../types";
 import {
@@ -35,6 +33,7 @@ interface CaptureHubViewProps {
   lang: LangCode;
   captureShortcut: string;
   hideMainDefault: boolean;
+  selectedMonitorId?: number | null;
   platform: PlatformInfo;
   currentImage: string | null;
   history: CaptureHistoryItem[];
@@ -52,6 +51,7 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   lang,
   captureShortcut,
   hideMainDefault,
+  selectedMonitorId,
   platform,
   currentImage,
   history,
@@ -65,7 +65,6 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   onToast,
 }) => {
   const t = getText(lang);
-  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [selectedMonitor, setSelectedMonitor] = useState<number | null>(null);
   const [hideWindowOnCapture, setHideWindowOnCapture] =
     useState(hideMainDefault);
@@ -87,7 +86,6 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
     if (platform.supports_screen_capture) {
       listMonitors()
         .then((list) => {
-          setMonitors(list);
           const primary = list.find((m) => m.is_primary) ?? list[0];
           if (primary) setSelectedMonitor(primary.id);
         })
@@ -132,9 +130,11 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
     }
   };
 
+  const activeMonitor = selectedMonitorId ?? selectedMonitor;
+
   const handleRegionCapture = async () => {
     try {
-      await startRegionCapture(selectedMonitor, hideWindowOnCapture);
+      await startRegionCapture(activeMonitor, hideWindowOnCapture);
     } catch (err) {
       onToast(String(err), "error");
     }
@@ -144,7 +144,7 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
     setBusy(true);
     try {
       const snap = await captureFullscreen(
-        selectedMonitor,
+        activeMonitor,
         hideWindowOnCapture
       );
       await copyImageToClipboard(snap.image_base64);
@@ -238,53 +238,42 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
     <div className="panel-grid capture-layout">
       <section className="glass-card hero-capture-card">
         <div className="hero-header">
-          <div>
-            <h2>
-              <Sparkles size={18} className="accent-icon" /> {t.capture.title}
-            </h2>
-            <p className="muted-text">
-              {platform.supports_screen_capture
+          <h2
+            title={
+              platform.supports_screen_capture
                 ? t.capture.descDesktop
-                : t.capture.descMobile}
-            </p>
-          </div>
+                : t.capture.descMobile
+            }
+          >
+            <Sparkles size={18} className="accent-icon" /> {t.capture.title}
+          </h2>
 
           {platform.supports_screen_capture && (
-            <div className="capture-options">
-              {monitors.length > 0 && (
-                <label className="select-pill">
-                  <Monitor size={14} />
-                  <select
-                    value={selectedMonitor ?? ""}
-                    onChange={(e) => setSelectedMonitor(Number(e.target.value))}
-                  >
-                    {monitors.map((m, idx) => (
-                      <option key={m.id} value={m.id}>
-                        {t.capture.screenLabel} {idx + 1}: {m.width}×{m.height}
-                        {m.is_primary ? ` (${t.capture.primary})` : ""}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-
-              <label className="checkbox-pill">
-                <input
-                  type="checkbox"
-                  checked={hideWindowOnCapture}
-                  onChange={(e) => setHideWindowOnCapture(e.target.checked)}
-                />
-                <span>{t.capture.hideWindow}</span>
-              </label>
-            </div>
+            <label
+              className="toggle-switch-pill"
+              title={t.capture.hideWindow}
+            >
+              <span>{t.capture.hideWindow}</span>
+              <span
+                className={`ios-toggle ${hideWindowOnCapture ? "on" : ""}`}
+                onClick={() => setHideWindowOnCapture((v) => !v)}
+              >
+                <span className="ios-toggle-knob" />
+              </span>
+            </label>
           )}
         </div>
 
-        <div className="hero-actions-row">
+        <div
+          className={`hero-actions-grid ${
+            platform.supports_screen_capture ? "cols-4" : "cols-2"
+          }`}
+        >
           {platform.supports_screen_capture && (
             <>
               <button
                 className="btn btn-primary btn-lg"
+                title={t.capture.descDesktop}
                 onClick={handleRegionCapture}
               >
                 <Crop size={17} />

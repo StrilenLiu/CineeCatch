@@ -884,7 +884,91 @@ fn collect_snap_rects(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<Sna
     ctx.rects
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn collect_snap_rects_macos(mon_w: u32, mon_h: u32, scale_factor: f32) -> Vec<SnapRect> {
+    let mut rects = Vec::new();
+    let jxa = r#"
+ObjC.import('CoreGraphics');
+var opts = $.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements;
+var list = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(opts, $.kCGNullWindowID));
+var out = [];
+if (list && list.length) {
+  for (var i = 0; i < list.length && out.length < 40; i++) {
+    var w = list[i];
+    var layer = w.kCGWindowLayer || 0;
+    if (layer < 0 || layer > 25) continue;
+    var b = w.kCGWindowBounds;
+    if (!b || b.Width < 24 || b.Height < 20) continue;
+    var owner = w.kCGWindowOwnerName || '';
+    var name = w.kCGWindowName || '';
+    if (name === 'CineeCatch Capture') continue;
+    out.push({
+      x: b.X, y: b.Y, w: b.Width, h: b.Height,
+      label: name ? (owner + ' - ' + name) : (owner || 'Window'),
+      kind: (owner === 'Dock' || owner === 'Window Server') ? 'taskbar' : 'window'
+    });
+  }
+}
+JSON.stringify(out);
+"#;
+    if let Ok(output) = std::process::Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", jxa])
+        .output()
+    {
+        if output.status.success() {
+            if let Ok(text) = String::from_utf8(output.stdout) {
+                if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(text.trim()) {
+                    let sf = scale_factor.max(1.0);
+                    for item in items {
+                        let x = (item["x"].as_f64().unwrap_or(0.0) as f32 * sf)
+                            .max(0.0)
+                            .min(mon_w as f32);
+                        let y = (item["y"].as_f64().unwrap_or(0.0) as f32 * sf)
+                            .max(0.0)
+                            .min(mon_h as f32);
+                        let w = (item["w"].as_f64().unwrap_or(0.0) as f32 * sf)
+                            .min(mon_w as f32 - x);
+                        let h = (item["h"].as_f64().unwrap_or(0.0) as f32 * sf)
+                            .min(mon_h as f32 - y);
+                        if w >= 20.0 && h >= 20.0 {
+                            let label = item["label"].as_str().unwrap_or("Window").to_string();
+                            let kind = item["kind"].as_str().unwrap_or("window").to_string();
+                            rects.push(SnapRect {
+                                x,
+                                y,
+                                width: w,
+                                height: h,
+                                label: label.clone(),
+                                kind: kind.clone(),
+                            });
+                            if kind == "window" && h > 72.0 * sf {
+                                rects.push(SnapRect {
+                                    x,
+                                    y,
+                                    width: w,
+                                    height: 28.0 * sf,
+                                    label: format!("{} · Titlebar", label),
+                                    kind: "titlebar".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rects.push(SnapRect {
+        x: 0.0,
+        y: 0.0,
+        width: mon_w as f32,
+        height: mon_h as f32,
+        label: "Full Screen / 整屏".to_string(),
+        kind: "screen".to_string(),
+    });
+    rects
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn collect_snap_rects(_mon_x: i32, _mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<SnapRect> {
     vec![SnapRect {
         x: 0.0,
@@ -951,8 +1035,15 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<u32>) -> Result<
     ));
     let tmp_str = tmp_path.to_string_lossy().to_string();
 
-    let status = std::process::Command::new("/usr/sbin/screencapture")
-        .args(["-x", "-t", "png", "-D", &display_idx.to_string(), &tmp_str])
+    let mut cmd = std::process::Command::new("/usr/sbin/screencapture");
+    cmd.args(["-x", "-t", "png"]);
+    if let Some(mid) = monitor_id {
+        if mid > 1 {
+            cmd.args(["-D", &mid.to_string()]);
+        }
+    }
+    let status = cmd
+        .arg(&tmp_str)
         .status()
         .map_err(|e| format!("调用 macOS 截屏组件失败: {}", e))?;
 
@@ -977,7 +1068,7 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<u32>) -> Result<
         .unwrap_or(2.0);
 
     let data_url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
-    let snap_rects = collect_snap_rects(0, 0, w, h);
+    let snap_rects = collect_snap_rects_macos(w, h, scale_factor);
     Ok(CapturedScreenPayload {
         image_base64: data_url,
         width: w,
@@ -1015,6 +1106,7 @@ pub async fn capture_fullscreen(
 
         if hidden {
             if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.unminimize();
                 let _ = main_win.show();
                 let _ = main_win.set_focus();
             }
@@ -1060,15 +1152,34 @@ pub async fn trigger_region_capture_flow(
         }
 
         let app_for_snap = app.clone();
-        let snapshot =
+        let snap_res =
             tokio::task::spawn_blocking(move || capture_monitor_snapshot(&app_for_snap, monitor_id))
                 .await
-                .map_err(|e| format!("截图线程异常: {}", e))??;
+                .map_err(|e| format!("截图线程异常: {}", e))
+                .and_then(|r| r);
+
+        let snapshot = match snap_res {
+            Ok(s) => s,
+            Err(err) => {
+                if restore_main {
+                    if let Some(main_win) = app.get_webview_window("main") {
+                        let _ = main_win.unminimize();
+                        let _ = main_win.show();
+                        let _ = main_win.set_focus();
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        let sf = (snapshot.scale_factor as f64).max(1.0);
+        let logical_w = (snapshot.width as f64 / sf).max(320.0);
+        let logical_h = (snapshot.height as f64 / sf).max(240.0);
 
         *cap_state.latest_snapshot.write() = Some(snapshot);
         *cap_state.restore_main_on_close.write() = restore_main;
 
-        // Build hidden first so the frozen screenshot paints completely BEFORE showing (ZERO black flash!)
+        // Borderless floating monitor-sized window (NO native fullscreen Space switch on macOS, ZERO black flash!)
         let _overlay = tauri::WebviewWindowBuilder::new(
             &app,
             "capture-overlay",
@@ -1076,9 +1187,11 @@ pub async fn trigger_region_capture_flow(
         )
         .title("CineeCatch Capture")
         .decorations(false)
-        .fullscreen(true)
+        .position(0.0, 0.0)
+        .inner_size(logical_w, logical_h)
         .always_on_top(true)
         .skip_taskbar(true)
+        .shadow(false)
         .resizable(false)
         .visible(false)
         .focused(true)

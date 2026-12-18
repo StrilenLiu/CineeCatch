@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { readFile, writeTextFile } from "@tauri-apps/plugin-fs";
+import { readFile } from "@tauri-apps/plugin-fs";
 import type {
   AppSettings,
   CapturedScreenPayload,
@@ -20,6 +20,13 @@ import type {
 
 export const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export function makeId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `id-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export function formatCineeCatchFilename(typeLabel: string, ext: string): string {
   const now = new Date();
@@ -141,7 +148,7 @@ export async function saveLogWithDialog(content: string): Promise<string | null>
     ],
   });
   if (!filePath) return null;
-  await writeTextFile(filePath, content);
+  await invoke<string>("save_text_file", { filePath, content });
   return filePath;
 }
 
@@ -236,7 +243,7 @@ export async function saveTextWithDialog(
     ],
   });
   if (!filePath) return null;
-  await writeTextFile(filePath, content);
+  await invoke<string>("save_text_file", { filePath, content });
   return filePath;
 }
 
@@ -365,6 +372,11 @@ export async function openMultipleFolders(filePaths: string[]): Promise<void> {
 export async function p2pSetSyncPeers(peerIds: string[]): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>("p2p_set_sync_peers", { peerIds });
+}
+
+export async function p2pSyncClipboardOnce(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("p2p_sync_clipboard_once");
 }
 
 export async function expandPathsRecursive(paths: string[]): Promise<string[]> {

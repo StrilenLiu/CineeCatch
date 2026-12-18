@@ -126,6 +126,7 @@ pub fn run() {
             ocr::ocr_recognize_ai,
             p2p::p2p_get_status,
             p2p::p2p_set_sync_peers,
+            p2p::p2p_sync_clipboard_once,
             p2p::p2p_delete_history_item,
             p2p::p2p_clear_history,
             p2p::expand_paths_recursive,
@@ -156,6 +157,7 @@ pub fn run() {
             logger::get_app_logs,
             logger::clear_app_logs,
             logger::export_app_logs_text,
+            logger::save_text_file,
         ])
         .build(tauri::generate_context!())
         .expect("error while building CineeCatch application");
@@ -244,7 +246,7 @@ fn setup_desktop_features(
     if let Some(default_icon) = app.default_window_icon().cloned() {
         let _tray = TrayIconBuilder::new()
             .icon(default_icon)
-            .tooltip("CineeCatch v0.6.0")
+            .tooltip("CineeCatch v0.7.0")
             .menu(&menu)
             .on_menu_event(move |app_handle, event| match event.id.as_ref() {
                 "capture" => {

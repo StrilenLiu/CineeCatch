@@ -13,6 +13,7 @@ import {
   Keyboard,
   Link2Off,
   Loader2,
+  Monitor,
   Palette,
   Plus,
   Power,
@@ -33,6 +34,7 @@ import type {
   LangCode,
   LocalDeviceProfile,
   LogEntry,
+  MonitorInfo,
   PlatformInfo,
   QrPortalInfo,
   ThemeMode,
@@ -46,6 +48,7 @@ import {
   exportAppLogsText,
   getAppLogs,
   listMobileSaveDirs,
+  listMonitors,
   p2pAddManualPeer,
   p2pGetQrPortal,
   p2pGetStatus,
@@ -57,6 +60,7 @@ import {
   readTextFromClipboard,
   saveAppSettings,
   saveLogWithDialog,
+  subscribeTauriEvent,
 } from "../services/tauriBridge";
 import { getText } from "../i18n";
 
@@ -64,6 +68,8 @@ interface SettingsModalProps {
   open: boolean;
   platform: PlatformInfo;
   settings: AppSettings;
+  selectedMonitorId?: number | null;
+  onSelectMonitorId?: (id: number | null) => void;
   onPreviewAppearance: (lang: LangCode, theme: ThemeMode) => void;
   onClose: () => void;
   onSaved: (next: AppSettings) => void;
@@ -74,6 +80,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   platform,
   settings,
+  selectedMonitorId,
+  onSelectMonitorId,
   onPreviewAppearance,
   onClose,
   onSaved,
@@ -102,6 +110,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [manualAddr, setManualAddr] = useState("");
   const [showQrModal, setShowQrModal] = useState(false);
   const [qrPortal, setQrPortal] = useState<QrPortalInfo | null>(null);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
 
   // Mobile Directory Picker modal (Item #11)
   const [showMobileDirPicker, setShowMobileDirPicker] = useState(false);
@@ -176,6 +185,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (!open) return;
     setForm(settings);
     loadNetworkState();
+    if (platform.supports_screen_capture) {
+      listMonitors()
+        .then((ms) => setMonitors(ms))
+        .catch(() => {});
+    }
+    // Live subscribe to cloud://status so "连接节点中..." immediately updates to "已连接 · 实时检测中"! (Item #17)
+    let unlistenCloud: (() => void) | null = null;
+    subscribeTauriEvent<CloudRoomStatus>("cloud://status", (st) => {
+      setCloudStatus(st);
+    }).then((fn) => (unlistenCloud = fn));
+    const poll = window.setInterval(() => {
+      cloudGetStatus()
+        .then((st) => setCloudStatus(st))
+        .catch(() => {});
+    }, 2500);
+    return () => {
+      unlistenCloud?.();
+      window.clearInterval(poll);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, settings]);
 
@@ -382,7 +410,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.6.0)
+            (v0.7.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -625,6 +653,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <Keyboard size={15} /> {t.settings.captureSection}
             </h4>
             <div className="form-row-2col">
+              {platform.supports_screen_capture && monitors.length > 0 && (
+                <label>
+                  <span>
+                    <Monitor
+                      size={13}
+                      style={{ display: "inline", marginRight: 4 }}
+                    />
+                    {t.capture.screenLabel}
+                  </span>
+                  <select
+                    className="settings-select"
+                    value={selectedMonitorId ?? monitors[0]?.id ?? ""}
+                    onChange={(e) =>
+                      onSelectMonitorId?.(Number(e.target.value))
+                    }
+                  >
+                    {monitors.map((m, idx) => (
+                      <option key={m.id} value={m.id}>
+                        {t.capture.screenLabel} {idx + 1}: {m.width}×{m.height}
+                        {m.is_primary ? ` (${t.capture.primary})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
               {platform.supports_global_shortcut && (
                 <label>
                   <span>{t.settings.shortcutLabel}</span>

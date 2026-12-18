@@ -35,7 +35,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.6.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.7.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>E2EE 加密 HTTPS 高速中继 + 双端同步进度条</strong>：跨网大文件（如 iPhone 相册多选照片传 Win11）采用 AES-256-GCM 端到端加密后通过 HTTPS TCP 高速通道传输（2-15 MB/s，失败自动回退 16KB 断点续传），发件方与收件方实时同步进度条、同步 100% 完成。
+                  </li>
+                  <li>
+                    <strong>全面修复 macOS 问题 & 无感截屏体验</strong>：macOS 截屏改用无边框悬浮层彻底消除虚拟桌面切换、黑屏闪烁与主窗空白；新增 macOS CoreGraphics 窗口/标题栏自动捕捉；修复旧版 macOS WebKit 白板画笔无法绘制与日志导出 ACL 权限报错。
+                  </li>
+                  <li>
+                    <strong>极简界面大改造 & iOS 体验打磨</strong>：大量精简文字说明并移至悬浮提示；同组功能按钮严格等宽成组；截图屏幕选择移至设置、隐藏窗口改为拨动开关、移除左下角快速截图钮；截屏工具条升级为单排智能定位 + 线宽下拉选项 + 经典双框复制图标，放大镜去除贯穿像素中心的细线；iOS 取消后台定时器轮询彻底消除反复「粘贴自」弹窗，移动端「发送照片或文件」改为简洁单卡点击弹窗选择；设置口令连接状态实时刷新。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.6.0</h4>
                 <ul>
                   <li>
                     <strong>BitTorrent/迅雷级真断点续传与自适应拥塞控制</strong>：采用确定性文件指纹 + 磁盘分片缓存 (`.cineecatch_resume`) + 16KB 安全分片 AIMD 拥塞控制，断网/重试直接从已有分片续传不归零；同时支持跨网信令发现局域网 IP 自动升级满速 HTTP 直传。
@@ -131,7 +146,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.6.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.7.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>E2EE HTTPS Fast Relay & Synchronized Dual-End Progress</strong>: Cross-network file transfers (such as multi-photo sends from iPhone to Windows 11) now encrypt locally with AES-256-GCM and stream over reliable HTTPS TCP with lockstep sender/receiver progress bars and automatic 16 KB resumable fallback.
+                  </li>
+                  <li>
+                    <strong>macOS Fixes & Flicker-Free Capture</strong>: Replaced native fullscreen Space switching on macOS with a borderless floating overlay (zero Space jumps, zero blank window); added macOS CoreGraphics window/titlebar smart-snap; fixed macOS Whiteboard pen drawing and native Rust log export ACL error.
+                  </li>
+                  <li>
+                    <strong>Minimalist UI Overhaul & iOS Polish</strong>: Moved verbose descriptions into hover tooltips; equal-width button groups; toggle switch for hide-on-capture; single-row smart-clamped capture toolbar with preset width dropdown & classic Copy icon; clean pixel loupe; eliminated repeated iOS "Pasted from" banners via one-shot foreground sync; unified mobile "Send Photos or Files" action sheet; live-updating room status in Settings.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.6.0</h4>
                 <ul>
                   <li>
                     <strong>BitTorrent/Thunder-Style Breakpoint Resume & AIMD Pacing</strong>: Deterministic file IDs + disk piece caching + 16 KB AIMD congestion control let retries resume right from received pieces, plus Cloud Presence LAN IP probing for instant gigabit HTTP upgrades.

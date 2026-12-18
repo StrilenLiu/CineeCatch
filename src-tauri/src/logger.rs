@@ -50,7 +50,7 @@ pub fn format_logs_text() -> String {
     let guard = store().read();
     let mut out = String::new();
     out.push_str(&format!(
-        "=== CineeCatch v0.6.0 Diagnostic Log (Exported {}) ===\n",
+        "=== CineeCatch v0.7.0 Diagnostic Log (Exported {}) ===\n",
         Local::now().format("%Y-%m-%d %H:%M:%S")
     ));
     for e in guard.iter() {
@@ -76,4 +76,12 @@ pub fn clear_app_logs() {
 #[tauri::command]
 pub fn export_app_logs_text() -> String {
     format_logs_text()
+}
+
+/// Native Rust text file writer — bypasses Tauri v2 JS plugin:fs ACL restrictions on macOS/Win/Linux!
+#[tauri::command]
+pub fn save_text_file(file_path: String, content: String) -> Result<String, String> {
+    std::fs::write(&file_path, content.as_bytes())
+        .map_err(|e| format!("保存文本/日志文件失败: {}", e))?;
+    Ok(file_path)
 }

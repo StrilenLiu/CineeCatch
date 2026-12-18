@@ -21,8 +21,9 @@ import {
   DEFAULT_APP_SETTINGS,
   getAppSettings,
   getPlatformInfo,
+  makeId,
+  p2pSyncClipboardOnce,
   readImageFromClipboard,
-  startRegionCapture,
   subscribeTauriEvent,
   takePendingSharedFiles,
 } from "./services/tauriBridge";
@@ -67,6 +68,9 @@ export const App: React.FC = () => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [changelogOpen, setChangelogOpen] = useState(false);
+  const [selectedMonitorId, setSelectedMonitorId] = useState<number | null>(
+    null
+  );
 
   const [currentCapture, setCurrentCapture] = useState<string | null>(null);
   const [captureHistory, setCaptureHistory] = useState<CaptureHistoryItem[]>(
@@ -83,12 +87,27 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.6.0"
+  // Keep OS window title strictly "CineeCatch v0.7.0"
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.6.0";
+      document.title = "CineeCatch v0.7.0";
     }
   }, [isCaptureOverlay, lang]);
+
+  // iOS One-Shot Foreground Clipboard Sync (Item #18: NO 1-second timer spam -> zero repeated "粘贴自" banners!)
+  useEffect(() => {
+    if (isCaptureOverlay || platform.os !== "ios") return;
+    let lastSyncTs = 0;
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastSyncTs < 2200) return;
+      lastSyncTs = now;
+      p2pSyncClipboardOnce().catch(() => {});
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [isCaptureOverlay, platform.os]);
 
   // Apply Dark / Light / System Theme onto <html data-theme="..."> in real time
   useEffect(() => {
@@ -125,7 +144,7 @@ export const App: React.FC = () => {
     setCaptureHistory((prev) =>
       [
         {
-          id: crypto.randomUUID(),
+          id: makeId(),
           timestamp: now,
           image_base64: dataUrl,
           width: 0,
@@ -380,19 +399,6 @@ export const App: React.FC = () => {
         </nav>
 
         <div className="sidebar-footer">
-          {platform.supports_screen_capture && (
-            <button
-              className="btn btn-primary btn-block quick-shot-btn"
-              onClick={() =>
-                startRegionCapture(null, appSettings.hide_main_on_capture).catch(
-                  (e) => showToast(String(e), "error")
-                )
-              }
-            >
-              <Camera size={15} /> {t.nav.quickShot} (
-              {appSettings.capture_shortcut})
-            </button>
-          )}
           <button
             className="btn btn-ghost btn-block sidebar-util-btn"
             onClick={() => setGuideOpen(true)}
@@ -421,6 +427,7 @@ export const App: React.FC = () => {
             lang={lang}
             captureShortcut={appSettings.capture_shortcut}
             hideMainDefault={appSettings.hide_main_on_capture}
+            selectedMonitorId={selectedMonitorId}
             platform={platform}
             currentImage={currentCapture}
             history={captureHistory}
@@ -521,6 +528,8 @@ export const App: React.FC = () => {
         open={settingsOpen}
         platform={platform}
         settings={appSettings}
+        selectedMonitorId={selectedMonitorId}
+        onSelectMonitorId={setSelectedMonitorId}
         onPreviewAppearance={(nextLang, nextTheme) => {
           setActiveLang(nextLang);
           setActiveTheme(nextTheme);
