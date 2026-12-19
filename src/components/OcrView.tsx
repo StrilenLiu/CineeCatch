@@ -1,22 +1,18 @@
 import React, { useEffect, useState } from "react";
 import {
-  Bot,
   ClipboardCheck,
   ClipboardPaste,
-  Cpu,
   Download,
+  FileText,
   FolderOpen,
-  Globe,
   Loader2,
   ScanText,
   Send,
-  Settings2,
   WrapText,
 } from "lucide-react";
 import type {
   AiOcrConfig,
   LangCode,
-  OcrCapabilities,
   OcrResultPayload,
 } from "../types";
 import {
@@ -43,6 +39,38 @@ interface OcrViewProps {
 type OcrEngineMode = "native" | "wasm" | "ai";
 
 const AI_STORAGE_KEY = "cineecatch_ai_ocr_cfg_v1";
+const ENGINE_STORAGE_KEY = "cineecatch_ocr_engine_cfg_v1";
+
+function loadOcrPrefs(): {
+  engineMode: OcrEngineMode | null;
+  wasmLang: string;
+  aiCfg: AiOcrConfig;
+} {
+  let engineMode: OcrEngineMode | null = null;
+  let wasmLang = "chi_sim+eng";
+  let aiCfg: AiOcrConfig = {
+    apiBase: "https://api.openai.com/v1",
+    apiKey: "",
+    model: "gpt-4o-mini",
+    prompt:
+      "请精准提取图片中的所有文字内容，保持原有的段落和换行排版，不要输出任何额外的解释。",
+  };
+  try {
+    const savedEng = localStorage.getItem(ENGINE_STORAGE_KEY);
+    if (savedEng) {
+      const parsed = JSON.parse(savedEng);
+      if (parsed.engineMode) engineMode = parsed.engineMode;
+      if (parsed.wasmLang) wasmLang = parsed.wasmLang;
+    }
+    const savedAi = localStorage.getItem(AI_STORAGE_KEY);
+    if (savedAi) {
+      aiCfg = { ...aiCfg, ...JSON.parse(savedAi) };
+    }
+  } catch {
+    // ignore
+  }
+  return { engineMode, wasmLang, aiCfg };
+}
 
 export const OcrView: React.FC<OcrViewProps> = ({
   lang,
@@ -53,25 +81,11 @@ export const OcrView: React.FC<OcrViewProps> = ({
   onToast,
 }) => {
   const t = getText(lang);
-  const [caps, setCaps] = useState<OcrCapabilities | null>(null);
-  const [engineMode, setEngineMode] = useState<OcrEngineMode>("wasm");
-  const [wasmLang, setWasmLang] = useState("chi_sim+eng");
-  const [showAiConfig, setShowAiConfig] = useState(false);
-  const [aiCfg, setAiCfg] = useState<AiOcrConfig>(() => {
-    try {
-      const saved = localStorage.getItem(AI_STORAGE_KEY);
-      if (saved) return JSON.parse(saved);
-    } catch {
-      // ignore
-    }
-    return {
-      apiBase: "https://api.openai.com/v1",
-      apiKey: "",
-      model: "gpt-4o-mini",
-      prompt:
-        "请精准提取图片中的所有文字内容，保持原有的段落和换行排版，不要输出任何额外的解释。",
-    };
-  });
+  const [engineMode, setEngineMode] = useState<OcrEngineMode>(
+    () => loadOcrPrefs().engineMode || "wasm"
+  );
+  const [wasmLang, setWasmLang] = useState(() => loadOcrPrefs().wasmLang);
+  const [aiCfg, setAiCfg] = useState<AiOcrConfig>(() => loadOcrPrefs().aiCfg);
 
   const [running, setRunning] = useState(false);
   const [progressMsg, setProgressMsg] = useState("");
@@ -79,14 +93,27 @@ export const OcrView: React.FC<OcrViewProps> = ({
   const [editableText, setEditableText] = useState("");
 
   useEffect(() => {
+    const syncPrefs = () => {
+      const p = loadOcrPrefs();
+      if (p.engineMode) setEngineMode(p.engineMode);
+      setWasmLang(p.wasmLang);
+      setAiCfg(p.aiCfg);
+    };
     getOcrCapabilities().then((c) => {
-      setCaps(c);
-      if (c.native_offline_available) {
-        setEngineMode("native");
+      const p = loadOcrPrefs();
+      if (p.engineMode) {
+        setEngineMode(
+          p.engineMode === "native" && !c.native_offline_available
+            ? "wasm"
+            : p.engineMode
+        );
       } else {
-        setEngineMode("wasm");
+        setEngineMode(c.native_offline_available ? "native" : "wasm");
       }
     });
+    window.addEventListener("cineecatch://ocr-settings-changed", syncPrefs);
+    return () =>
+      window.removeEventListener("cineecatch://ocr-settings-changed", syncPrefs);
   }, []);
 
   useEffect(() => {
@@ -95,15 +122,6 @@ export const OcrView: React.FC<OcrViewProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoRunTrigger]);
-
-  const saveAiCfg = (next: AiOcrConfig) => {
-    setAiCfg(next);
-    try {
-      localStorage.setItem(AI_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // ignore
-    }
-  };
 
   const runOcr = async (imgToProcess = sourceImage) => {
     if (!imgToProcess) {
@@ -222,102 +240,7 @@ export const OcrView: React.FC<OcrViewProps> = ({
           </div>
         </div>
 
-        <div className="engine-selector-bar">
-          {caps?.native_offline_available && (
-            <button
-              className={`engine-chip ${engineMode === "native" ? "active" : ""}`}
-              onClick={() => setEngineMode("native")}
-            >
-              <Cpu size={14} /> {t.ocr.nativeEngine}
-            </button>
-          )}
-          <button
-            className={`engine-chip ${engineMode === "wasm" ? "active" : ""}`}
-            onClick={() => setEngineMode("wasm")}
-          >
-            <Globe size={14} /> {t.ocr.wasmEngine}
-          </button>
-          <button
-            className={`engine-chip ${engineMode === "ai" ? "active" : ""}`}
-            onClick={() => setEngineMode("ai")}
-          >
-            <Bot size={14} /> {t.ocr.aiEngine}
-          </button>
-
-          {engineMode === "wasm" && (
-            <select
-              className="mini-select"
-              value={wasmLang}
-              onChange={(e) => setWasmLang(e.target.value)}
-            >
-              <option value="chi_sim+eng">中文+EN (chi_sim+eng)</option>
-              <option value="eng">English (eng)</option>
-              <option value="chi_tra+eng">繁中+EN (chi_tra+eng)</option>
-            </select>
-          )}
-
-          {engineMode === "ai" && (
-            <button
-              className="btn btn-sm btn-ghost"
-              onClick={() => setShowAiConfig((v) => !v)}
-            >
-              <Settings2 size={15} /> {t.ocr.apiConfig}
-            </button>
-          )}
-        </div>
-
-        {engineMode === "ai" && showAiConfig && (
-          <div className="ai-config-box">
-            <div className="form-row-2col">
-              <label>
-                <span>OpenAI API Base URL</span>
-                <input
-                  type="text"
-                  placeholder="https://api.openai.com/v1"
-                  value={aiCfg.apiBase}
-                  onChange={(e) =>
-                    saveAiCfg({ ...aiCfg, apiBase: e.target.value })
-                  }
-                />
-              </label>
-              <label>
-                <span>Vision Model</span>
-                <input
-                  type="text"
-                  placeholder="gpt-4o-mini / gemini-2.5-flash"
-                  value={aiCfg.model}
-                  onChange={(e) =>
-                    saveAiCfg({ ...aiCfg, model: e.target.value })
-                  }
-                />
-              </label>
-            </div>
-            <label>
-              <span>API Key</span>
-              <input
-                type="password"
-                placeholder="sk-..."
-                value={aiCfg.apiKey}
-                onChange={(e) =>
-                  saveAiCfg({ ...aiCfg, apiKey: e.target.value })
-                }
-              />
-            </label>
-          </div>
-        )}
-
-        <div className="ocr-image-box">
-          {sourceImage ? (
-            <img src={sourceImage} alt="OCR source" />
-          ) : (
-            <div className="empty-placeholder">
-              <ScanText size={40} strokeWidth={1.4} />
-              <p>{t.ocr.emptyTitle}</p>
-              <span>{t.ocr.emptySub}</span>
-            </div>
-          )}
-        </div>
-
+        {/* Start OCR Button moved up into top control slot (Item #10) */}
         <button
           className="btn btn-primary btn-block"
           disabled={!sourceImage || running}
@@ -335,12 +258,28 @@ export const OcrView: React.FC<OcrViewProps> = ({
             </>
           )}
         </button>
+
+        <div className="ocr-image-box">
+          {sourceImage ? (
+            <img src={sourceImage} alt="OCR source" />
+          ) : (
+            <div
+              className="empty-placeholder"
+              title={`${t.ocr.emptyTitle} · ${t.ocr.emptySub}`}
+            >
+              <ScanText size={40} strokeWidth={1.4} />
+              <p>{lang === "zh" ? "暂无待识别图像" : "No Image Loaded"}</p>
+            </div>
+          )}
+        </div>
       </section>
 
       <section className="glass-card ocr-pane">
         <div className="card-header-bar">
-          <div>
-            <h3>{t.ocr.resultTitle}</h3>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <h3>
+              <FileText size={18} className="accent-icon" /> {t.ocr.resultTitle}
+            </h3>
             {ocrResult && (
               <span className="meta-tag">
                 {ocrResult.engine} · {ocrResult.elapsed_ms}ms ·{" "}
@@ -348,36 +287,37 @@ export const OcrView: React.FC<OcrViewProps> = ({
               </span>
             )}
           </div>
-          <div className="action-btn-group">
-            <button
-              className="btn btn-sm btn-ghost"
-              disabled={!editableText}
-              onClick={handleMergeLines}
-            >
-              <WrapText size={15} /> {t.ocr.mergeLines}
-            </button>
-            <button
-              className="btn btn-sm btn-outline"
-              disabled={!editableText}
-              onClick={() => onSendTextToAirSync(editableText)}
-            >
-              <Send size={14} /> {t.ocr.beamText}
-            </button>
-            <button
-              className="btn btn-sm btn-secondary"
-              disabled={!editableText}
-              onClick={handleExportTxt}
-            >
-              <Download size={14} /> {t.ocr.exportDoc}
-            </button>
-            <button
-              className="btn btn-sm btn-primary"
-              disabled={!editableText}
-              onClick={handleCopyResult}
-            >
-              <ClipboardCheck size={15} /> {t.ocr.copyAll}
-            </button>
-          </div>
+        </div>
+
+        <div className="centered-btn-group cols-4">
+          <button
+            className="btn btn-sm btn-outline"
+            disabled={!editableText}
+            onClick={handleMergeLines}
+          >
+            <WrapText size={14} /> {t.ocr.mergeLines}
+          </button>
+          <button
+            className="btn btn-sm btn-outline"
+            disabled={!editableText}
+            onClick={() => onSendTextToAirSync(editableText)}
+          >
+            <Send size={14} /> {t.ocr.beamText}
+          </button>
+          <button
+            className="btn btn-sm btn-secondary"
+            disabled={!editableText}
+            onClick={handleExportTxt}
+          >
+            <Download size={14} /> {t.ocr.exportDoc}
+          </button>
+          <button
+            className="btn btn-sm btn-primary"
+            disabled={!editableText}
+            onClick={handleCopyResult}
+          >
+            <ClipboardCheck size={14} /> {t.ocr.copyAll}
+          </button>
         </div>
 
         <textarea

@@ -2320,16 +2320,30 @@ textarea:focus,
   gap: 8px;
 }
 
-/* Checked = Vibrant Color (Auto-Sync); Unchecked = Grayscale (Item #3) */
+/* Checked = Vibrant Color; Unchecked = Subtle Dimmed Card (like unselected dir-tag-chip), ONLY icon turns gray (Item #17) */
 .peer-item.unchecked {
-  filter: grayscale(1);
-  opacity: 0.56;
-  background: var(--bg-sunken);
+  filter: none;
+  opacity: 0.86;
+  background: var(--bg-elevated);
   border-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.peer-item.unchecked .peer-title strong {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.peer-item.unchecked .peer-icon {
+  filter: grayscale(1);
+  opacity: 0.65;
+  background: var(--bg-sunken);
+  color: var(--text-muted);
 }
 
 .peer-item.unchecked:hover {
-  opacity: 0.78;
+  opacity: 1;
+  border-color: var(--border-strong);
 }
 
 /* Desktop Drag-and-Drop Active Highlight (Item #4) */
@@ -2756,7 +2770,7 @@ textarea:focus,
   gap: 8px;
 }
 
-/* Single-Row Compact Capture Overlay Toolbar (Item #6) */
+/* Single-Row Compact Capture Overlay Toolbar (Items #6 & #15) */
 .overlay-toolbar.overlay-toolbar-single {
   display: flex;
   flex-direction: row;
@@ -2766,7 +2780,7 @@ textarea:focus,
   padding: 5px 8px;
   white-space: nowrap;
   max-width: calc(100vw - 16px);
-  overflow-x: auto;
+  overflow: visible;
 }
 
 .overlay-toolbar-single .overlay-tool-group,
@@ -2928,4 +2942,199 @@ textarea:focus,
   color: var(--text-primary);
   font-size: 12px;
   outline: none;
+}
+
+/* ===== v0.10.0 UI & Layout Refinements (Items #8, #9, #11, #12, #15, #16) ===== */
+
+/* Item #8: Settings Passphrase Eye Toggle Button */
+.passphrase-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.passphrase-input-wrap input {
+  padding-right: 34px !important;
+}
+
+.passphrase-eye-btn {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.passphrase-eye-btn:hover {
+  color: var(--text-primary);
+  background: rgba(148, 163, 184, 0.16);
+}
+
+/* Items #9 & #11: Centered Equal-Width Button Groups with Breathing Margins (NOT 100% stretched!) */
+.hero-actions-grid.cols-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(124px, 168px));
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.wb-equal-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(104px, 148px));
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.wb-equal-row-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(98px, 142px));
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.centered-btn-group.cols-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(94px, 136px));
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  margin: 2px 0 8px;
+}
+
+.centered-btn-group.cols-4 .btn {
+  width: 100%;
+  justify-content: center;
+  min-width: 0;
+}
+
+@media (max-width: 760px) {
+  .hero-actions-grid.cols-4 {
+    grid-template-columns: repeat(2, minmax(120px, 180px));
+  }
+  .wb-equal-row-3 {
+    grid-template-columns: repeat(3, minmax(84px, 128px));
+  }
+  .wb-equal-row-4,
+  .centered-btn-group.cols-4 {
+    grid-template-columns: repeat(2, minmax(112px, 168px));
+  }
+}
+
+/* Item #12: Mobile Direct 3-Button Send Row (Album Multi, Camera, Files — NO intermediate modal!) */
+.mobile-direct-send-3col {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+}
+
+.mobile-direct-send-3col .btn {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 6px;
+  font-size: 12.5px;
+  justify-content: center;
+  gap: 5px;
+}
+
+/* Item #15: Capture Overlay Brush Width Dropdown with Live Real-Thickness Colored Bar */
+.ov-width-dropdown {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.ov-width-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.ov-width-trigger:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.ov-width-line-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.ov-width-line {
+  display: inline-block;
+  width: 22px;
+  border-radius: 99px;
+  flex-shrink: 0;
+}
+
+.ov-width-menu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  min-width: 84px;
+  padding: 4px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 60;
+}
+
+.ov-width-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: #f8fafc;
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ov-width-item:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.ov-width-item.active {
+  background: rgba(79, 140, 255, 0.3);
+}
+
+/* Item #16: Wider AirSync Top-Right Refresh Button matching OCR Paste Image width */
+.btn-header-refresh {
+  min-width: 96px;
+  justify-content: center;
 }

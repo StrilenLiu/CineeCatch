@@ -37,6 +37,10 @@ pub struct CapturedScreenPayload {
     pub scale_factor: f32,
     pub monitor_name: String,
     #[serde(default)]
+    pub monitor_x: i32,
+    #[serde(default)]
+    pub monitor_y: i32,
+    #[serde(default)]
     pub snap_rects: Vec<SnapRect>,
 }
 
@@ -266,17 +270,57 @@ pub fn format_cineecatch_filename(kind_label: &str, ext: &str) -> String {
     )
 }
 
-/// Zero-lock OS clipboard change counter on Windows (`GetClipboardSequenceNumber`).
-/// NEVER opens or locks the global clipboard, preventing any interference with Ctrl+C / Ctrl+V!
+/// Zero-lock OS clipboard change counter:
+/// - Windows: `GetClipboardSequenceNumber()` (NEVER opens or locks the global clipboard!)
+/// - macOS: `[[NSPasteboard generalPasteboard] changeCount]` via ObjC runtime (zero-lock, zero subprocess!)
 pub fn get_clipboard_sequence_number() -> Option<u32> {
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
         Some(unsafe { GetClipboardSequenceNumber() })
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_void};
+        extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(str: *const c_char) -> *mut c_void;
+            fn objc_msgSend(receiver: *mut c_void, sel: *mut c_void) -> *mut c_void;
+        }
+        unsafe {
+            let cls = objc_getClass(b"NSPasteboard\0".as_ptr() as *const c_char);
+            if cls.is_null() {
+                return None;
+            }
+            let sel_gp = sel_registerName(b"generalPasteboard\0".as_ptr() as *const c_char);
+            let pb = objc_msgSend(cls, sel_gp);
+            if pb.is_null() {
+                return None;
+            }
+            let sel_cc = sel_registerName(b"changeCount\0".as_ptr() as *const c_char);
+            let msg_send_isize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let count = msg_send_isize(pb, sel_cc);
+            Some(count as u32)
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         None
+    }
+}
+
+/// Zero-lock check on Windows: returns `true` if another application currently holds `OpenClipboard`.
+/// When busy, CineeCatch MUST NOT touch the clipboard so Ctrl+C / Ctrl+V in other apps NEVER breaks!
+pub fn is_clipboard_busy() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::DataExchange::GetOpenClipboardWindow;
+        matches!(unsafe { GetOpenClipboardWindow() }, Ok(hwnd) if !hwnd.0.is_null())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
     }
 }
 
@@ -286,9 +330,21 @@ fn win_format_available(fmt: u32) -> bool {
     unsafe { IsClipboardFormatAvailable(fmt).is_ok() }
 }
 
-/// Fast multi-format clipboard detector:
+#[cfg(target_os = "windows")]
+fn win_html_format_available() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::DataExchange::{
+        IsClipboardFormatAvailable, RegisterClipboardFormatW,
+    };
+    unsafe {
+        let fmt = RegisterClipboardFormatW(w!("HTML Format"));
+        fmt != 0 && IsClipboardFormatAvailable(fmt).is_ok()
+    }
+}
+
+/// Fast, non-intrusive multi-format clipboard detector:
 /// Checks File List -> Rich Text / HTML -> Plain Text -> Image/Screenshot.
-/// If `skip_if_matches` equals the computed fingerprint, skips heavy PNG encoding and returns `None`.
+/// Never opens the clipboard when another app holds it, and avoids triggering delayed-rendering hangs.
 pub fn detect_clipboard_change(
     app: &AppHandle,
     skip_if_matches: Option<&str>,
@@ -297,16 +353,21 @@ pub fn detect_clipboard_change(
     {
         let _ = app;
 
+        if is_clipboard_busy() {
+            return None;
+        }
+
         // On Windows, check format availability BEFORE opening clipboard to avoid triggering
         // delayed rendering (WM_RENDERFORMAT) or locking clipboard unnecessarily!
         #[cfg(target_os = "windows")]
-        let (has_hdrop, has_text, has_dib) = (
+        let (has_hdrop, has_text, has_html, has_dib) = (
             win_format_available(15), // CF_HDROP
             win_format_available(13), // CF_UNICODETEXT
+            win_html_format_available(),
             win_format_available(8) || win_format_available(17), // CF_DIB | CF_DIBV5
         );
         #[cfg(not(target_os = "windows"))]
-        let (has_hdrop, has_text, has_dib) = (true, true, true);
+        let (has_hdrop, has_text, has_html, has_dib) = (true, true, true, true);
 
         if !has_hdrop && !has_text && !has_dib {
             return None;
@@ -317,6 +378,7 @@ pub fn detect_clipboard_change(
         // 1. Check copied files in Explorer / Finder / File Manager
         if has_hdrop {
             if let Ok(paths) = cb.get().file_list() {
+                drop(cb);
                 let valid_files: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
                 if !valid_files.is_empty() {
                     let mut hasher = Sha256::new();
@@ -343,6 +405,7 @@ pub fn detect_clipboard_change(
                         fingerprint: fp,
                     });
                 }
+                return None;
             }
         }
 
@@ -350,28 +413,42 @@ pub fn detect_clipboard_change(
         if has_text {
             if let Ok(text) = cb.get_text() {
                 if !text.trim().is_empty() {
-                    if let Ok(html) = cb.get().html() {
-                        let trimmed_html = html.trim();
-                        if !trimmed_html.is_empty()
-                            && trimmed_html.contains('<')
-                            && trimmed_html != text.trim()
-                        {
-                            let mut h = Sha256::new();
-                            h.update(text.as_bytes());
-                            h.update(b"|html|");
-                            h.update(trimmed_html.as_bytes());
-                            let fp = format!("html:{}", hex::encode(h.finalize()));
+                    // Only query HTML if OS actually advertises HTML Format AND text is reasonable size
+                    // (prevents triggering heavy delayed rendering in Excel/Word/IDE!)
+                    if has_html && text.len() <= 128 * 1024 {
+                        if let Ok(html) = cb.get().html() {
+                            drop(cb);
+                            let trimmed_html = html.trim();
+                            if !trimmed_html.is_empty()
+                                && trimmed_html.contains('<')
+                                && trimmed_html != text.trim()
+                            {
+                                let mut h = Sha256::new();
+                                h.update(text.as_bytes());
+                                h.update(b"|html|");
+                                h.update(trimmed_html.as_bytes());
+                                let fp = format!("html:{}", hex::encode(h.finalize()));
+                                if skip_if_matches == Some(fp.as_str()) {
+                                    return None;
+                                }
+                                return Some(DetectedClipboard::RichText {
+                                    text,
+                                    html,
+                                    fingerprint: fp,
+                                });
+                            }
+                            let fp = format!("text:{}", sha256_hex(text.as_bytes()));
                             if skip_if_matches == Some(fp.as_str()) {
                                 return None;
                             }
-                            return Some(DetectedClipboard::RichText {
+                            return Some(DetectedClipboard::Text {
                                 text,
-                                html,
                                 fingerprint: fp,
                             });
                         }
                     }
 
+                    drop(cb);
                     let fp = format!("text:{}", sha256_hex(text.as_bytes()));
                     if skip_if_matches == Some(fp.as_str()) {
                         return None;
@@ -384,9 +461,10 @@ pub fn detect_clipboard_change(
             }
         }
 
-        // 3. Check Bitmap Image / Screenshot
+        // 3. Check Bitmap Image / Screenshot (only when neither files nor text are present)
         if has_dib {
             if let Ok(img_data) = cb.get_image() {
+                drop(cb);
                 let w = img_data.width as u32;
                 let h = img_data.height as u32;
                 if w > 0 && h > 0 && !img_data.bytes.is_empty() {
@@ -1020,6 +1098,8 @@ fn capture_monitor_snapshot(_app: &AppHandle, monitor_id: Option<u32>) -> Result
         height: h,
         scale_factor: target.scale_factor().unwrap_or(1.0),
         monitor_name: target.name().unwrap_or_else(|_| "Display".to_string()),
+        monitor_x: mon_x,
+        monitor_y: mon_y,
         snap_rects,
     })
 }
@@ -1060,12 +1140,18 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<u32>) -> Result<
     let w = dyn_img.width();
     let h = dyn_img.height();
 
-    let scale_factor = app
+    let mon_opt = app
         .available_monitors()
         .ok()
-        .and_then(|ms| ms.into_iter().nth((display_idx - 1) as usize))
+        .and_then(|ms| ms.into_iter().nth((display_idx - 1) as usize));
+    let scale_factor = mon_opt
+        .as_ref()
         .map(|m| m.scale_factor() as f32)
         .unwrap_or(2.0);
+    let (monitor_x, monitor_y) = mon_opt
+        .as_ref()
+        .map(|m| (m.position().x, m.position().y))
+        .unwrap_or((0, 0));
 
     let data_url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
     let snap_rects = collect_snap_rects_macos(w, h, scale_factor);
@@ -1075,6 +1161,8 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<u32>) -> Result<
         height: h,
         scale_factor,
         monitor_name: format!("Display {}", display_idx),
+        monitor_x,
+        monitor_y,
         snap_rects,
     })
 }
@@ -1175,19 +1263,26 @@ pub async fn trigger_region_capture_flow(
         let sf = (snapshot.scale_factor as f64).max(1.0);
         let logical_w = (snapshot.width as f64 / sf).max(320.0);
         let logical_h = (snapshot.height as f64 / sf).max(240.0);
+        let mon_x = snapshot.monitor_x;
+        let mon_y = snapshot.monitor_y;
+        let phys_w = snapshot.width;
+        let phys_h = snapshot.height;
+        let logical_x = mon_x as f64 / sf;
+        let logical_y = mon_y as f64 / sf;
 
         *cap_state.latest_snapshot.write() = Some(snapshot);
         *cap_state.restore_main_on_close.write() = restore_main;
 
-        // Borderless floating monitor-sized window (NO native fullscreen Space switch on macOS, ZERO black flash!)
-        let _overlay = tauri::WebviewWindowBuilder::new(
+        // Borderless floating monitor-sized window (NO native fullscreen Space switch on macOS,
+        // ZERO DWM/AppKit zoom animation, exact 1:1 pixel alignment!)
+        let overlay = tauri::WebviewWindowBuilder::new(
             &app,
             "capture-overlay",
             tauri::WebviewUrl::App("index.html?window=capture".into()),
         )
         .title("CineeCatch Capture")
         .decorations(false)
-        .position(0.0, 0.0)
+        .position(logical_x, logical_y)
         .inner_size(logical_w, logical_h)
         .always_on_top(true)
         .skip_taskbar(true)
@@ -1197,6 +1292,67 @@ pub async fn trigger_region_capture_flow(
         .focused(true)
         .build()
         .map_err(|e| format!("创建全屏框选窗口失败: {}", e))?;
+
+        // Lock exact physical monitor geometry so there is ZERO scale/zoom mismatch on HiDPI!
+        let _ = overlay.set_position(tauri::PhysicalPosition::new(mon_x, mon_y));
+        let _ = overlay.set_size(tauri::PhysicalSize::new(phys_w, phys_h));
+
+        // Disable Windows DWM open/zoom transition animation so capture feels 100% seamless!
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(hwnd) = overlay.hwnd() {
+                #[link(name = "dwmapi")]
+                extern "system" {
+                    fn DwmSetWindowAttribute(
+                        hwnd: *mut std::ffi::c_void,
+                        dw_attribute: u32,
+                        pv_attribute: *const std::ffi::c_void,
+                        cb_attribute: u32,
+                    ) -> i32;
+                }
+                let disable: i32 = 1; // TRUE -> DWMWA_TRANSITIONS_FORCEDISABLED = 3
+                unsafe {
+                    let _ = DwmSetWindowAttribute(
+                        hwnd.0 as *mut std::ffi::c_void,
+                        3,
+                        &disable as *const i32 as *const std::ffi::c_void,
+                        std::mem::size_of::<i32>() as u32,
+                    );
+                }
+            }
+        }
+
+        // On macOS: join all Spaces + FullScreenAuxiliary + disable window animation + shield level
+        // so entering capture NEVER jumps to another virtual Space and NEVER zooms!
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(ns_win) = overlay.ns_window() {
+                use std::ffi::{c_char, c_void};
+                extern "C" {
+                    fn sel_registerName(str: *const c_char) -> *mut c_void;
+                    fn objc_msgSend(receiver: *mut c_void, sel: *mut c_void, ...);
+                }
+                unsafe {
+                    let sel_behavior =
+                        sel_registerName(b"setCollectionBehavior:\0".as_ptr() as *const c_char);
+                    let msg_u64: unsafe extern "C" fn(*mut c_void, *mut c_void, u64) =
+                        std::mem::transmute(objc_msgSend as *const c_void);
+                    // NSWindowCollectionBehaviorCanJoinAllSpaces (1<<0) | Stationary (1<<4) | FullScreenAuxiliary (1<<8)
+                    msg_u64(ns_win, sel_behavior, (1 << 0) | (1 << 4) | (1 << 8));
+
+                    let sel_anim =
+                        sel_registerName(b"setAnimationBehavior:\0".as_ptr() as *const c_char);
+                    let msg_i64: unsafe extern "C" fn(*mut c_void, *mut c_void, i64) =
+                        std::mem::transmute(objc_msgSend as *const c_void);
+                    // NSWindowAnimationBehaviorNone = 2
+                    msg_i64(ns_win, sel_anim, 2);
+
+                    let sel_level = sel_registerName(b"setLevel:\0".as_ptr() as *const c_char);
+                    // Above menu bar & dock (NSScreenSaverWindowLevel = 1000)
+                    msg_i64(ns_win, sel_level, 1000);
+                }
+            }
+        }
 
         // Fallback safety show in case frontend paint signal is delayed > 900ms
         let fallback_app = app.clone();

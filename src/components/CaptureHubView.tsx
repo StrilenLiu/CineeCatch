@@ -133,6 +133,25 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   const activeMonitor = selectedMonitorId ?? selectedMonitor;
 
   const handleRegionCapture = async () => {
+    if (!platform.supports_screen_capture) {
+      // Mobile: pick a screenshot/photo or send current image to Whiteboard for region annotation
+      if (currentImage) {
+        onSendToWhiteboard(currentImage);
+        onToast(
+          lang === "zh"
+            ? "已进入白板标注（移动端系统不支持跨应用截屏，可先系统截屏再导入）"
+            : "Opened in Whiteboard (mobile OS restricts cross-app screen capture)",
+          "info"
+        );
+        return;
+      }
+      const picked = await pickLocalImageAsDataUrl();
+      if (picked) {
+        onImageCaptured(picked.dataUrl, picked.name);
+        onSendToWhiteboard(picked.dataUrl);
+      }
+      return;
+    }
     try {
       await startRegionCapture(activeMonitor, hideWindowOnCapture);
     } catch (err) {
@@ -141,6 +160,42 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   };
 
   const handleFullCapture = async () => {
+    if (!platform.supports_screen_capture) {
+      // Mobile: try clipboard screenshot first, otherwise open photo picker for latest system screenshot
+      try {
+        const dataUrl = await readImageFromClipboard();
+        onImageCaptured(
+          dataUrl,
+          lang === "zh" ? "系统截图" : "System Screenshot"
+        );
+        onToast(
+          lang === "zh"
+            ? "已捕获剪贴板中的系统截图"
+            : "Loaded screenshot from clipboard",
+          "success"
+        );
+        return;
+      } catch {
+        const picked = await pickLocalImageAsDataUrl();
+        if (picked) {
+          onImageCaptured(picked.dataUrl, picked.name);
+          onToast(
+            lang === "zh"
+              ? `已载入截图：${picked.name}`
+              : `Loaded screenshot: ${picked.name}`,
+            "success"
+          );
+        } else {
+          onToast(
+            lang === "zh"
+              ? "移动端受系统限制无法跨应用截屏，请先使用手机系统截屏后再导入"
+              : "Mobile OS restricts cross-app capture; take a system screenshot then import",
+            "info"
+          );
+        }
+        return;
+      }
+    }
     setBusy(true);
     try {
       const snap = await captureFullscreen(
@@ -264,34 +319,28 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
           )}
         </div>
 
-        <div
-          className={`hero-actions-grid ${
-            platform.supports_screen_capture ? "cols-4" : "cols-2"
-          }`}
-        >
-          {platform.supports_screen_capture && (
-            <>
-              <button
-                className="btn btn-primary btn-lg"
-                title={t.capture.descDesktop}
-                onClick={handleRegionCapture}
-              >
-                <Crop size={17} />
-                <span>
-                  {t.capture.regionBtn} ({captureShortcut})
-                </span>
-              </button>
+        <div className="hero-actions-grid cols-4">
+          <button
+            className="btn btn-primary btn-lg"
+            title={
+              platform.supports_screen_capture
+                ? `${t.capture.regionBtn} (${captureShortcut}) · ${t.capture.descDesktop}`
+                : t.capture.descMobile
+            }
+            onClick={handleRegionCapture}
+          >
+            <Crop size={17} />
+            <span>{t.capture.regionBtn}</span>
+          </button>
 
-              <button
-                className="btn btn-secondary btn-lg"
-                disabled={busy}
-                onClick={handleFullCapture}
-              >
-                <Camera size={17} />
-                <span>{busy ? t.capture.capturing : t.capture.fullBtn}</span>
-              </button>
-            </>
-          )}
+          <button
+            className="btn btn-secondary btn-lg"
+            disabled={busy}
+            onClick={handleFullCapture}
+          >
+            <Camera size={17} />
+            <span>{busy ? t.capture.capturing : t.capture.fullBtn}</span>
+          </button>
 
           <button
             className="btn btn-outline btn-lg"
@@ -355,14 +404,16 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
               className="preview-img"
             />
           ) : (
-            <div className="empty-placeholder">
+            <div
+              className="empty-placeholder"
+              title={
+                platform.supports_screen_capture
+                  ? t.capture.emptyHintDesktop
+                  : t.capture.emptyHintMobile
+              }
+            >
               <Crop size={40} strokeWidth={1.4} />
               <p>{t.capture.emptyTitle}</p>
-              <span>
-                {platform.supports_screen_capture
-                  ? t.capture.emptyHintDesktop
-                  : t.capture.emptyHintMobile}
-              </span>
             </div>
           )}
         </div>

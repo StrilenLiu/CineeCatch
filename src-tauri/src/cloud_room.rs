@@ -62,6 +62,7 @@ struct CloudPeerEntry {
     pub local_ips: Vec<String>,
     pub http_port: Option<u16>,
     pub last_seen: Instant,
+    pub blocked_peers: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +90,8 @@ enum RoomEnvelope {
         local_ips: Vec<String>,
         #[serde(default)]
         http_port: Option<u16>,
+        #[serde(default)]
+        blocked_peers: Vec<String>,
     },
     #[serde(rename = "leave")]
     Leave { sender_id: String },
@@ -250,7 +253,7 @@ async fn upload_encrypted_blob_https(enc_blob: Vec<u8>) -> Result<String, String
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(75))
         .connect_timeout(Duration::from_secs(10))
-        .user_agent("CineeCatch/0.9.0")
+        .user_agent("CineeCatch/0.10.0")
         .build()
         .map_err(|e| format!("HTTPS client init failed: {}", e))?;
 
@@ -663,6 +666,7 @@ impl CloudRoomState {
 
         let mut peers: Vec<CloudPeer> = peers_map
             .values()
+            .filter(|p| !self.p2p_state.is_blocked_by_peer(&p.blocked_peers))
             .map(|p| CloudPeer {
                 device_id: p.device_id.clone(),
                 device_name: p.device_name.clone(),
@@ -685,6 +689,47 @@ impl CloudRoomState {
 
     fn emit_status(&self) {
         let _ = self.app_handle.emit("cloud://status", self.get_status());
+    }
+
+    pub fn broadcast_presence_now(&self) {
+        let sess_info = self
+            .session
+            .read()
+            .as_ref()
+            .map(|s| (s.client.clone(), s.topic.clone(), s.cipher_key));
+        let Some((client, topic, cipher_key)) = sess_info else {
+            return;
+        };
+        let (my_id, my_name, my_os, my_ip, my_port) = {
+            let p = self.p2p_state.profile.read();
+            (
+                p.device_id.clone(),
+                p.device_name.clone(),
+                p.os.clone(),
+                p.local_ip.clone(),
+                p.http_port,
+            )
+        };
+        let blocked = self.p2p_state.get_blocked_peers_vec();
+        let env = RoomEnvelope::Presence {
+            sender_id: my_id,
+            sender_name: my_name,
+            os: my_os,
+            reply_needed: false,
+            local_ip: if my_ip.is_empty() || my_ip == "127.0.0.1" {
+                None
+            } else {
+                Some(my_ip)
+            },
+            local_ips: list_all_lan_ipv4s(),
+            http_port: Some(my_port),
+            blocked_peers: blocked,
+        };
+        tauri::async_runtime::spawn(async move {
+            if let Ok(pkt) = encrypt_envelope(&cipher_key, &env) {
+                let _ = client.publish(&topic, QoS::AtMostOnce, false, pkt).await;
+            }
+        });
     }
 
     pub async fn leave_room(&self) {
@@ -804,6 +849,7 @@ impl CloudRoomState {
                             },
                             local_ips: list_all_lan_ipv4s(),
                             http_port: Some(my_port),
+                            blocked_peers: hb_state.p2p_state.get_blocked_peers_vec(),
                         };
                         if let Ok(pkt) = encrypt_envelope(&cipher_key, &env) {
                             let _ = hb_client.publish(&hb_topic, QoS::AtMostOnce, false, pkt).await;
@@ -854,6 +900,7 @@ impl CloudRoomState {
                                         },
                                         local_ips: list_all_lan_ipv4s(),
                                         http_port: Some(my_port),
+                                        blocked_peers: loop_state.p2p_state.get_blocked_peers_vec(),
                                     },
                                 ) {
                                     let _ = loop_client.publish(&loop_topic, QoS::AtMostOnce, false, pkt).await;
@@ -2050,11 +2097,13 @@ async fn handle_decrypted_envelope(
             local_ip,
             local_ips,
             http_port,
+            blocked_peers,
         } => {
             if sender_id == my_id {
                 return;
             }
-            let is_new = {
+            let incoming_blocked: HashSet<String> = blocked_peers.into_iter().collect();
+            let changed = {
                 let mut peers = state.peers.write();
                 // Evict any stale duplicate peer with the same (device_name, os) under an old device_id!
                 let name_lc = sender_name.trim().to_lowercase();
@@ -2064,7 +2113,9 @@ async fn handle_decrypted_envelope(
                         || entry.device_name.trim().to_lowercase() != name_lc
                         || entry.os.trim().to_lowercase() != os_lc
                 });
-                let existed = peers.contains_key(&sender_id);
+                let prev_blocked = peers.get(&sender_id).map(|e| e.blocked_peers.clone());
+                let existed = prev_blocked.is_some();
+                let blocked_changed = prev_blocked.as_ref() != Some(&incoming_blocked);
                 peers.insert(
                     sender_id.clone(),
                     CloudPeerEntry {
@@ -2075,9 +2126,10 @@ async fn handle_decrypted_envelope(
                         local_ips,
                         http_port,
                         last_seen: Instant::now(),
+                        blocked_peers: incoming_blocked,
                     },
                 );
-                !existed
+                !existed || blocked_changed
             };
 
             if reply_needed {
@@ -2097,12 +2149,13 @@ async fn handle_decrypted_envelope(
                     },
                     local_ips: list_all_lan_ipv4s(),
                     http_port: Some(my_port),
+                    blocked_peers: state.p2p_state.get_blocked_peers_vec(),
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &reply) {
                     let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
                 }
             }
-            if is_new {
+            if changed {
                 state.emit_status();
             }
         }

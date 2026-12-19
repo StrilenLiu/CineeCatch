@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
+  ChevronDown,
   Circle,
   Copy,
   Download,
@@ -147,6 +148,8 @@ export const CaptureOverlayWindow: React.FC = () => {
   >(null);
   const [strokeColor, setStrokeColor] = useState("#ff3b30");
   const [strokeWidth, setStrokeWidth] = useState(3);
+  const [widthMenuOpen, setWidthMenuOpen] = useState(false);
+  const [viewportTick, setViewportTick] = useState(0);
   const [shapes, setShapes] = useState<AnnotationShape[]>([]);
   const [draftShape, setDraftShape] = useState<AnnotationShape | null>(null);
   const [badgeCounter, setBadgeCounter] = useState(1);
@@ -183,16 +186,34 @@ export const CaptureOverlayWindow: React.FC = () => {
     });
   }, []);
 
-  // Reveal overlay window ONLY AFTER screenshot has painted onto canvas (ZERO black flash!)
+  // Keep canvas locked to exact viewport dimensions when HiDPI physical size settles
   useEffect(() => {
-    if (!imgEl || revealedRef.current) return;
+    const onResize = () => setViewportTick((t) => t + 1);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Reveal overlay window ONLY AFTER screenshot has painted 1:1 onto full-monitor canvas (ZERO flash & ZERO zoom!)
+  useEffect(() => {
+    if (!imgEl || !snapshot || revealedRef.current) return;
     revealedRef.current = true;
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        overlayReadyShow().catch(() => {});
-      });
-    });
-  }, [imgEl]);
+    const expectedW = Math.round(snapshot.width / (window.devicePixelRatio || snapshot.scale_factor || 1));
+    let tries = 0;
+    const waitAndReveal = () => {
+      tries += 1;
+      if (Math.abs(window.innerWidth - expectedW) <= 4 || tries >= 12) {
+        setViewportTick((t) => t + 1);
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            overlayReadyShow().catch(() => {});
+          });
+        });
+      } else {
+        requestAnimationFrame(waitAndReveal);
+      }
+    };
+    requestAnimationFrame(waitAndReveal);
+  }, [imgEl, snapshot]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -301,6 +322,7 @@ export const CaptureOverlayWindow: React.FC = () => {
     const dpr = window.devicePixelRatio || 1;
     canvas.width = Math.round(vw * dpr);
     canvas.height = Math.round(vh * dpr);
+    void viewportTick;
 
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
@@ -376,7 +398,7 @@ export const CaptureOverlayWindow: React.FC = () => {
         ctx.strokeRect(hoverSnap.x, hoverSnap.y, hoverSnap.w, hoverSnap.h);
       }
     }
-  }, [imgEl, crop, hoverSnap, shapes, draftShape]);
+  }, [imgEl, crop, hoverSnap, shapes, draftShape, viewportTick]);
 
   // Render 12× Pixel-Level Magnifier Loupe around active cursor / corner / edge!
   useEffect(() => {
@@ -980,17 +1002,50 @@ export const CaptureOverlayWindow: React.FC = () => {
                 onClick={() => setStrokeColor(c)}
               />
             ))}
-            <select
-              className="ov-width-select"
-              title="线条粗细"
-              value={strokeWidth}
-              onChange={(e) => setStrokeWidth(Number(e.target.value))}
-            >
-              <option value={2}>2px</option>
-              <option value={3}>3px</option>
-              <option value={5}>5px</option>
-              <option value={8}>8px</option>
-            </select>
+            <div className="ov-width-dropdown">
+              <button
+                type="button"
+                className="ov-width-trigger"
+                title="线条粗细"
+                onClick={() => setWidthMenuOpen((o) => !o)}
+              >
+                <span
+                  className="ov-width-line"
+                  style={{
+                    height: `${strokeWidth}px`,
+                    backgroundColor: strokeColor,
+                  }}
+                />
+                <span>{strokeWidth}px</span>
+                <ChevronDown size={12} />
+              </button>
+              {widthMenuOpen && (
+                <div className="ov-width-menu">
+                  {[2, 3, 5, 8].map((w) => (
+                    <button
+                      key={w}
+                      type="button"
+                      className={`ov-width-item ${strokeWidth === w ? "active" : ""}`}
+                      onClick={() => {
+                        setStrokeWidth(w);
+                        setWidthMenuOpen(false);
+                      }}
+                    >
+                      <span className="ov-width-line-wrap">
+                        <span
+                          className="ov-width-line"
+                          style={{
+                            height: `${w}px`,
+                            backgroundColor: strokeColor,
+                          }}
+                        />
+                      </span>
+                      <span>{w}px</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="overlay-divider" />

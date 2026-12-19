@@ -35,7 +35,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.9.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.10.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底根治系统拷贝粘贴失灵</strong>：无已勾选在线设备或关闭自动同步时完全不碰系统剪贴板；Windows 增加 <code>GetOpenClipboardWindow()</code> 零锁占用检测与 420ms 稳定防抖并放至后台线程；macOS 接入零锁原生 <code>NSPasteboard.changeCount</code>，彻底杜绝抢锁与延迟渲染卡顿。
+                  </li>
+                  <li>
+                    <strong>设备双向互检互看 & 柔和未勾选样式</strong>：一方取消勾选另一方后，对端立即隐身不可见且暂停同步，需双方彼此勾选才可互看互传；未勾选设备改为柔和暗色卡片，仅图标变灰。
+                  </li>
+                  <li>
+                    <strong>零缩放无感截屏过渡 & 笔刷粗细真实预览</strong>：Windows 禁用 DWM 弹出缩放动画并物理像素 1:1 对齐；macOS 锁定全空间浮动无动画窗口彻底消除虚拟屏切换；截屏工具条笔刷下拉支持实时粗细与当前颜色横线直观预览。
+                  </li>
+                  <li>
+                    <strong>全面精简布局与移动端直达优化</strong>：设置窗密码口令默认 <code>*</code> 隐藏并配小眼睛切换（重开自动隐藏）；OCR 识别引擎与 AI 接口移入设置窗，结果区新增图标及居中四等宽按钮组；截图/白板按钮组居中留白；按钮简名为「区域截图」「全屏截图」「导入图片」并同步至移动端；iOS 快传改为「相册多选 / 拍照即传 / 选择文件」三钮直达，移除多余弹窗；刷新按钮加宽对齐。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.9.0</h4>
                 <ul>
                   <li>
                     <strong>彻底根除跨网文件传输失败与卡慢（底层三大根因修复）</strong>：修复 E2EE HTTPS 中继解密魔数 <code>0xCE</code> 未识别导致 100% 退化至限流 MQTT 的致命 Bug；修复重试时 <code>cancelled_ids</code> 误拦截导致重传无效的问题；升级三节点高速 HTTPS 加密中继（<code>tmpfiles.org</code> / <code>litterbox</code> / <code>temp.sh</code> 自动重试）与多网卡并行局域网直连探测 + 60 秒路由缓存。
@@ -173,7 +191,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.9.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.10.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Zero-Interference OS Copy/Paste Reliability</strong>: Never opens the OS clipboard when auto-sync is off or no peers are checked; added Windows <code>GetOpenClipboardWindow()</code> busy guard + 420ms settle debounce on a background thread and zero-lock native macOS <code>NSPasteboard.changeCount</code>.
+                  </li>
+                  <li>
+                    <strong>Mutual Bidirectional Peer Checking & Subtle Unchecked Style</strong>: Unchecking a peer hides you from that peer immediately until both sides check each other; unchecked cards now use a subtle dimmed card style with only the device icon desaturated.
+                  </li>
+                  <li>
+                    <strong>Zero-Zoom Seamless Capture & Live Brush Width Preview</strong>: Disabled Windows DWM window-open zoom animation with exact physical 1:1 monitor alignment; locked macOS overlay to <code>CanJoinAllSpaces | FullScreenAuxiliary</code> with animation disabled (zero Space switching); upgraded capture stroke-width dropdown with real-thickness colored line previews.
+                  </li>
+                  <li>
+                    <strong>Cleaner Centered Layout & Direct iOS Actions</strong>: Masked Settings room passphrase with an Eye toggle (resets hidden on reopen); moved OCR engines & AI config into Settings; centered equal-width button groups across Capture, Whiteboard & OCR; shortened capture button labels & added mobile capture buttons; replaced mobile send sheet with 3 direct buttons (Album, Camera, Files); widened AirSync Refresh button.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.9.0</h4>
                 <ul>
                   <li>
                     <strong>Root-Cause Fix for Fast, Reliable File Transfers</strong>: Fixed the <code>MAGIC_RELAY_BLOB (0xCE)</code> decrypt bug that forced all HTTPS relay transfers to fail back to throttled MQTT; separated in-flight tracking from <code>cancelled_ids</code> so retries always work; added parallel multi-IP LAN probing with 60s route caching and 3-host HTTPS relay retries.

@@ -369,9 +369,15 @@ export async function openMultipleFolders(filePaths: string[]): Promise<void> {
   return invoke<void>("open_multiple_folders", { filePaths });
 }
 
-export async function p2pSetSyncPeers(peerIds: string[]): Promise<void> {
+export async function p2pSetSyncPeers(
+  peerIds: string[],
+  blockedKeys?: string[]
+): Promise<void> {
   if (!isTauriRuntime()) return;
-  return invoke<void>("p2p_set_sync_peers", { peerIds });
+  return invoke<void>("p2p_set_sync_peers", {
+    peerIds,
+    blockedKeys: blockedKeys ?? null,
+  });
 }
 
 export async function p2pSyncClipboardOnce(): Promise<boolean> {

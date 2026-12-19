@@ -285,7 +285,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     directTarget?: DirectTarget;
   } | null>(null);
   const [sending, setSending] = useState(false);
-  const [showMobilePickSheet, setShowMobilePickSheet] = useState(false);
 
   // Target Destination Folder Tags (Item #3)
   const [targetDirTags, setTargetDirTags] = useState<string[]>(() =>
@@ -367,13 +366,30 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Sync checked peers to Rust backend so unchecked (grayscale) peers NEVER receive auto-synced clipboard!
+  // Sync checked & unchecked (blocked) peers to Rust backend for mutual visibility & clipboard sync (Items #2 & #7)
   useEffect(() => {
     const merged = Array.from(
       new Set([...selectedLanIds, ...selectedCloudIds])
     );
-    p2pSetSyncPeers(merged).catch(() => {});
-  }, [selectedLanIds, selectedCloudIds]);
+    const blocked = new Set<string>();
+    const prefs = loadPeerSyncPrefs();
+    for (const [id, enabled] of Object.entries(prefs)) {
+      if (enabled === false) blocked.add(id);
+    }
+    for (const p of peers) {
+      if (!selectedLanIds.includes(p.device_id)) {
+        blocked.add(p.device_id);
+        blocked.add(`${p.device_name.trim().toLowerCase()}::${p.os.trim().toLowerCase()}`);
+      }
+    }
+    for (const cp of cloudStatus.peers) {
+      if (!selectedCloudIds.includes(cp.device_id)) {
+        blocked.add(cp.device_id);
+        blocked.add(`${cp.device_name.trim().toLowerCase()}::${cp.os.trim().toLowerCase()}`);
+      }
+    }
+    p2pSetSyncPeers(merged, Array.from(blocked)).catch(() => {});
+  }, [selectedLanIds, selectedCloudIds, peers, cloudStatus.peers]);
 
   const refreshStatus = async () => {
     try {
@@ -1238,7 +1254,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             {totalOnlineCount})
           </h3>
           <button
-            className="btn btn-sm btn-outline"
+            className="btn btn-sm btn-outline btn-header-refresh"
             title={t.sync.refreshBtn}
             onClick={refreshStatus}
           >
@@ -1705,34 +1721,53 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             </div>
           </button>
 
-          <button
-            data-drop-zone="send-files"
-            className={`wide-action-card compact-wide-btn accent ${
-              dropHover?.kind === "send-files" ? "drop-active" : ""
-            }`}
-            title={t.sync.sendFileSub}
-            disabled={sending}
-            onClick={() => {
-              if (platform.is_mobile) {
-                setShowMobilePickSheet(true);
-              } else {
-                handleDesktopPickAndSendFiles();
-              }
-            }}
-          >
-            <div className="wide-card-row1">
-              {platform.is_mobile ? (
-                <Images size={18} className="accent-icon" />
-              ) : (
-                <FileUp size={18} className="accent-icon" />
-              )}
-              <strong>
-                {dropHover?.kind === "send-files"
-                  ? t.sync.dropSendHint
-                  : t.sync.sendFileTitle}
-              </strong>
+          {platform.is_mobile ? (
+            <div className="mobile-direct-send-3col">
+              <button
+                className="btn btn-primary"
+                disabled={sending}
+                onClick={() => photoInputRef.current?.click()}
+              >
+                <Images size={15} />
+                <span>{t.sync.albumMulti}</span>
+              </button>
+              <button
+                className="btn btn-secondary"
+                disabled={sending}
+                onClick={() => cameraInputRef.current?.click()}
+              >
+                <Camera size={15} />
+                <span>{t.sync.cameraShot}</span>
+              </button>
+              <button
+                className="btn btn-outline"
+                disabled={sending}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <FileUp size={15} />
+                <span>{t.sync.browseFile}</span>
+              </button>
             </div>
-          </button>
+          ) : (
+            <button
+              data-drop-zone="send-files"
+              className={`wide-action-card compact-wide-btn accent ${
+                dropHover?.kind === "send-files" ? "drop-active" : ""
+              }`}
+              title={t.sync.sendFileSub}
+              disabled={sending}
+              onClick={handleDesktopPickAndSendFiles}
+            >
+              <div className="wide-card-row1">
+                <FileUp size={18} className="accent-icon" />
+                <strong>
+                  {dropHover?.kind === "send-files"
+                    ? t.sync.dropSendHint
+                    : t.sync.sendFileTitle}
+                </strong>
+              </div>
+            </button>
+          )}
         </div>
 
         {/* Staged Image Bar (from Capture / Whiteboard handoff) */}
@@ -1761,19 +1796,20 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </div>
         )}
 
-        {/* 3. Resizable Text Composer + Well-Proportioned Send Button (Fixed Item #9) */}
+        {/* 3. Resizable Text Composer + Well-Proportioned Send Button (Items #9 & #20) */}
         <div className="text-composer-stack">
           <textarea
             rows={3}
             className="resizable-beam-textarea"
-            placeholder={t.sync.textPlaceholder}
+            title={t.sync.textPlaceholder}
+            placeholder={lang === "zh" ? "暂无文字" : "No text yet"}
             value={stagedText}
             onChange={(e) => onSetStagedText(e.target.value)}
           />
-          <div className="text-composer-footer">
-            <span className="meta-tag">{t.sync.sendTextSub}</span>
+          <div className="text-composer-footer" style={{ justifyContent: "flex-end" }}>
             <button
               className="btn btn-primary send-text-compact-btn"
+              title={t.sync.sendTextSub}
               disabled={sending || !stagedText.trim()}
               onClick={() => executeSendText(stagedText)}
             >
@@ -1782,7 +1818,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </div>
         </div>
 
-        {/* 4. Transfer History with Batch Open / Open Folder Menus & Resend (Items #1 & #8) */}
+        {/* 4. Transfer History with Batch Open / Open Folder Menus & Resend (Items #1, #8 & #21) */}
         <div className="transfer-history-section">
           <div className="history-header-row">
             <h4>
@@ -1795,7 +1831,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
           <div className="transfer-list">
             {history.length === 0 ? (
-              <p className="muted-text empty-hist">{t.sync.emptyHistory}</p>
+              <p className="muted-text empty-hist" title={t.sync.emptyHistory}>
+                {lang === "zh" ? "暂无收发记录" : "No transfer records"}
+              </p>
             ) : (
               history.map((item) => {
                 const allPaths =
@@ -1987,58 +2025,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </div>
         </div>
       </section>
-
-      {/* Mobile Action Sheet for "发送照片或文件" (Item #15) */}
-      {showMobilePickSheet && (
-        <div
-          className="modal-backdrop"
-          onClick={() => setShowMobilePickSheet(false)}
-        >
-          <div
-            className="glass-card mobile-pick-sheet"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="card-header-bar" style={{ marginBottom: 8 }}>
-              <h3>{t.sync.sendFileTitle}</h3>
-              <button
-                className="btn btn-sm btn-ghost"
-                onClick={() => setShowMobilePickSheet(false)}
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="mobile-pick-options">
-              <button
-                className="btn btn-primary btn-block"
-                onClick={() => {
-                  setShowMobilePickSheet(false);
-                  photoInputRef.current?.click();
-                }}
-              >
-                <Images size={16} /> {t.sync.albumMulti}
-              </button>
-              <button
-                className="btn btn-secondary btn-block"
-                onClick={() => {
-                  setShowMobilePickSheet(false);
-                  cameraInputRef.current?.click();
-                }}
-              >
-                <Camera size={16} /> {t.sync.cameraShot}
-              </button>
-              <button
-                className="btn btn-outline btn-block"
-                onClick={() => {
-                  setShowMobilePickSheet(false);
-                  fileInputRef.current?.click();
-                }}
-              >
-                <FileUp size={16} /> {t.sync.browseFile}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* History Right-Click / Long-Press Context Menu */}
       {histCtxMenu && (

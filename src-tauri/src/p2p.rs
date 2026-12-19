@@ -1,7 +1,7 @@
 use crate::{
     capture::{
         decode_base64_bytes_clean, detect_clipboard_change, get_clipboard_sequence_number,
-        write_files_clipboard_internal, write_html_clipboard_internal,
+        is_clipboard_busy, write_files_clipboard_internal, write_html_clipboard_internal,
         write_image_clipboard_internal, write_text_clipboard_internal, DetectedClipboard,
         LiveClipboardState,
     },
@@ -92,6 +92,7 @@ struct PeerEntry {
     pub pin_required: bool,
     pub last_seen: Instant,
     pub manual: bool,
+    pub blocked_peers: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +148,8 @@ struct DiscoveryPacket {
     os: String,
     http_port: u16,
     pin_required: bool,
+    #[serde(default)]
+    blocked_peers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +184,8 @@ pub struct P2pState {
     pub suppress_auto_sync_until: RwLock<Instant>,
     /// Only peers checked by the user in AirSync participate in real-time shared clipboard!
     pub selected_sync_peers: RwLock<HashSet<String>>,
+    /// Peers explicitly UNCHECKED by this device (broadcast in Presence/UDP so unchecked peers cannot see us!)
+    pub blocked_peers: RwLock<HashSet<String>>,
     pub active_controls: RwLock<HashMap<String, watch::Sender<TransferControl>>>,
     pub settings_state: Arc<SettingsState>,
     pub app_handle: AppHandle,
@@ -386,15 +391,9 @@ impl P2pState {
             saved.device_name.clone()
         };
 
-        // Record initial OS clipboard sequence number without locking clipboard unnecessarily
+        // Record initial OS clipboard sequence number ONLY — NEVER open/lock clipboard on startup!
         let init_seq = get_clipboard_sequence_number();
-        let (init_fp, init_live) = match detect_clipboard_change(&app_handle, None) {
-            Some(det) => (
-                det.fingerprint().to_string(),
-                det.to_live_state(&dev_name, "local"),
-            ),
-            None => (String::new(), LiveClipboardState::default()),
-        };
+        let (init_fp, init_live) = (String::new(), LiveClipboardState::default());
 
         let save_dir_str = resolved_save_dir.to_string_lossy().to_string();
         settings_state.sync_p2p_fields(
@@ -432,6 +431,7 @@ impl P2pState {
             last_clipboard_seq: RwLock::new(init_seq),
             suppress_auto_sync_until: RwLock::new(Instant::now()),
             selected_sync_peers: RwLock::new(HashSet::new()),
+            blocked_peers: RwLock::new(HashSet::new()),
             active_controls: RwLock::new(HashMap::new()),
             settings_state,
             app_handle,
@@ -482,14 +482,38 @@ impl P2pState {
             .find(|p| p.device_id == device_id)
     }
 
+    pub fn get_blocked_peers_vec(&self) -> Vec<String> {
+        self.blocked_peers.read().iter().cloned().collect()
+    }
+
+    pub fn is_blocked_by_peer(&self, peer_blocked: &HashSet<String>) -> bool {
+        if peer_blocked.is_empty() {
+            return false;
+        }
+        let prof = self.profile.read();
+        if peer_blocked.contains(&prof.device_id) {
+            return true;
+        }
+        let my_key = format!(
+            "{}::{}",
+            prof.device_name.trim().to_lowercase(),
+            prof.os.trim().to_lowercase()
+        );
+        peer_blocked.contains(&my_key)
+    }
+
     pub fn list_peers(&self) -> Vec<PeerDevice> {
         let now = Instant::now();
         let mut peers = self.peers.write();
         peers.retain(|_, p| p.manual || now.duration_since(p.last_seen) < Duration::from_secs(25));
 
-        // Strictly deduplicate same-name+OS devices, keeping only the freshest entry!
+        // Strictly deduplicate same-name+OS devices, keeping only the freshest entry,
+        // and hide any peer that has unchecked (blocked) this device!
         let mut dedup: HashMap<String, PeerDevice> = HashMap::new();
         for p in peers.values() {
+            if self.is_blocked_by_peer(&p.blocked_peers) {
+                continue;
+            }
             let key = format!(
                 "{}::{}",
                 p.device_name.trim().to_lowercase(),
@@ -1306,6 +1330,7 @@ pub async fn broadcast_presence_once(sock: &tokio::net::UdpSocket, state: &Arc<P
             os: prof.os.clone(),
             http_port: prof.http_port,
             pin_required: !prof.pin_code.is_empty(),
+            blocked_peers: state.get_blocked_peers_vec(),
         }
     };
 
@@ -1350,9 +1375,12 @@ async fn start_discovery_service(state: Arc<P2pState>) {
                     continue;
                 }
                 let ip_str = remote.ip().to_string();
-                let is_new = {
+                let incoming_blocked: HashSet<String> = pkt.blocked_peers.into_iter().collect();
+                let changed = {
                     let mut peers = state.peers.write();
-                    let existed = peers.contains_key(&pkt.device_id);
+                    let prev_blocked = peers.get(&pkt.device_id).map(|e| e.blocked_peers.clone());
+                    let existed = prev_blocked.is_some();
+                    let blocked_changed = prev_blocked.as_ref() != Some(&incoming_blocked);
                     peers.insert(
                         pkt.device_id.clone(),
                         PeerEntry {
@@ -1364,11 +1392,12 @@ async fn start_discovery_service(state: Arc<P2pState>) {
                             pin_required: pkt.pin_required,
                             last_seen: Instant::now(),
                             manual: false,
+                            blocked_peers: incoming_blocked,
                         },
                     );
-                    !existed
+                    !existed || blocked_changed
                 };
-                if is_new {
+                if changed {
                     let _ = state.app_handle.emit("p2p://peers-updated", state.list_peers());
                 }
             }
@@ -1394,10 +1423,10 @@ async fn start_clipboard_auto_sync(
 
     #[cfg(not(target_os = "ios"))]
     {
-    let poll_ms = if cfg!(target_os = "windows") {
-        450
+    let poll_ms = if cfg!(any(target_os = "windows", target_os = "macos")) {
+        500
     } else {
-        1300
+        1500
     };
     let mut interval = tokio::time::interval(Duration::from_millis(poll_ms));
     loop {
@@ -1408,68 +1437,87 @@ async fn start_clipboard_auto_sync(
             continue;
         }
 
-        // On Windows: ZERO clipboard lock unless OS sequence number incremented!
-        if let Some(seq) = get_clipboard_sequence_number() {
-            let changed = {
-                let mut last = state.last_clipboard_seq.write();
-                if *last == Some(seq) {
-                    false
-                } else {
-                    *last = Some(seq);
-                    true
-                }
-            };
-            if !changed {
-                continue;
-            }
-            // Wait 180ms so the source application finishes writing all formats & releases OpenClipboard!
-            tokio::time::sleep(Duration::from_millis(180)).await;
-        }
-
-        let prev_fp = state.last_clipboard_fingerprint.read().clone();
-        let detected = match detect_clipboard_change(&state.app_handle, Some(&prev_fp)) {
-            Some(d) => d,
-            None => continue,
-        };
-
-        *state.last_clipboard_fingerprint.write() = detected.fingerprint().to_string();
-
+        // CRITICAL (#6): Check if auto-sync is enabled AND at least one peer is checked
+        // BEFORE ever touching or opening the OS clipboard!
         let (auto_sync, dev_name) = {
             let p = state.profile.read();
             (p.auto_sync_clipboard, p.device_name.clone())
         };
 
         let selected_ids: HashSet<String> = state.selected_sync_peers.read().clone();
-        let lan_targets: Vec<PeerDevice> = state
-            .list_peers()
-            .into_iter()
-            .filter(|p| selected_ids.contains(&p.device_id))
-            .collect();
-
-        let cloud_status = cloud_state.get_status();
-        let cloud_targets: Vec<String> = if cloud_status.connected {
-            cloud_status
-                .peers
+        let lan_targets: Vec<PeerDevice> = if auto_sync && !selected_ids.is_empty() {
+            state
+                .list_peers()
                 .into_iter()
-                .filter(|cp| selected_ids.contains(&cp.device_id))
-                .map(|cp| cp.device_id)
+                .filter(|p| selected_ids.contains(&p.device_id))
                 .collect()
+        } else {
+            Vec::new()
+        };
+        let cloud_targets: Vec<String> = if auto_sync && !selected_ids.is_empty() {
+            let cloud_status = cloud_state.get_status();
+            if cloud_status.connected {
+                cloud_status
+                    .peers
+                    .into_iter()
+                    .filter(|cp| selected_ids.contains(&cp.device_id))
+                    .map(|cp| cp.device_id)
+                    .collect()
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
 
         let has_checked_peers = !lan_targets.is_empty() || !cloud_targets.is_empty();
-
-        let sync_badge = if auto_sync && has_checked_peers {
-            "auto_synced"
-        } else {
-            "local"
-        };
-        state.update_live_clipboard(detected.to_live_state(&dev_name, sync_badge));
-
         if !auto_sync || !has_checked_peers {
+            // Keep sequence counter up to date without EVER locking the clipboard
+            *state.last_clipboard_seq.write() = get_clipboard_sequence_number();
             continue;
         }
+
+        // Zero-lock change counter on Windows (GetClipboardSequenceNumber) & macOS (NSPasteboard.changeCount)!
+        if let Some(seq) = get_clipboard_sequence_number() {
+            let changed = {
+                let last = state.last_clipboard_seq.read();
+                *last != Some(seq)
+            };
+            if !changed {
+                continue;
+            }
+            // Wait 420ms so the source app finishes writing all formats & releases OpenClipboard
+            tokio::time::sleep(Duration::from_millis(420)).await;
+
+            // If another app is STILL writing or holding OpenClipboard, defer to next tick!
+            if is_clipboard_busy() {
+                continue;
+            }
+            let seq_after = get_clipboard_sequence_number();
+            if seq_after != Some(seq) {
+                // Sequence is still mutating rapidly; wait until it settles!
+                continue;
+            }
+            *state.last_clipboard_seq.write() = seq_after;
+        } else if is_clipboard_busy() {
+            continue;
+        }
+
+        let prev_fp = state.last_clipboard_fingerprint.read().clone();
+        let app_for_clip = state.app_handle.clone();
+        let detected = match tokio::task::spawn_blocking(move || {
+            detect_clipboard_change(&app_for_clip, Some(&prev_fp))
+        })
+        .await
+        .ok()
+        .flatten()
+        {
+            Some(d) => d,
+            None => continue,
+        };
+
+        *state.last_clipboard_fingerprint.write() = detected.fingerprint().to_string();
+        state.update_live_clipboard(detected.to_live_state(&dev_name, "auto_synced"));
 
         let _ = dispatch_detected_clipboard(
             &state,
@@ -2056,11 +2104,39 @@ pub fn p2p_get_status(
 }
 
 #[tauri::command]
-pub fn p2p_set_sync_peers(p2p: tauri::State<'_, Arc<P2pState>>, peer_ids: Vec<String>) {
-    let mut guard = p2p.selected_sync_peers.write();
-    guard.clear();
-    for id in peer_ids {
-        guard.insert(id);
+pub fn p2p_set_sync_peers(
+    p2p: tauri::State<'_, Arc<P2pState>>,
+    cloud: tauri::State<'_, Arc<crate::cloud_room::CloudRoomState>>,
+    peer_ids: Vec<String>,
+    blocked_keys: Option<Vec<String>>,
+) {
+    {
+        let mut guard = p2p.selected_sync_peers.write();
+        guard.clear();
+        for id in peer_ids {
+            guard.insert(id);
+        }
+    }
+    if let Some(bkeys) = blocked_keys {
+        let next_set: HashSet<String> = bkeys.into_iter().collect();
+        let changed = {
+            let mut bguard = p2p.blocked_peers.write();
+            if *bguard != next_set {
+                *bguard = next_set;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            cloud.broadcast_presence_now();
+            let p2p_clone = p2p.inner().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(sock) = create_discovery_udp_socket() {
+                    broadcast_presence_once(&sock, &p2p_clone).await;
+                }
+            });
+        }
     }
 }
 
@@ -2569,6 +2645,7 @@ pub async fn p2p_add_manual_peer(
             pin_required: info.pin_required,
             last_seen: Instant::now(),
             manual: true,
+            blocked_peers: HashSet::new(),
         },
     );
 

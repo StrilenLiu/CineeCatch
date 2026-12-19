@@ -542,7 +542,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
               <Redo2 size={15} />
             </button>
             <button
-              className="btn btn-sm btn-ghost"
+              className="btn btn-sm btn-outline"
               disabled={shapes.length === 0}
               onClick={() => {
                 pushHistory([]);

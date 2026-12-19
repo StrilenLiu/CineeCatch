@@ -87,10 +87,10 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.9.0"
+  // Keep OS window title strictly "CineeCatch v0.10.0"
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.9.0";
+      document.title = "CineeCatch v0.10.0";
     }
   }, [isCaptureOverlay, lang]);
 

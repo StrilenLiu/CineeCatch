@@ -1,8 +1,12 @@
 import React, { useEffect, useState } from "react";
 import {
+  Bot,
   CheckCircle2,
   ClipboardPaste,
+  Cpu,
   Download,
+  Eye,
+  EyeOff,
   FileText,
   FileUp,
   FolderOpen,
@@ -20,6 +24,7 @@ import {
   QrCode as QrCodeIcon,
   Radio,
   RefreshCw,
+  ScanText,
   ScrollText,
   Settings,
   ShieldCheck,
@@ -28,6 +33,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  AiOcrConfig,
   AppSettings,
   BoardBackground,
   CloudRoomStatus,
@@ -35,6 +41,7 @@ import type {
   LocalDeviceProfile,
   LogEntry,
   MonitorInfo,
+  OcrCapabilities,
   PlatformInfo,
   QrPortalInfo,
   ThemeMode,
@@ -47,6 +54,7 @@ import {
   copyTextToClipboard,
   exportAppLogsText,
   getAppLogs,
+  getOcrCapabilities,
   listMobileSaveDirs,
   listMonitors,
   p2pAddManualPeer,
@@ -106,7 +114,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     peers: [],
   });
   const [roomInput, setRoomInput] = useState("");
+  const [showPassphrase, setShowPassphrase] = useState(false);
   const [joiningRoom, setJoiningRoom] = useState(false);
+
+  // OCR Engine & AI Vision config (Moved from OcrView per Item #10)
+  const [ocrCaps, setOcrCaps] = useState<OcrCapabilities | null>(null);
+  const [ocrEngine, setOcrEngine] = useState<"native" | "wasm" | "ai">("native");
+  const [ocrWasmLang, setOcrWasmLang] = useState("chi_sim+eng");
+  const [aiCfg, setAiCfg] = useState<AiOcrConfig>({
+    apiBase: "https://api.openai.com/v1",
+    apiKey: "",
+    model: "gpt-4o-mini",
+    prompt:
+      "请精准提取图片中的所有文字内容，保持原有的段落和换行排版，不要输出任何额外的解释。",
+  });
   const [manualAddr, setManualAddr] = useState("");
   const [showQrModal, setShowQrModal] = useState(false);
   const [qrPortal, setQrPortal] = useState<QrPortalInfo | null>(null);
@@ -184,6 +205,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (!open) return;
     setForm(settings);
+    // Always re-mask room passphrase when reopening Settings (Item #8)
+    setShowPassphrase(false);
+    // Load OCR engine preferences from localStorage (Item #10)
+    try {
+      const savedEng = localStorage.getItem("cineecatch_ocr_engine_cfg_v1");
+      if (savedEng) {
+        const parsed = JSON.parse(savedEng);
+        if (parsed.engineMode) setOcrEngine(parsed.engineMode);
+        if (parsed.wasmLang) setOcrWasmLang(parsed.wasmLang);
+      }
+      const savedAi = localStorage.getItem("cineecatch_ai_ocr_cfg_v1");
+      if (savedAi) {
+        setAiCfg((prev) => ({ ...prev, ...JSON.parse(savedAi) }));
+      }
+    } catch {
+      // ignore
+    }
+    getOcrCapabilities()
+      .then((c) => {
+        setOcrCaps(c);
+        const savedEng = localStorage.getItem("cineecatch_ocr_engine_cfg_v1");
+        if (!savedEng) {
+          setOcrEngine(c.native_offline_available ? "native" : "wasm");
+        } else if (!c.native_offline_available) {
+          setOcrEngine((prev) => (prev === "native" ? "wasm" : prev));
+        }
+      })
+      .catch(() => {});
     loadNetworkState();
     if (platform.supports_screen_capture) {
       listMonitors()
@@ -388,6 +437,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         auto_apply_clipboard: autoApply,
         auto_sync_clipboard: autoSync,
       });
+      try {
+        localStorage.setItem(
+          "cineecatch_ocr_engine_cfg_v1",
+          JSON.stringify({ engineMode: ocrEngine, wasmLang: ocrWasmLang })
+        );
+        localStorage.setItem("cineecatch_ai_ocr_cfg_v1", JSON.stringify(aiCfg));
+        window.dispatchEvent(new Event("cineecatch://ocr-settings-changed"));
+      } catch {
+        // ignore
+      }
       onSaved(savedSettings);
       onToast(
         form.language === "zh" ? "设置已保存并生效" : "Settings saved",
@@ -410,7 +469,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.9.0)
+            (v0.10.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -452,7 +511,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="passphrase-input-wrap" style={{ flex: 1 }}>
                   <KeyRound size={14} className="key-icon" />
                   <input
-                    type="text"
+                    type={showPassphrase ? "text" : "password"}
                     placeholder={t.sync.roomPlaceholder}
                     value={roomInput}
                     onChange={(e) => setRoomInput(e.target.value)}
@@ -460,6 +519,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       e.key === "Enter" && handleJoinCloudRoom()
                     }
                   />
+                  <button
+                    type="button"
+                    className="passphrase-eye-btn"
+                    title={
+                      showPassphrase
+                        ? form.language === "zh"
+                          ? "隐藏口令"
+                          : "Hide passphrase"
+                        : form.language === "zh"
+                        ? "显示口令"
+                        : "Show passphrase"
+                    }
+                    onClick={() => setShowPassphrase((v) => !v)}
+                  >
+                    {showPassphrase ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
                 </div>
                 {cloudStatus.connected || cloudStatus.connecting ? (
                   <>
@@ -833,6 +908,96 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span>{t.settings.autoApplyClip}</span>
               </label>
             </div>
+          </div>
+
+          {/* Section 4.5: OCR Recognition Engine Settings (Moved from OcrView per Item #10) */}
+          <div className="settings-section">
+            <h4>
+              <ScanText size={15} />{" "}
+              {form.language === "zh" ? "图转文字 (OCR) 识别引擎" : "OCR Recognition Engine"}
+            </h4>
+            <div className="engine-selector-bar" style={{ marginBottom: 8 }}>
+              {ocrCaps?.native_offline_available && (
+                <button
+                  type="button"
+                  className={`engine-chip ${ocrEngine === "native" ? "active" : ""}`}
+                  onClick={() => setOcrEngine("native")}
+                >
+                  <Cpu size={14} /> {t.ocr.nativeEngine}
+                </button>
+              )}
+              <button
+                type="button"
+                className={`engine-chip ${ocrEngine === "wasm" ? "active" : ""}`}
+                onClick={() => setOcrEngine("wasm")}
+              >
+                <Globe size={14} /> {t.ocr.wasmEngine}
+              </button>
+              <button
+                type="button"
+                className={`engine-chip ${ocrEngine === "ai" ? "active" : ""}`}
+                onClick={() => setOcrEngine("ai")}
+              >
+                <Bot size={14} /> {t.ocr.aiEngine}
+              </button>
+            </div>
+
+            {ocrEngine === "wasm" && (
+              <label style={{ display: "block", marginBottom: 4 }}>
+                <span style={{ fontSize: 12 }}>
+                  {form.language === "zh" ? "WASM 识别语言包" : "WASM Language Pack"}
+                </span>
+                <select
+                  className="settings-select"
+                  value={ocrWasmLang}
+                  onChange={(e) => setOcrWasmLang(e.target.value)}
+                >
+                  <option value="chi_sim+eng">中文+EN (chi_sim+eng)</option>
+                  <option value="eng">English (eng)</option>
+                  <option value="chi_tra+eng">繁中+EN (chi_tra+eng)</option>
+                </select>
+              </label>
+            )}
+
+            {ocrEngine === "ai" && (
+              <div className="ai-config-box">
+                <div className="form-row-2col">
+                  <label>
+                    <span>OpenAI API Base URL</span>
+                    <input
+                      type="text"
+                      placeholder="https://api.openai.com/v1"
+                      value={aiCfg.apiBase}
+                      onChange={(e) =>
+                        setAiCfg({ ...aiCfg, apiBase: e.target.value })
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span>Vision Model</span>
+                    <input
+                      type="text"
+                      placeholder="gpt-4o-mini / gemini-2.5-flash"
+                      value={aiCfg.model}
+                      onChange={(e) =>
+                        setAiCfg({ ...aiCfg, model: e.target.value })
+                      }
+                    />
+                  </label>
+                </div>
+                <label style={{ marginTop: 6, display: "block" }}>
+                  <span>API Key</span>
+                  <input
+                    type="password"
+                    placeholder="sk-..."
+                    value={aiCfg.apiKey}
+                    onChange={(e) =>
+                      setAiCfg({ ...aiCfg, apiKey: e.target.value })
+                    }
+                  />
+                </label>
+              </div>
+            )}
           </div>
 
           {/* Section 5: Diagnostic Logs (View & Export Logs, Item #4) */}
