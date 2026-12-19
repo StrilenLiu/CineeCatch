@@ -98,7 +98,7 @@ pub fn run() {
                 let initial_cfg = settings_state.get();
                 setup_desktop_features(app, cap_state, &initial_cfg.capture_shortcut)?;
                 if let Some(main_win) = app.get_webview_window("main") {
-                    let _ = main_win.set_title("CineeCatch v0.5.0");
+                    let _ = main_win.set_title(&format!("CineeCatch v{}", env!("CARGO_PKG_VERSION")));
                     if initial_cfg.start_minimized {
                         let _ = main_win.hide();
                     }
@@ -165,19 +165,47 @@ pub fn run() {
     app.run(move |app_handle, event| {
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         if let tauri::RunEvent::Opened { urls } = event {
-            let mut local_paths = Vec::new();
+            let mut staged_paths = Vec::new();
+            let stage_dir = std::env::temp_dir().join("cineecatch_shared_inbox");
+            let _ = std::fs::create_dir_all(&stage_dir);
+
             for url in urls {
-                if let Ok(path) = url.to_file_path() {
-                    if path.exists() {
-                        local_paths.push(path.to_string_lossy().to_string());
+                let raw_path = url.to_file_path().ok().or_else(|| {
+                    let decoded = urlencoding::decode(url.path()).ok()?.into_owned();
+                    let p = std::path::PathBuf::from(decoded);
+                    if p.exists() {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                });
+
+                if let Some(src_path) = raw_path {
+                    if src_path.exists() {
+                        // Immediately copy into app-owned temp staging dir so iOS security-scoped / Inbox URLs never expire!
+                        let fname = src_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(p2p::sanitize_filename_pub)
+                            .unwrap_or_else(|| format!("shared_{}.bin", uuid::Uuid::new_v4()));
+                        let dest = p2p::unique_dest_path_pub(&stage_dir, &fname);
+                        if std::fs::copy(&src_path, &dest).is_ok() {
+                            let s = dest.to_string_lossy().to_string();
+                            logger::log_info("intake", format!("Staged incoming shared file: {}", s));
+                            staged_paths.push(s);
+                        } else {
+                            let s = src_path.to_string_lossy().to_string();
+                            logger::log_warn("intake", format!("Copy failed, using direct shared path: {}", s));
+                            staged_paths.push(s);
+                        }
                     }
                 }
             }
-            if !local_paths.is_empty() {
+            if !staged_paths.is_empty() {
                 if let Some(pending) = app_handle.try_state::<Arc<PendingSharedFiles>>() {
-                    pending.0.write().extend(local_paths.clone());
+                    pending.0.write().extend(staged_paths.clone());
                 }
-                let _ = app_handle.emit("app://incoming-shared-files", local_paths);
+                let _ = app_handle.emit("app://incoming-shared-files", staged_paths);
             }
         }
         #[cfg(not(any(target_os = "ios", target_os = "macos")))]
@@ -246,7 +274,7 @@ fn setup_desktop_features(
     if let Some(default_icon) = app.default_window_icon().cloned() {
         let _tray = TrayIconBuilder::new()
             .icon(default_icon)
-            .tooltip("CineeCatch v0.7.0")
+            .tooltip(&format!("CineeCatch v{}", env!("CARGO_PKG_VERSION")))
             .menu(&menu)
             .on_menu_event(move |app_handle, event| match event.id.as_ref() {
                 "capture" => {

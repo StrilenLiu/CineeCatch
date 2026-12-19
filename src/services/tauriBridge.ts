@@ -601,6 +601,7 @@ export async function p2pSendFile(params: {
   filePath: string;
   pinCode?: string;
   batchId?: string | null;
+  targetDir?: string | null;
 }): Promise<void> {
   return invoke<void>("p2p_send_file", {
     ip: params.ip,
@@ -609,6 +610,7 @@ export async function p2pSendFile(params: {
     filePath: params.filePath,
     pinCode: params.pinCode ?? null,
     batchId: params.batchId ?? null,
+    targetDir: params.targetDir ?? null,
   });
 }
 
@@ -662,12 +664,14 @@ export async function cloudSendFile(params: {
   targetId?: string | null;
   targetLabel: string;
   batchId?: string | null;
+  targetDir?: string | null;
 }): Promise<void> {
   return invoke<void>("cloud_send_file", {
     filePath: params.filePath,
     targetId: params.targetId ?? null,
     targetLabel: params.targetLabel,
     batchId: params.batchId ?? null,
+    targetDir: params.targetDir ?? null,
   });
 }
 

@@ -899,6 +899,55 @@ pub fn unique_dest_path_pub(dir: &std::path::Path, filename: &str) -> PathBuf {
     unique_dest_path(dir, filename)
 }
 
+/// Resolve an incoming transfer's destination directory:
+/// - If `target_dir` is specified, try to use/create it and verify writability.
+/// - On ANY error (invalid path, missing drive, permission denied, etc.), emit a friendly
+///   `p2p://notice` toast and gracefully fall back to the default save directory!
+pub async fn resolve_incoming_dest_dir(
+    app_handle: &AppHandle,
+    default_save_dir: &str,
+    target_dir: Option<&str>,
+) -> PathBuf {
+    let mut fallback = PathBuf::from(default_save_dir);
+    if tokio::fs::create_dir_all(&fallback).await.is_err() {
+        fallback = resolve_default_save_dir(app_handle);
+        let _ = tokio::fs::create_dir_all(&fallback).await;
+    }
+
+    let Some(raw) = target_dir.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+
+    let candidate = {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            fallback.join(p)
+        }
+    };
+
+    if tokio::fs::create_dir_all(&candidate).await.is_ok() {
+        let probe = candidate.join(format!(".cineecatch_probe_{}", uuid::Uuid::new_v4()));
+        if tokio::fs::write(&probe, b"").await.is_ok() {
+            let _ = tokio::fs::remove_file(&probe).await;
+            crate::logger::log_info(
+                "transfer",
+                format!("Using target destination folder: {}", candidate.display()),
+            );
+            return candidate;
+        }
+    }
+
+    let msg = format!(
+        "目标目录「{}」无法创建或无写入权限，已自动保存至默认目录",
+        raw
+    );
+    crate::logger::log_warn("transfer", &msg);
+    let _ = app_handle.emit("p2p://notice", msg);
+    fallback
+}
+
 fn unique_dest_path(dir: &std::path::Path, filename: &str) -> PathBuf {
     let candidate = dir.join(filename);
     if !candidate.exists() {
@@ -977,11 +1026,15 @@ async fn handle_file_upload(
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false);
 
-    let mut save_dir = PathBuf::from(&save_dir_str);
-    if tokio::fs::create_dir_all(&save_dir).await.is_err() {
-        save_dir = resolve_default_save_dir(&state.app_handle);
-        let _ = tokio::fs::create_dir_all(&save_dir).await;
-    }
+    let target_dir_hdr = headers
+        .get("x-target-dir")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| urlencoding::decode(s).ok().map(|d| d.into_owned()))
+        .filter(|s| !s.trim().is_empty());
+
+    let save_dir =
+        resolve_incoming_dest_dir(&state.app_handle, &save_dir_str, target_dir_hdr.as_deref())
+            .await;
 
     let dest_path = unique_dest_path(&save_dir, &safe_name);
     let part_path = save_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
@@ -1581,6 +1634,7 @@ pub async fn dispatch_detected_clipboard(
                         pin_override.clone(),
                         is_auto_sync,
                         batch_id.clone(),
+                        None,
                     )
                     .await?;
                     sent_count += 1;
@@ -1595,6 +1649,7 @@ pub async fn dispatch_detected_clipboard(
                                     "跨网设备".to_string(),
                                     is_auto_sync,
                                     batch_id.clone(),
+                                    None,
                                 )
                                 .await?;
                             sent_count += 1;
@@ -1721,6 +1776,7 @@ pub async fn send_file_to_peer_inner(
     pin_code: Option<String>,
     is_auto_sync: bool,
     batch_id: Option<String>,
+    target_dir: Option<String>,
 ) -> Result<(), String> {
     let path = PathBuf::from(file_path);
     let raw_bytes = tokio::fs::read(&path)
@@ -1845,6 +1901,11 @@ pub async fn send_file_to_peer_inner(
 
     if let Some(ref bid) = batch_id {
         req = req.header("x-batch-id", bid);
+    }
+    if let Some(ref td) = target_dir {
+        if !td.trim().is_empty() {
+            req = req.header("x-target-dir", urlencoding::encode(td.trim()).as_ref());
+        }
     }
     if !pin_to_use.is_empty() {
         req = req.header("x-cineecatch-pin", pin_to_use);
@@ -2493,6 +2554,7 @@ pub async fn p2p_send_file(
     file_path: String,
     pin_code: Option<String>,
     batch_id: Option<String>,
+    target_dir: Option<String>,
 ) -> Result<(), String> {
     send_file_to_peer_inner(
         p2p.inner(),
@@ -2503,6 +2565,7 @@ pub async fn p2p_send_file(
         pin_code,
         false,
         batch_id,
+        target_dir,
     )
     .await
 }

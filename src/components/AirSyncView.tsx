@@ -11,6 +11,7 @@ import {
   FileText,
   FileUp,
   FolderOpen,
+  FolderPlus,
   Images,
   Laptop,
   Lock,
@@ -61,6 +62,7 @@ import {
   p2pSetSyncPeers,
   p2pShareToPortal,
   pauseActiveTransfer,
+  pickDirectoryDialog,
   pickFilesForTransfer,
   pushCurrentClipboardAll,
   resumeActiveTransfer,
@@ -148,6 +150,45 @@ function hitTestDropElement(x: number, y: number): Element | null {
 }
 
 const PEER_PREFS_STORAGE_KEY = "cineecatch_peer_sync_prefs_v1";
+const TARGET_DIRS_STORAGE_KEY = "cineecatch_target_dir_tags_v1";
+const ACTIVE_TARGET_DIR_KEY = "cineecatch_active_target_dir_v1";
+
+function loadTargetDirTags(): string[] {
+  try {
+    const raw = localStorage.getItem(TARGET_DIRS_STORAGE_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr)
+      ? arr.filter((x) => typeof x === "string" && x.trim().length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveTargetDirTags(tags: string[]) {
+  try {
+    localStorage.setItem(TARGET_DIRS_STORAGE_KEY, JSON.stringify(tags));
+  } catch {
+    // ignore
+  }
+}
+
+function loadActiveTargetDir(): string {
+  try {
+    return localStorage.getItem(ACTIVE_TARGET_DIR_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function saveActiveTargetDir(dir: string) {
+  try {
+    localStorage.setItem(ACTIVE_TARGET_DIR_KEY, dir);
+  } catch {
+    // ignore
+  }
+}
 
 function loadPeerSyncPrefs(): Record<string, boolean> {
   try {
@@ -245,6 +286,51 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   } | null>(null);
   const [sending, setSending] = useState(false);
   const [showMobilePickSheet, setShowMobilePickSheet] = useState(false);
+
+  // Target Destination Folder Tags (Item #3)
+  const [targetDirTags, setTargetDirTags] = useState<string[]>(() =>
+    loadTargetDirTags()
+  );
+  const [activeTargetDir, setActiveTargetDir] = useState<string>(() =>
+    loadActiveTargetDir()
+  );
+  const [addingTargetDir, setAddingTargetDir] = useState(false);
+  const [newTargetDirInput, setNewTargetDirInput] = useState("");
+  const activeTargetDirRef = useRef<string>(activeTargetDir);
+  activeTargetDirRef.current = activeTargetDir;
+
+  // Fallback queue if iOS Open-With files arrived while offline
+  const [pendingSharedQueue, setPendingSharedQueue] = useState<string[]>([]);
+
+  const handleSelectTargetDir = (dir: string) => {
+    setActiveTargetDir(dir);
+    saveActiveTargetDir(dir);
+  };
+
+  const handleAddTargetDirTag = (rawPath?: string) => {
+    const val = (rawPath ?? newTargetDirInput).trim();
+    if (!val) return;
+    setTargetDirTags((prev) => {
+      const next = prev.includes(val) ? prev : [...prev, val];
+      saveTargetDirTags(next);
+      return next;
+    });
+    handleSelectTargetDir(val);
+    setNewTargetDirInput("");
+    setAddingTargetDir(false);
+  };
+
+  const handleRemoveTargetDirTag = (dir: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setTargetDirTags((prev) => {
+      const next = prev.filter((x) => x !== dir);
+      saveTargetDirTags(next);
+      return next;
+    });
+    if (activeTargetDir === dir) {
+      handleSelectTargetDir("");
+    }
+  };
 
   // Desktop Drag-and-Drop hover target
   const [dropHover, setDropHover] = useState<DropHoverTarget>(null);
@@ -484,11 +570,13 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [platform.is_mobile, lang]);
 
-  // Handle "Open With CineeCatch" incoming shared files (Item #7)
+  // Handle "Open With CineeCatch" incoming shared files from WeChat / Files App (Item #2)
+  // Waits up to 6s for LAN or Cloud peers to reconnect on iOS resume before auto-sending!
   useEffect(() => {
     if (!incomingSharedFiles || incomingSharedFiles.length === 0) return;
     const filesToSend = [...incomingSharedFiles];
     onClearIncomingSharedFiles?.();
+
     (async () => {
       let expanded = filesToSend;
       try {
@@ -496,8 +584,44 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       } catch {
         // ignore
       }
-      if (expanded.length > 0) {
+      if (expanded.length === 0) return;
+
+      onToast(
+        lang === "zh"
+          ? `收到外部共享文件 (${expanded.length})，正在自动发送至目标电脑...`
+          : `Received ${expanded.length} shared file(s), auto-sending...`,
+        "info"
+      );
+
+      // Wait up to 6 seconds (15 × 400ms) for at least one checked LAN or Cloud peer to come online
+      let ready = false;
+      for (let attempt = 0; attempt < 15; attempt++) {
+        await refreshStatus();
+        const hasLan = peersRef.current.some((p) =>
+          selectedLanRef.current.includes(p.device_id)
+        );
+        const hasCloud =
+          cloudStatusRef.current.connected &&
+          cloudStatusRef.current.peers.some((cp) =>
+            selectedCloudRef.current.includes(cp.device_id)
+          );
+        if (hasLan || hasCloud) {
+          ready = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 400));
+      }
+
+      if (ready) {
         await executeSendFilePaths(expanded);
+      } else {
+        setPendingSharedQueue((prev) => [...prev, ...expanded]);
+        onToast(
+          lang === "zh"
+            ? "目标设备尚未上线，共享文件已暂存，设备连上后点击「立即发送」即可"
+            : "No online peer yet; shared file queued — tap Send Now once connected",
+          "info"
+        );
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -869,6 +993,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         currentIdx = i;
         const filePath = files[i];
 
+        const targetDirToUse = activeTargetDirRef.current.trim() || null;
+
         for (const peer of lanTargets) {
           await p2pSendFile({
             ip: peer.ip,
@@ -877,6 +1003,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             filePath,
             pinCode: peerPinInput || undefined,
             batchId,
+            targetDir: targetDirToUse,
           });
           sentAny = true;
         }
@@ -889,6 +1016,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 targetId: cp.device_id,
                 targetLabel: cp.device_name,
                 batchId,
+                targetDir: targetDirToUse,
               });
               sentAny = true;
             }
@@ -898,6 +1026,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               targetId: null,
               targetLabel: lang === "zh" ? "口令房间设备" : "Room Peers",
               batchId,
+              targetDir: targetDirToUse,
             });
             sentAny = true;
           }
@@ -1365,6 +1494,120 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   )}
                 </div>
               )}
+            </div>
+          )}
+        </div>
+
+        {/* Pending Incoming Shared Files Banner (if WeChat share arrived while offline) */}
+        {pendingSharedQueue.length > 0 && (
+          <div className="glass-card retry-banner" style={{ marginBottom: 8 }}>
+            <div className="retry-info">
+              <FileUp size={15} className="accent-icon" />
+              <span>
+                {lang === "zh"
+                  ? `待发送外部共享文件 (${pendingSharedQueue.length} 个)`
+                  : `Queued shared files (${pendingSharedQueue.length})`}
+              </span>
+            </div>
+            <div className="action-btn-group">
+              <button
+                className="btn btn-sm btn-primary"
+                disabled={sending}
+                onClick={async () => {
+                  const files = [...pendingSharedQueue];
+                  setPendingSharedQueue([]);
+                  await executeSendFilePaths(files);
+                }}
+              >
+                <Send size={13} /> {t.sync.sendNow}
+              </button>
+              <button
+                className="btn btn-sm btn-ghost"
+                onClick={() => setPendingSharedQueue([])}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Target Destination Folder Tags Box (Item #3) */}
+        <div
+          className="target-dir-tags-box"
+          title={t.sync.targetDirTooltip}
+        >
+          <div className="target-dir-header">
+            <span className="target-dir-label">
+              <FolderOpen size={13} className="accent-icon" />{" "}
+              {t.sync.targetDirTitle}
+            </span>
+            <button
+              className="btn btn-sm btn-ghost target-dir-add-btn"
+              onClick={() => setAddingTargetDir((v) => !v)}
+            >
+              <FolderPlus size={13} /> {t.sync.targetDirAdd}
+            </button>
+          </div>
+
+          <div className="target-dir-chips">
+            <button
+              className={`dir-tag-chip ${activeTargetDir === "" ? "active" : ""}`}
+              onClick={() => handleSelectTargetDir("")}
+            >
+              {t.sync.targetDirDefault}
+            </button>
+            {targetDirTags.map((dir) => (
+              <div
+                key={dir}
+                className={`dir-tag-chip ${activeTargetDir === dir ? "active" : ""}`}
+                title={dir}
+                onClick={() =>
+                  handleSelectTargetDir(activeTargetDir === dir ? "" : dir)
+                }
+              >
+                <span className="dir-tag-text">{dir}</span>
+                <span
+                  className="dir-tag-del"
+                  title="删除标签"
+                  onClick={(e) => handleRemoveTargetDirTag(dir, e)}
+                >
+                  ×
+                </span>
+              </div>
+            ))}
+          </div>
+
+          {addingTargetDir && (
+            <div className="target-dir-creator">
+              <input
+                type="text"
+                autoFocus
+                placeholder={t.sync.targetDirPlaceholder}
+                value={newTargetDirInput}
+                onChange={(e) => setNewTargetDirInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") handleAddTargetDirTag();
+                  if (e.key === "Escape") setAddingTargetDir(false);
+                }}
+              />
+              {!platform.is_mobile && (
+                <button
+                  className="btn btn-sm btn-outline"
+                  title={t.settings.browseBtn}
+                  onClick={async () => {
+                    const picked = await pickDirectoryDialog();
+                    if (picked) handleAddTargetDirTag(picked);
+                  }}
+                >
+                  <FolderOpen size={13} />
+                </button>
+              )}
+              <button
+                className="btn btn-sm btn-primary"
+                onClick={() => handleAddTargetDirTag()}
+              >
+                +
+              </button>
             </div>
           )}
         </div>

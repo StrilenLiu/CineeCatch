@@ -35,7 +35,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.7.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.8.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>互传指定目标保存目录（目录标签管理）</strong>：隔空快传新增「目标保存目录」标签区，支持随时新建、选取、删除目标设备路径或子目录标签；接收端目录存在则直接写入，不存在则自动创建，若无权限或路径无效则友好提示并安全回退至默认目录。
+                  </li>
+                  <li>
+                    <strong>修复 iOS 从微信「用其他应用打开」无响应</strong>：接管 iOS 共享文件时立即复制暂存至应用自有目录防权限失效，并自动等待目标电脑重连就绪后即刻自动发出（离线时提供一键发送暂存条）。
+                  </li>
+                  <li>
+                    <strong>修正左上角窗口版本号显示</strong>：Rust 原生窗口标题与托盘提示改为自动绑定 <code>CARGO_PKG_VERSION</code>，彻底杜绝标题栏版本号不一致问题。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.7.0</h4>
                 <ul>
                   <li>
                     <strong>E2EE 加密 HTTPS 高速中继 + 双端同步进度条</strong>：跨网大文件（如 iPhone 相册多选照片传 Win11）采用 AES-256-GCM 端到端加密后通过 HTTPS TCP 高速通道传输（2-15 MB/s，失败自动回退 16KB 断点续传），发件方与收件方实时同步进度条、同步 100% 完成。
@@ -146,7 +161,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.7.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.8.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Per-Transfer Target Destination Folder Tags</strong>: Added a persistent Target Save Folder tag box in AirSync; auto-creates missing folders on the receiver and gracefully falls back to the default folder with a notice toast on any permission/path error.
+                  </li>
+                  <li>
+                    <strong>Fixed iOS "Open With CineeCatch" from WeChat</strong>: Immediately stages incoming iOS shared files into app-owned storage and waits for peer reconnection before auto-sending.
+                  </li>
+                  <li>
+                    <strong>Fixed Native Window Title Version</strong>: Bound native OS window title & tray tooltip dynamically to <code>CARGO_PKG_VERSION</code>.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.7.0</h4>
                 <ul>
                   <li>
                     <strong>E2EE HTTPS Fast Relay & Synchronized Dual-End Progress</strong>: Cross-network file transfers (such as multi-photo sends from iPhone to Windows 11) now encrypt locally with AES-256-GCM and stream over reliable HTTPS TCP with lockstep sender/receiver progress bars and automatic 16 KB resumable fallback.

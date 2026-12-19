@@ -87,10 +87,10 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.7.0"
+  // Keep OS window title strictly "CineeCatch v0.8.0"
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.7.0";
+      document.title = "CineeCatch v0.8.0";
     }
   }, [isCaptureOverlay, lang]);
 
@@ -195,6 +195,11 @@ export const App: React.FC = () => {
     let unlistenNav: (() => void) | null = null;
     let unlistenSettings: (() => void) | null = null;
     let unlistenShared: (() => void) | null = null;
+    let unlistenNotice: (() => void) | null = null;
+
+    subscribeTauriEvent<string>("p2p://notice", (msg) => {
+      if (msg) showToast(msg, "info");
+    }).then((fn) => (unlistenNotice = fn));
 
     // Drain any files passed via "Open With CineeCatch" before UI mounted
     takePendingSharedFiles()
@@ -255,6 +260,7 @@ export const App: React.FC = () => {
       unlistenNav?.();
       unlistenSettings?.();
       unlistenShared?.();
+      unlistenNotice?.();
     };
   }, [isCaptureOverlay, pushCaptureRecord, showToast]);
 

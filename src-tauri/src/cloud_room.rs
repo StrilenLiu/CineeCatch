@@ -6,9 +6,9 @@ use crate::{
     },
     logger::{log_error, log_info, log_warn},
     p2p::{
-        clean_display_path, resolve_default_save_dir, sanitize_filename_pub,
-        send_file_to_peer_inner, unique_dest_path_pub, P2pState, TransferControl,
-        TransferProgressPayload, TransferRecord,
+        clean_display_path, resolve_default_save_dir, resolve_incoming_dest_dir,
+        sanitize_filename_pub, send_file_to_peer_inner, unique_dest_path_pub, P2pState,
+        TransferControl, TransferProgressPayload, TransferRecord,
     },
     settings::SettingsState,
 };
@@ -117,6 +117,8 @@ enum RoomEnvelope {
         is_auto_sync: bool,
         #[serde(default)]
         batch_id: Option<String>,
+        #[serde(default)]
+        target_dir: Option<String>,
     },
     #[serde(rename = "window_sync")]
     WindowSync {
@@ -166,6 +168,8 @@ enum RoomEnvelope {
         is_auto_sync: bool,
         #[serde(default)]
         batch_id: Option<String>,
+        #[serde(default)]
+        target_dir: Option<String>,
     },
     #[serde(rename = "relay_progress")]
     RelayProgress {
@@ -204,6 +208,7 @@ struct IncomingAssembly {
     expected_sha256: String,
     is_auto_sync: bool,
     batch_id: Option<String>,
+    target_dir: Option<String>,
     end_signaled: bool,
     received_chunks: HashMap<u32, Vec<u8>>,
     received_bytes: u64,
@@ -910,6 +915,7 @@ impl CloudRoomState {
                 target_label,
                 is_auto_sync,
                 None,
+                None,
             )
             .await
         } else {
@@ -995,6 +1001,7 @@ impl CloudRoomState {
         target_label: String,
         is_auto_sync: bool,
         batch_id: Option<String>,
+        target_dir: Option<String>,
     ) -> Result<(), String> {
         // Auto-upgrade to direct LAN HTTP (full gigabit speed!) if target device is reachable on LAN!
         if let Some(ref tid) = target_id {
@@ -1048,6 +1055,7 @@ impl CloudRoomState {
                     None,
                     is_auto_sync,
                     batch_id.clone(),
+                    target_dir.clone(),
                 )
                 .await
                 .is_ok()
@@ -1078,6 +1086,7 @@ impl CloudRoomState {
             target_label,
             is_auto_sync,
             batch_id,
+            target_dir,
         )
         .await
     }
@@ -1094,6 +1103,7 @@ impl CloudRoomState {
         target_label: String,
         is_auto_sync: bool,
         batch_id: Option<String>,
+        target_dir: Option<String>,
     ) -> Result<(), String> {
         let (client, topic, cipher_key) = {
             let guard = self.session.read();
@@ -1212,6 +1222,7 @@ impl CloudRoomState {
                             download_url,
                             is_auto_sync,
                             batch_id: batch_id.clone(),
+                            target_dir: target_dir.clone(),
                         };
                         if let Ok(offer_pkt) = encrypt_envelope(&cipher_key, &offer) {
                             let _ = client
@@ -1346,6 +1357,7 @@ impl CloudRoomState {
             sha256: payload_sha256.clone(),
             is_auto_sync,
             batch_id: batch_id.clone(),
+            target_dir: target_dir.clone(),
         };
         let start_pkt = encrypt_envelope(&cipher_key, &start_env)?;
         let _ = client.publish(&topic, QoS::AtMostOnce, false, start_pkt.clone()).await;
@@ -1813,11 +1825,12 @@ async fn try_finalize_assembly_if_complete(
             });
         }
     } else {
-        let mut dir = PathBuf::from(&save_dir);
-        if tokio::fs::create_dir_all(&dir).await.is_err() {
-            dir = resolve_default_save_dir(&state.app_handle);
-            let _ = tokio::fs::create_dir_all(&dir).await;
-        }
+        let dir = resolve_incoming_dest_dir(
+            &state.app_handle,
+            &save_dir,
+            asm.target_dir.as_deref(),
+        )
+        .await;
         let safe_name = sanitize_filename_pub(&asm.file_name);
         let dest = unique_dest_path_pub(&dir, &safe_name);
         let part_path = dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
@@ -2117,6 +2130,7 @@ async fn handle_decrypted_envelope(
             sha256,
             is_auto_sync,
             batch_id,
+            target_dir,
         } => {
             if sender_id == my_id {
                 return;
@@ -2149,6 +2163,7 @@ async fn handle_decrypted_envelope(
                         expected_sha256: sha256,
                         is_auto_sync,
                         batch_id,
+                        target_dir,
                         end_signaled: false,
                         received_chunks: disk_pieces,
                         received_bytes: disk_bytes,
@@ -2345,6 +2360,7 @@ async fn handle_decrypted_envelope(
             download_url,
             is_auto_sync,
             batch_id,
+            target_dir,
         } => {
             if sender_id == my_id {
                 return;
@@ -2530,11 +2546,12 @@ async fn handle_decrypted_envelope(
                         });
                     }
                 } else {
-                    let mut dir = PathBuf::from(&save_dir);
-                    if tokio::fs::create_dir_all(&dir).await.is_err() {
-                        dir = resolve_default_save_dir(&dl_state.app_handle);
-                        let _ = tokio::fs::create_dir_all(&dir).await;
-                    }
+                    let dir = resolve_incoming_dest_dir(
+                        &dl_state.app_handle,
+                        &save_dir,
+                        target_dir.as_deref(),
+                    )
+                    .await;
                     let safe_name = sanitize_filename_pub(&file_name);
                     let dest = unique_dest_path_pub(&dir, &safe_name);
                     let part_path =
@@ -2659,9 +2676,10 @@ pub async fn cloud_send_file(
     target_id: Option<String>,
     target_label: String,
     batch_id: Option<String>,
+    target_dir: Option<String>,
 ) -> Result<(), String> {
     cloud
-        .send_file_internal(file_path, target_id, target_label, false, batch_id)
+        .send_file_internal(file_path, target_id, target_label, false, batch_id, target_dir)
         .await
 }
 
