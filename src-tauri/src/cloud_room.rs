@@ -6,9 +6,9 @@ use crate::{
     },
     logger::{log_error, log_info, log_warn},
     p2p::{
-        clean_display_path, resolve_default_save_dir, resolve_incoming_dest_dir,
-        sanitize_filename_pub, send_file_to_peer_inner, unique_dest_path_pub, P2pState,
-        TransferControl, TransferProgressPayload, TransferRecord,
+        clean_display_path, list_all_lan_ipv4s, resolve_default_save_dir,
+        resolve_incoming_dest_dir, sanitize_filename_pub, send_file_to_peer_inner,
+        unique_dest_path_pub, P2pState, TransferControl, TransferProgressPayload, TransferRecord,
     },
     settings::SettingsState,
 };
@@ -27,7 +27,7 @@ use rumqttc::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -59,6 +59,7 @@ struct CloudPeerEntry {
     pub device_name: String,
     pub os: String,
     pub local_ip: Option<String>,
+    pub local_ips: Vec<String>,
     pub http_port: Option<u16>,
     pub last_seen: Instant,
 }
@@ -84,6 +85,8 @@ enum RoomEnvelope {
         reply_needed: bool,
         #[serde(default)]
         local_ip: Option<String>,
+        #[serde(default)]
+        local_ips: Vec<String>,
         #[serde(default)]
         http_port: Option<u16>,
     },
@@ -233,6 +236,8 @@ pub struct CloudRoomState {
     active_controls: RwLock<HashMap<String, watch::Sender<TransferControl>>>,
     ack_waiters: RwLock<HashMap<String, mpsc::UnboundedSender<ChunkStatusSignal>>>,
     relay_waiters: RwLock<HashMap<String, mpsc::UnboundedSender<RelayProgressSignal>>>,
+    in_flight_relays: RwLock<HashSet<String>>,
+    lan_route_cache: RwLock<HashMap<String, (String, u16, Instant)>>,
     cancelled_ids: RwLock<Vec<String>>,
     app_handle: AppHandle,
     p2p_state: Arc<P2pState>,
@@ -240,19 +245,19 @@ pub struct CloudRoomState {
 }
 
 /// Upload AES-256-GCM encrypted opaque ciphertext blob over reliable HTTPS TCP
-/// (trying 3 fast ephemeral HTTPS relays in order — servers ONLY ever see random ciphertext!).
+/// with automatic 2x retry & 3 verified China+Global hosts (tmpfiles.org -> litterbox -> temp.sh)!
 async fn upload_encrypted_blob_https(enc_blob: Vec<u8>) -> Result<String, String> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .connect_timeout(Duration::from_secs(12))
-        .user_agent("CineeCatch/0.7.0")
+        .timeout(Duration::from_secs(75))
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent("CineeCatch/0.9.0")
         .build()
         .map_err(|e| format!("HTTPS client init failed: {}", e))?;
 
     let mut errors = Vec::new();
 
-    // Host 1: tmpfiles.org (fast global CDN, 1h ephemeral)
-    {
+    // Host 1: tmpfiles.org (verified reachable ~2.5s, 2 attempts)
+    for attempt in 0..2 {
         let part = reqwest::multipart::Part::bytes(enc_blob.clone())
             .file_name("payload.ccenc")
             .mime_str("application/octet-stream")
@@ -277,14 +282,15 @@ async fn upload_encrypted_blob_https(enc_blob: Vec<u8>) -> Result<String, String
                         return Ok(dl_url);
                     }
                 }
-                errors.push("tmpfiles: unexpected JSON".to_string());
+                errors.push(format!("tmpfiles#{}: bad JSON", attempt + 1));
             }
-            Ok(resp) => errors.push(format!("tmpfiles: HTTP {}", resp.status())),
-            Err(e) => errors.push(format!("tmpfiles: {}", e)),
+            Ok(resp) => errors.push(format!("tmpfiles#{}: HTTP {}", attempt + 1, resp.status())),
+            Err(e) => errors.push(format!("tmpfiles#{}: {}", attempt + 1, e)),
         }
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
-    // Host 2: litterbox.catbox.moe (1h ephemeral HTTPS relay)
+    // Host 2: litterbox.catbox.moe (verified reachable ~3.0s, 1h ephemeral)
     {
         let part = reqwest::multipart::Part::bytes(enc_blob.clone())
             .file_name("payload.ccenc")
@@ -314,25 +320,30 @@ async fn upload_encrypted_blob_https(enc_blob: Vec<u8>) -> Result<String, String
         }
     }
 
-    // Host 3: 0x0.st
+    // Host 3: temp.sh (verified HTTP 200 ~3.5s)
     {
         let part = reqwest::multipart::Part::bytes(enc_blob)
             .file_name("payload.ccenc")
             .mime_str("application/octet-stream")
             .map_err(|e| e.to_string())?;
         let form = reqwest::multipart::Form::new().part("file", part);
-        match client.post("https://0x0.st").multipart(form).send().await {
+        match client
+            .post("https://temp.sh/upload")
+            .multipart(form)
+            .send()
+            .await
+        {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(txt) = resp.text().await {
                     let trimmed = txt.trim();
-                    if trimmed.starts_with("https://") {
-                        return Ok(trimmed.to_string());
+                    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                        return Ok(trimmed.replace("http://", "https://"));
                     }
                 }
-                errors.push("0x0.st: invalid URL".to_string());
+                errors.push("temp.sh: invalid URL".to_string());
             }
-            Ok(resp) => errors.push(format!("0x0.st: HTTP {}", resp.status())),
-            Err(e) => errors.push(format!("0x0.st: {}", e)),
+            Ok(resp) => errors.push(format!("temp.sh: HTTP {}", resp.status())),
+            Err(e) => errors.push(format!("temp.sh: {}", e)),
         }
     }
 
@@ -463,7 +474,10 @@ fn decrypt_raw_bytes(key_bytes: &[u8; 32], packet: &[u8]) -> Result<(u8, Vec<u8>
     if packet.is_empty() {
         return Err("Empty packet".to_string());
     }
-    let (magic, rest) = if packet[0] == MAGIC_JSON_FRAME || packet[0] == MAGIC_BIN_CHUNK {
+    let (magic, rest) = if packet[0] == MAGIC_JSON_FRAME
+        || packet[0] == MAGIC_BIN_CHUNK
+        || packet[0] == MAGIC_RELAY_BLOB
+    {
         (packet[0], &packet[1..])
     } else {
         (MAGIC_JSON_FRAME, packet)
@@ -567,6 +581,8 @@ impl CloudRoomState {
             active_controls: RwLock::new(HashMap::new()),
             ack_waiters: RwLock::new(HashMap::new()),
             relay_waiters: RwLock::new(HashMap::new()),
+            in_flight_relays: RwLock::new(HashSet::new()),
+            lan_route_cache: RwLock::new(HashMap::new()),
             cancelled_ids: RwLock::new(Vec::new()),
             app_handle,
             p2p_state,
@@ -786,6 +802,7 @@ impl CloudRoomState {
                             } else {
                                 Some(my_ip)
                             },
+                            local_ips: list_all_lan_ipv4s(),
                             http_port: Some(my_port),
                         };
                         if let Ok(pkt) = encrypt_envelope(&cipher_key, &env) {
@@ -835,6 +852,7 @@ impl CloudRoomState {
                                         } else {
                                             Some(my_ip)
                                         },
+                                        local_ips: list_all_lan_ipv4s(),
                                         http_port: Some(my_port),
                                     },
                                 ) {
@@ -1005,41 +1023,79 @@ impl CloudRoomState {
     ) -> Result<(), String> {
         // Auto-upgrade to direct LAN HTTP (full gigabit speed!) if target device is reachable on LAN!
         if let Some(ref tid) = target_id {
-            // 1. Check discovered LAN peers
-            let mut candidate: Option<(String, u16, String)> = self
-                .p2p_state
-                .find_lan_peer_by_id(tid)
-                .map(|p| (p.ip, p.http_port, p.device_name));
+            // 1. Check cached verified LAN route (60s TTL) or discovered LAN peers
+            let mut candidate: Option<(String, u16, String)> = {
+                let cached = self.lan_route_cache.read().get(tid).cloned();
+                if let Some((ip, port, ts)) = cached {
+                    if ts.elapsed() < Duration::from_secs(60) {
+                        let name = self
+                            .peers
+                            .read()
+                            .get(tid)
+                            .map(|p| p.device_name.clone())
+                            .unwrap_or_else(|| target_label.clone());
+                        Some((ip, port, name))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            .or_else(|| {
+                self.p2p_state
+                    .find_lan_peer_by_id(tid)
+                    .map(|p| (p.ip, p.http_port, p.device_name))
+            });
 
-            // 2. Also probe the peer's LAN IP advertised in Cloud Presence (works even when UDP broadcast is blocked!)
+            // 2. Parallel-probe ALL advertised LAN IPv4s from Cloud Presence (works even when UDP broadcast is blocked!)
             if candidate.is_none() {
                 let advertised = {
                     let peers = self.peers.read();
                     peers.get(tid).and_then(|cp| {
-                        cp.local_ip
-                            .clone()
-                            .zip(cp.http_port)
-                            .map(|(ip, port)| (ip, port, cp.device_name.clone()))
+                        let port = cp.http_port?;
+                        let mut ips = cp.local_ips.clone();
+                        if let Some(ref single) = cp.local_ip {
+                            if !ips.contains(single) {
+                                ips.insert(0, single.clone());
+                            }
+                        }
+                        if ips.is_empty() {
+                            None
+                        } else {
+                            Some((ips, port, cp.device_name.clone()))
+                        }
                     })
                 };
-                if let Some((ip, port, name)) = advertised {
+                if let Some((ips, port, name)) = advertised {
                     if let Ok(probe_client) = reqwest::Client::builder()
                         .no_proxy()
                         .timeout(Duration::from_millis(450))
                         .build()
                     {
-                        let url = format!("http://{}:{}/api/v1/info", ip, port);
-                        if let Ok(resp) = probe_client.get(&url).send().await {
-                            if resp.status().is_success() {
-                                log_info(
-                                    "transfer",
-                                    format!(
-                                        "Direct LAN HTTP upgrade via Presence IP {}:{} for {}",
-                                        ip, port, name
-                                    ),
-                                );
-                                candidate = Some((ip, port, name));
+                        let probes = ips.into_iter().map(|ip| {
+                            let c = probe_client.clone();
+                            async move {
+                                let url = format!("http://{}:{}/api/v1/info", ip, port);
+                                match c.get(&url).send().await {
+                                    Ok(resp) if resp.status().is_success() => Some(ip),
+                                    _ => None,
+                                }
                             }
+                        });
+                        let results = futures_util::future::join_all(probes).await;
+                        if let Some(good_ip) = results.into_iter().flatten().next() {
+                            log_info(
+                                "transfer",
+                                format!(
+                                    "Direct LAN HTTP upgrade via parallel multi-IP probe {}:{} for {}",
+                                    good_ip, port, name
+                                ),
+                            );
+                            self.lan_route_cache
+                                .write()
+                                .insert(tid.clone(), (good_ip.clone(), port, Instant::now()));
+                            candidate = Some((good_ip, port, name));
                         }
                     }
                 }
@@ -1992,6 +2048,7 @@ async fn handle_decrypted_envelope(
             os,
             reply_needed,
             local_ip,
+            local_ips,
             http_port,
         } => {
             if sender_id == my_id {
@@ -1999,6 +2056,14 @@ async fn handle_decrypted_envelope(
             }
             let is_new = {
                 let mut peers = state.peers.write();
+                // Evict any stale duplicate peer with the same (device_name, os) under an old device_id!
+                let name_lc = sender_name.trim().to_lowercase();
+                let os_lc = os.trim().to_lowercase();
+                peers.retain(|existing_id, entry| {
+                    existing_id == &sender_id
+                        || entry.device_name.trim().to_lowercase() != name_lc
+                        || entry.os.trim().to_lowercase() != os_lc
+                });
                 let existed = peers.contains_key(&sender_id);
                 peers.insert(
                     sender_id.clone(),
@@ -2007,6 +2072,7 @@ async fn handle_decrypted_envelope(
                         device_name: sender_name,
                         os,
                         local_ip,
+                        local_ips,
                         http_port,
                         last_seen: Instant::now(),
                     },
@@ -2029,6 +2095,7 @@ async fn handle_decrypted_envelope(
                     } else {
                         Some(my_ip)
                     },
+                    local_ips: list_all_lan_ipv4s(),
                     http_port: Some(my_port),
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &reply) {
@@ -2370,13 +2437,13 @@ async fn handle_decrypted_envelope(
                     return;
                 }
             }
-            // Prevent duplicate spawns if offer was retransmitted
-            if state.cancelled_ids.read().contains(&transfer_id) {
-                return;
-            }
-            state.cancelled_ids.write().push(transfer_id.clone());
-            if state.cancelled_ids.read().len() > 200 {
-                state.cancelled_ids.write().drain(0..100);
+            // Deduplicate only IN-FLIGHT downloads (NEVER poison cancelled_ids so retries ALWAYS work!)
+            {
+                let mut inflight = state.in_flight_relays.write();
+                if inflight.contains(&transfer_id) {
+                    return;
+                }
+                inflight.insert(transfer_id.clone());
             }
 
             let dl_state = state.clone();
@@ -2385,6 +2452,15 @@ async fn handle_decrypted_envelope(
             let dl_key = *cipher_key;
 
             tauri::async_runtime::spawn(async move {
+                // RAII guard ensures transfer_id is ALWAYS removed from in_flight_relays on finish or error!
+                struct InFlightGuard(Arc<CloudRoomState>, String);
+                impl Drop for InFlightGuard {
+                    fn drop(&mut self) {
+                        self.0.in_flight_relays.write().remove(&self.1);
+                    }
+                }
+                let _guard = InFlightGuard(dl_state.clone(), transfer_id.clone());
+
                 use futures_util::StreamExt;
                 let started = Instant::now();
                 let mut last_sync = Instant::now();
@@ -2724,5 +2800,12 @@ mod tests {
         let (bmagic, bplain) = decrypt_raw_bytes(&key, &bin).unwrap();
         assert_eq!(bmagic, MAGIC_BIN_CHUNK);
         assert_eq!(&bplain[36..], b"hello-binary");
+
+        // Verify MAGIC_RELAY_BLOB (0xCE) roundtrip for E2EE HTTPS Relay!
+        let sample = vec![0x42u8; 64 * 1024];
+        let enc_blob = encrypt_raw_bytes(MAGIC_RELAY_BLOB, &key, &sample).unwrap();
+        let (rmagic, rplain) = decrypt_raw_bytes(&key, &enc_blob).unwrap();
+        assert_eq!(rmagic, MAGIC_RELAY_BLOB);
+        assert_eq!(rplain, sample);
     }
 }

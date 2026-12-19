@@ -35,7 +35,19 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.8.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.9.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底根除跨网文件传输失败与卡慢（底层三大根因修复）</strong>：修复 E2EE HTTPS 中继解密魔数 <code>0xCE</code> 未识别导致 100% 退化至限流 MQTT 的致命 Bug；修复重试时 <code>cancelled_ids</code> 误拦截导致重传无效的问题；升级三节点高速 HTTPS 加密中继（<code>tmpfiles.org</code> / <code>litterbox</code> / <code>temp.sh</code> 自动重试）与多网卡并行局域网直连探测 + 60 秒路由缓存。
+                  </li>
+                  <li>
+                    <strong>三层彻底消除同名重复设备</strong>：<code>device_id</code> 持久化写入本地配置重启不变；后端局域网与跨网房间按设备名+系统自动淘汰旧 ID；前端合并同一物理设备的局域网与跨网通道为单张卡片（同一设备绝不再重复显示，也不再重复发送两份文件拖慢速度）。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.8.0</h4>
                 <ul>
                   <li>
                     <strong>互传指定目标保存目录（目录标签管理）</strong>：隔空快传新增「目标保存目录」标签区，支持随时新建、选取、删除目标设备路径或子目录标签；接收端目录存在则直接写入，不存在则自动创建，若无权限或路径无效则友好提示并安全回退至默认目录。
@@ -161,7 +173,19 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.8.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.9.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Root-Cause Fix for Fast, Reliable File Transfers</strong>: Fixed the <code>MAGIC_RELAY_BLOB (0xCE)</code> decrypt bug that forced all HTTPS relay transfers to fail back to throttled MQTT; separated in-flight tracking from <code>cancelled_ids</code> so retries always work; added parallel multi-IP LAN probing with 60s route caching and 3-host HTTPS relay retries.
+                  </li>
+                  <li>
+                    <strong>3-Layer Zero-Duplicate Device Identity</strong>: Persisted stable <code>device_id</code> in settings, evicted stale same-name peers in Rust, and merged LAN + Cloud channels into one unified card per physical device (eliminating duplicate cards and accidental double-sends).
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.8.0</h4>
                 <ul>
                   <li>
                     <strong>Per-Transfer Target Destination Folder Tags</strong>: Added a persistent Target Save Folder tag box in AirSync; auto-creates missing folders on the receiver and gracefully falls back to the default folder with a notice toast on any permission/path error.

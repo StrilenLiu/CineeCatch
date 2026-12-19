@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -756,20 +756,32 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     }
   };
 
-  const toggleLanPeer = (id: string) => {
-    setSelectedLanIds((prev) => {
-      const nextChecked = !prev.includes(id);
-      savePeerSyncPref(id, nextChecked);
-      return nextChecked ? [...prev, id] : prev.filter((x) => x !== id);
-    });
-  };
-
-  const toggleCloudPeer = (id: string) => {
-    setSelectedCloudIds((prev) => {
-      const nextChecked = !prev.includes(id);
-      savePeerSyncPref(id, nextChecked);
-      return nextChecked ? [...prev, id] : prev.filter((x) => x !== id);
-    });
+  const toggleMergedPeer = (
+    lanId: string | undefined,
+    cloudId: string | undefined,
+    currentlySelected: boolean
+  ) => {
+    const nextChecked = !currentlySelected;
+    if (lanId) {
+      savePeerSyncPref(lanId, nextChecked);
+      setSelectedLanIds((prev) =>
+        nextChecked
+          ? prev.includes(lanId)
+            ? prev
+            : [...prev, lanId]
+          : prev.filter((x) => x !== lanId)
+      );
+    }
+    if (cloudId) {
+      savePeerSyncPref(cloudId, nextChecked);
+      setSelectedCloudIds((prev) =>
+        nextChecked
+          ? prev.includes(cloudId)
+            ? prev
+            : [...prev, cloudId]
+          : prev.filter((x) => x !== cloudId)
+      );
+    }
   };
 
   // Unified Force-Push Clipboard Content
@@ -995,22 +1007,50 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
         const targetDirToUse = activeTargetDirRef.current.trim() || null;
 
+        // Deduplicate targets by physical device (LAN first -> Cloud fallback; NEVER send the same file twice!)
+        const lanSentKeys = new Set<string>();
         for (const peer of lanTargets) {
-          await p2pSendFile({
-            ip: peer.ip,
-            port: peer.http_port,
-            peerName: peer.device_name,
-            filePath,
-            pinCode: peerPinInput || undefined,
-            batchId,
-            targetDir: targetDirToUse,
-          });
-          sentAny = true;
+          const pkey = `${peer.device_name.trim().toLowerCase()}::${peer.os
+            .trim()
+            .toLowerCase()}`;
+          try {
+            await p2pSendFile({
+              ip: peer.ip,
+              port: peer.http_port,
+              peerName: peer.device_name,
+              filePath,
+              pinCode: peerPinInput || undefined,
+              batchId,
+              targetDir: targetDirToUse,
+            });
+            lanSentKeys.add(pkey);
+            lanSentKeys.add(peer.device_id);
+            sentAny = true;
+          } catch (lanErr) {
+            // If LAN direct failed and this peer is also on Cloud, let Cloud E2EE handle it below!
+            const hasCloudFallback = cloudTargets.some(
+              (cp) =>
+                cp.device_id === peer.device_id ||
+                cp.device_name.trim().toLowerCase() ===
+                  peer.device_name.trim().toLowerCase()
+            );
+            if (!hasCloudFallback) {
+              throw lanErr;
+            }
+          }
         }
 
         if (currentCloud.connected || directTarget?.kind === "cloud") {
-          if (cloudTargets.length > 0) {
-            for (const cp of cloudTargets) {
+          const remainingCloud = cloudTargets.filter((cp) => {
+            const cname = cp.device_name.trim().toLowerCase();
+            return (
+              !lanSentKeys.has(cp.device_id) &&
+              !lanSentKeys.has(cname) &&
+              !lanSentKeys.has(`${cname}::${((cp as { os?: string }).os || "").trim().toLowerCase()}`)
+            );
+          });
+          if (remainingCloud.length > 0) {
+            for (const cp of remainingCloud) {
               await cloudSendFile({
                 filePath,
                 targetId: cp.device_id,
@@ -1117,7 +1157,51 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     return t.sync.stateLocal;
   };
 
-  const totalOnlineCount = cloudStatus.peers.length + peers.length;
+  // Strictly deduplicate physical devices across LAN + Cloud (one device -> ONE card!)
+  const mergedPeers = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        key: string;
+        device_name: string;
+        os: string;
+        lanPeer?: PeerDevice;
+        cloudPeer?: { device_id: string; device_name: string; os: string };
+      }
+    >();
+    for (const p of peers) {
+      const key = `${p.device_name.trim().toLowerCase()}::${p.os
+        .trim()
+        .toLowerCase()}`;
+      map.set(key, {
+        key,
+        device_name: p.device_name,
+        os: p.os,
+        lanPeer: p,
+      });
+    }
+    for (const cp of cloudStatus.peers) {
+      const key = `${cp.device_name.trim().toLowerCase()}::${cp.os
+        .trim()
+        .toLowerCase()}`;
+      const existing = map.get(key);
+      if (existing) {
+        existing.cloudPeer = cp;
+      } else {
+        map.set(key, {
+          key,
+          device_name: cp.device_name,
+          os: cp.os,
+          cloudPeer: cp,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      a.device_name.localeCompare(b.device_name)
+    );
+  }, [peers, cloudStatus.peers]);
+
+  const totalOnlineCount = mergedPeers.length;
 
   return (
     <div className="airsync-layout">
@@ -1174,61 +1258,56 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </div>
         ) : (
           <div className="peer-grid">
-            {cloudStatus.peers.map((cp) => {
-              const isSelected = selectedCloudIds.includes(cp.device_id);
-              const isMobile = cp.os === "android" || cp.os === "ios";
+            {mergedPeers.map((mp) => {
+              const lanSel = mp.lanPeer
+                ? selectedLanIds.includes(mp.lanPeer.device_id)
+                : false;
+              const cloudSel = mp.cloudPeer
+                ? selectedCloudIds.includes(mp.cloudPeer.device_id)
+                : false;
+              const isSelected = lanSel || cloudSel;
+              const isMobile = mp.os === "android" || mp.os === "ios";
+              const dropId = mp.lanPeer?.device_id || mp.cloudPeer?.device_id || mp.key;
+              const dropKind = mp.lanPeer ? "lan" : "cloud";
               const isDropTarget =
-                dropHover?.kind === "peer" &&
-                dropHover.peerId === cp.device_id;
-              return (
-                <div
-                  key={`cloud-${cp.device_id}`}
-                  data-drop-peer-id={cp.device_id}
-                  data-drop-peer-kind="cloud"
-                  title={`${t.sync.cloudTag} · AES-256 · ${cp.os.toUpperCase()} · ${t.sync.peersSyncHint}`}
-                  className={`peer-item cloud-peer compact-peer ${
-                    isSelected ? "selected" : "unchecked"
-                  } ${isDropTarget ? "drop-active" : ""}`}
-                  onClick={() => toggleCloudPeer(cp.device_id)}
-                >
-                  <div className="peer-icon cloud">
-                    {isMobile ? <Smartphone size={17} /> : <Laptop size={17} />}
-                  </div>
-                  <div className="peer-meta">
-                    <div className="peer-title">
-                      <strong>{cp.device_name}</strong>
-                    </div>
-                    {isDropTarget && <span>{t.sync.dropPeerHint}</span>}
-                  </div>
-                  <input type="checkbox" checked={isSelected} readOnly />
-                </div>
-              );
-            })}
+                dropHover?.kind === "peer" && dropHover.peerId === dropId;
+              const channelTip =
+                mp.lanPeer && mp.cloudPeer
+                  ? `${t.sync.lanTag} (${mp.lanPeer.ip}:${mp.lanPeer.http_port}) + ${t.sync.cloudTag} AES-256`
+                  : mp.lanPeer
+                  ? `${t.sync.lanTag} · ${mp.lanPeer.ip}:${mp.lanPeer.http_port}`
+                  : `${t.sync.cloudTag} · AES-256`;
 
-            {peers.map((peer) => {
-              const isSelected = selectedLanIds.includes(peer.device_id);
-              const isMobile = peer.os === "android" || peer.os === "ios";
-              const isDropTarget =
-                dropHover?.kind === "peer" &&
-                dropHover.peerId === peer.device_id;
               return (
                 <div
-                  key={`lan-${peer.device_id}`}
-                  data-drop-peer-id={peer.device_id}
-                  data-drop-peer-kind="lan"
-                  title={`${t.sync.lanTag} · ${peer.ip}:${peer.http_port} · ${peer.os.toUpperCase()} · ${t.sync.peersSyncHint}`}
-                  className={`peer-item compact-peer ${
-                    isSelected ? "selected" : "unchecked"
-                  } ${isDropTarget ? "drop-active" : ""}`}
-                  onClick={() => toggleLanPeer(peer.device_id)}
+                  key={mp.key}
+                  data-drop-peer-id={dropId}
+                  data-drop-peer-kind={dropKind}
+                  title={`${channelTip} · ${mp.os.toUpperCase()} · ${t.sync.peersSyncHint}`}
+                  className={`peer-item ${
+                    mp.cloudPeer && !mp.lanPeer ? "cloud-peer" : ""
+                  } compact-peer ${isSelected ? "selected" : "unchecked"} ${
+                    isDropTarget ? "drop-active" : ""
+                  }`}
+                  onClick={() =>
+                    toggleMergedPeer(
+                      mp.lanPeer?.device_id,
+                      mp.cloudPeer?.device_id,
+                      isSelected
+                    )
+                  }
                 >
-                  <div className="peer-icon">
+                  <div
+                    className={`peer-icon ${
+                      mp.cloudPeer && !mp.lanPeer ? "cloud" : ""
+                    }`}
+                  >
                     {isMobile ? <Smartphone size={17} /> : <Laptop size={17} />}
                   </div>
                   <div className="peer-meta">
                     <div className="peer-title">
-                      <strong>{peer.device_name}</strong>
-                      {peer.pin_required && (
+                      <strong>{mp.device_name}</strong>
+                      {mp.lanPeer?.pin_required && (
                         <Lock size={12} className="warn-icon" />
                       )}
                     </div>

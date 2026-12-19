@@ -186,6 +186,43 @@ pub struct P2pState {
     pub app_handle: AppHandle,
 }
 
+pub fn list_all_lan_ipv4s() -> Vec<String> {
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
+        for (name, ip) in ifaces {
+            if let std::net::IpAddr::V4(v4) = ip {
+                if v4.is_loopback() || v4.is_link_local() {
+                    continue;
+                }
+                let ip_s = v4.to_string();
+                let lower = name.to_lowercase();
+                let is_virtual = ip_s.starts_with("198.18.")
+                    || lower.contains("meta")
+                    || lower.contains("clash")
+                    || lower.contains("sstap")
+                    || lower.contains("vmnet")
+                    || lower.contains("vmware")
+                    || lower.contains("vethernet")
+                    || lower.contains("vbox")
+                    || lower.contains("utun")
+                    || lower.contains("tun")
+                    || lower.contains("tap");
+                if !is_virtual {
+                    if !primary.contains(&ip_s) {
+                        primary.push(ip_s);
+                    }
+                } else if !secondary.contains(&ip_s) {
+                    secondary.push(ip_s);
+                }
+            }
+        }
+    }
+    primary.extend(secondary);
+    primary.truncate(6);
+    primary
+}
+
 fn detect_best_physical_lan_ip() -> String {
     if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
         let mut fallback = None;
@@ -368,8 +405,14 @@ impl P2pState {
             saved.auto_sync_clipboard,
         );
 
+        let persistent_id = if saved.device_id.trim().is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            saved.device_id.clone()
+        };
+
         let profile = LocalDeviceProfile {
-            device_id: uuid::Uuid::new_v4().to_string(),
+            device_id: persistent_id,
             device_name: dev_name,
             os,
             local_ip: ip,
@@ -444,9 +487,15 @@ impl P2pState {
         let mut peers = self.peers.write();
         peers.retain(|_, p| p.manual || now.duration_since(p.last_seen) < Duration::from_secs(25));
 
-        let mut list: Vec<PeerDevice> = peers
-            .values()
-            .map(|p| PeerDevice {
+        // Strictly deduplicate same-name+OS devices, keeping only the freshest entry!
+        let mut dedup: HashMap<String, PeerDevice> = HashMap::new();
+        for p in peers.values() {
+            let key = format!(
+                "{}::{}",
+                p.device_name.trim().to_lowercase(),
+                p.os.trim().to_lowercase()
+            );
+            let candidate = PeerDevice {
                 device_id: p.device_id.clone(),
                 device_name: p.device_name.clone(),
                 os: p.os.clone(),
@@ -455,8 +504,15 @@ impl P2pState {
                 pin_required: p.pin_required,
                 last_seen_secs: now.duration_since(p.last_seen).as_secs(),
                 manual: p.manual,
-            })
-            .collect();
+            };
+            match dedup.get(&key) {
+                Some(existing) if existing.last_seen_secs <= candidate.last_seen_secs => {}
+                _ => {
+                    dedup.insert(key, candidate);
+                }
+            }
+        }
+        let mut list: Vec<PeerDevice> = dedup.into_values().collect();
         list.sort_by(|a, b| a.device_name.cmp(&b.device_name));
         list
     }

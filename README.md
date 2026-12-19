@@ -1,12 +1,12 @@
 # CineeCatch 妙捕
 
-![version](https://img.shields.io/badge/version-v0.8.0-3ba58d)
+![version](https://img.shields.io/badge/version-v0.9.0-3ba58d)
 ![license](https://img.shields.io/badge/license-GPL--3.0-2b7de9)
 ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-7a7f87)
 ![export](https://img.shields.io/badge/export-PNG%20%7C%20JPG%20%7C%20WebP%20%7C%20TXT-6cc644)
 ![lang](https://img.shields.io/badge/lang-%E4%B8%AD%E6%96%87%20%7C%20English-d97724)
 
-**简洁、极速的跨平台屏幕截图、点阵白板涂鸦、离线/AI 图转文字 (OCR) 与多类型实时共享剪贴板 / 隔空快传工具，中文名「妙捕」。当前版本：v0.8.0。**  
+**简洁、极速的跨平台屏幕截图、点阵白板涂鸦、离线/AI 图转文字 (OCR) 与多类型实时共享剪贴板 / 隔空快传工具，中文名「妙捕」。当前版本：v0.9.0。**  
 *A sleek, lightweight cross-platform Screen Capture, Whiteboard & Markup, Hybrid Offline/AI OCR, and Real-Time Multi-Format Shared Clipboard & Lossless File AirSync utility.*
 
 > **核心标签 / Tags**：`实时共享` · `共享剪贴板` · `跨设备剪贴板` · `隔空投递` · `隔空快传` · `拖拽快传` · `微信文件互传` · `投递` · `快传` · `简洁` · `截图` · `图转文字` · `涂鸦` · `白板` · `跨平台快传` · `跨屏台快传` · `Real-Time Sync` · `Shared Clipboard` · `Cross-Device Clipboard` · `Drag and Drop Transfer` · `Screen Capture` · `Whiteboard` · `Offline OCR`
@@ -29,7 +29,7 @@
 
 ---
 
-## ✨ 核心亮点（中文介绍 · v0.8.0 全面升级）
+## ✨ 核心亮点（中文介绍 · v0.9.0 全面升级）
 
 1. **⚡ BitTorrent / 迅雷级断点续传 & 自适应防卡死文件快传（v0.6.0 核心引擎）**
    - **磁盘分片真断点续传 + AIMD 拥塞控制**：采用确定性文件指纹 + 16KB 安全分片 + 磁盘 `.cineecatch_resume` 位图缓存，弱网断线或点击重试直接从断点继续，不再从 0% 重头传；同时通过跨网信令自动探测对方局域网 IP，支持同网段自动升级 HTTP 满速直传。
@@ -43,7 +43,7 @@
 
 ---
 
-## 🌍 Key Features (English · v0.8.0)
+## 🌍 Key Features (English · v0.9.0)
 
 1. **⚡ BitTorrent / Thunder-Style Breakpoint Resume & AIMD Transfer Engine**
    - Deterministic file IDs + disk piece caching + 16 KB AIMD congestion control eliminate mid-transfer stalls and resume right from received pieces on retry, plus automatic LAN HTTP fast-path upgrade via Cloud Presence IP probing.
@@ -58,17 +58,17 @@
 
 ## 📦 下载与安装指南 / Download & Installation
 
-请前往 [**GitHub Releases 页面**](https://github.com/StrilenLiu/CineeCatch/releases) 下载最新 `v0.8.0` 各平台安装包：
+请前往 [**GitHub Releases 页面**](https://github.com/StrilenLiu/CineeCatch/releases) 下载最新 `v0.9.0` 各平台安装包：
 
 | 平台 / Platform | 安装包产物 / Package | 说明 / Notes |
 | :--- | :--- | :--- |
-| **Windows 10 / 11** | `CineeCatch_0.8.0_x64-setup.exe` / `.msi` | 双击一键安装，支持拖拽文件/文件夹直传、指定目标目录标签与无闪黑智能捕捉截屏 |
-| **macOS (Apple Silicon & Universal)** | `CineeCatch_0.8.0_universal.dmg` | 适用于 M1/M2/M3/M4 芯片 Mac（无虚拟屏切换、支持窗口吸附） |
-| **macOS (Intel 旧系统兼容专版)** | `CineeCatch_0.8.0_x64.dmg` | 专为 Intel 芯片 Mac 构建（原生兼容 macOS 10.15+，已内置 Ad-hoc 签名） |
-| **Linux (PC x86_64)** | `CineeCatch_0.8.0_amd64.deb` / `.AppImage` | 适用于 x86_64 架构 Ubuntu / Debian / Fedora 等 PC 发行版 |
-| **Linux (树莓派 ARM64 / Raspbian)** | `CineeCatch_0.8.0_arm64.deb` / `aarch64.AppImage` | 专为树莓派 Raspberry Pi 3/4/5 (64位 Raspbian / Raspberry Pi OS) 与 ARM64 开发板原生编译 |
-| **iOS (iPhone / iPad)** | `CineeCatch_0.8.0_ios_unsigned.ipa` | 用 [Sideloadly](https://sideloadly.io/) / AltStore 自签名安装，支持微信「用其他应用打开 → CineeCatch」自动快传 |
-| **Android** | `CineeCatch_0.8.0_android_arm64.apk` | 手机直接安装运行，支持系统分享/其他应用打开直传 |
+| **Windows 10 / 11** | `CineeCatch_0.9.0_x64-setup.exe` / `.msi` | 双击一键安装，支持拖拽文件/文件夹直传、指定目标目录标签与无闪黑智能捕捉截屏 |
+| **macOS (Apple Silicon & Universal)** | `CineeCatch_0.9.0_universal.dmg` | 适用于 M1/M2/M3/M4 芯片 Mac（无虚拟屏切换、支持窗口吸附） |
+| **macOS (Intel 旧系统兼容专版)** | `CineeCatch_0.9.0_x64.dmg` | 专为 Intel 芯片 Mac 构建（原生兼容 macOS 10.15+，已内置 Ad-hoc 签名） |
+| **Linux (PC x86_64)** | `CineeCatch_0.9.0_amd64.deb` / `.AppImage` | 适用于 x86_64 架构 Ubuntu / Debian / Fedora 等 PC 发行版 |
+| **Linux (树莓派 ARM64 / Raspbian)** | `CineeCatch_0.9.0_arm64.deb` / `aarch64.AppImage` | 专为树莓派 Raspberry Pi 3/4/5 (64位 Raspbian / Raspberry Pi OS) 与 ARM64 开发板原生编译 |
+| **iOS (iPhone / iPad)** | `CineeCatch_0.9.0_ios_unsigned.ipa` | 用 [Sideloadly](https://sideloadly.io/) / AltStore 自签名安装，支持微信「用其他应用打开 → CineeCatch」自动快传 |
+| **Android** | `CineeCatch_0.9.0_android_arm64.apk` | 手机直接安装运行，支持系统分享/其他应用打开直传 |
 
 ---
 

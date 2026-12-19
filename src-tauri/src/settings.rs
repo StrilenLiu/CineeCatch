@@ -27,6 +27,7 @@ pub struct AppSettings {
     /// Default: "mqtts://broker.emqx.io:8883"
     pub relay_endpoint: String,
     /// Persisted AirSync node preferences
+    pub device_id: String,
     pub device_name: String,
     pub pin_code: String,
     pub save_dir: String,
@@ -47,6 +48,7 @@ impl Default for AppSettings {
             theme: "dark".to_string(),
             saved_room_passphrase: String::new(),
             relay_endpoint: "mqtts://broker.emqx.io:8883".to_string(),
+            device_id: String::new(),
             device_name: String::new(),
             pin_code: String::new(),
             save_dir: String::new(),
@@ -102,6 +104,13 @@ impl SettingsState {
         }
         if loaded.relay_endpoint.trim().is_empty() {
             loaded.relay_endpoint = "mqtts://broker.emqx.io:8883".to_string();
+        }
+        // Persistent stable device_id so restarting the app NEVER creates duplicate phantom devices!
+        if loaded.device_id.trim().is_empty() {
+            loaded.device_id = uuid::Uuid::new_v4().to_string();
+            if let Ok(json) = serde_json::to_string_pretty(&loaded) {
+                let _ = std::fs::write(&config_file, json);
+            }
         }
 
         Arc::new(Self {
