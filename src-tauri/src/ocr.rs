@@ -187,6 +187,105 @@ pub async fn ocr_recognize_native(image_base64: String) -> Result<OcrResultPaylo
     }
 }
 
+fn resolve_ai_chat_endpoint(api_base: &str) -> Result<String, String> {
+    let trimmed = api_base.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("请先配置 AI 接口地址 (API Base URL)".to_string());
+    }
+    if trimmed.ends_with("/chat/completions") {
+        Ok(trimmed.to_string())
+    } else if trimmed.ends_with("/v1") || trimmed.contains("api.deepseek.com") {
+        Ok(format!("{}/chat/completions", trimmed))
+    } else {
+        Ok(format!("{}/chat/completions", trimmed))
+    }
+}
+
+fn format_ai_http_error(status: reqwest::StatusCode, resp_text: &str, model: &str) -> String {
+    let lower = resp_text.to_lowercase();
+    if lower.contains("unknown variant `image_url`")
+        || lower.contains("unknown variant 'image_url'")
+        || lower.contains("does not support image")
+        || lower.contains("not a multimodal")
+        || lower.contains("vision is not supported")
+    {
+        return format!(
+            "当前模型 ({}) 不支持图片识别（例如 DeepSeek 官方 deepseek-chat / deepseek-reasoner 仅支持纯文本）。请更换支持视觉的多模态模型，如 gpt-4o-mini、gemini-2.5-flash、qwen-vl-plus、glm-4v-flash 或 deepseek-ai/deepseek-vl2。",
+            model
+        );
+    }
+    if status.as_u16() == 401 {
+        return format!("API Key 无效或未授权 (401)：请检查 API Key 是否正确填写。详情：{}", resp_text);
+    }
+    if status.as_u16() == 404 {
+        return format!("接口地址或模型不存在 (404)：请检查 API Base URL 与 Model 名称是否正确。详情：{}", resp_text);
+    }
+    format!("AI 接口返回错误 ({}): {}", status, resp_text)
+}
+
+#[tauri::command]
+pub async fn ocr_test_ai_connection(
+    api_base: String,
+    api_key: String,
+    model: String,
+) -> Result<String, String> {
+    let start = Instant::now();
+    let endpoint = resolve_ai_chat_endpoint(&api_base)?;
+    let used_model = if model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        model.trim()
+    };
+
+    let body = serde_json::json!({
+        "model": used_model,
+        "messages": [
+            { "role": "user", "content": "Reply OK" }
+        ],
+        "max_tokens": 5,
+        "temperature": 0.0
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
+
+    let mut req = client.post(&endpoint).json(&body);
+    if !api_key.trim().is_empty() {
+        req = req.bearer_auth(api_key.trim());
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("无法连接到 {}：{}", endpoint, e))?;
+
+    let status = resp.status();
+    let resp_text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取响应失败: {}", e))?;
+
+    if !status.is_success() {
+        return Err(format_ai_http_error(status, &resp_text, used_model));
+    }
+
+    let ms = start.elapsed().as_millis();
+    let lower_ep = endpoint.to_lowercase();
+    let lower_model = used_model.to_lowercase();
+    if lower_ep.contains("api.deepseek.com")
+        && (lower_model.contains("deepseek-chat") || lower_model.contains("deepseek-reasoner"))
+    {
+        return Ok(format!(
+            "连接成功 ({}ms)，但注意：DeepSeek 官方 {} 为纯文本模型，图转文字需使用支持视觉的模型（如 gpt-4o-mini / qwen-vl-plus / gemini-2.5-flash / deepseek-vl2）",
+            ms, used_model
+        ));
+    }
+
+    Ok(format!("连接成功！模型 {} 响应正常 ({}ms)", used_model, ms))
+}
+
 #[tauri::command]
 pub async fn ocr_recognize_ai(
     image_base64: String,
@@ -196,14 +295,11 @@ pub async fn ocr_recognize_ai(
     prompt: Option<String>,
 ) -> Result<OcrResultPayload, String> {
     let start = Instant::now();
-    let trimmed_base = api_base.trim().trim_end_matches('/');
-    if trimmed_base.is_empty() {
-        return Err("请先配置 AI 接口地址 (API Base URL)".to_string());
-    }
-    let endpoint = if trimmed_base.ends_with("/chat/completions") {
-        trimmed_base.to_string()
+    let endpoint = resolve_ai_chat_endpoint(&api_base)?;
+    let used_model = if model.trim().is_empty() {
+        "gpt-4o-mini"
     } else {
-        format!("{}/chat/completions", trimmed_base)
+        model.trim()
     };
 
     let data_url = if image_base64.starts_with("data:image/") {
@@ -217,7 +313,7 @@ pub async fn ocr_recognize_ai(
     });
 
     let body = serde_json::json!({
-        "model": if model.trim().is_empty() { "gpt-4o-mini" } else { model.trim() },
+        "model": used_model,
         "messages": [
             {
                 "role": "user",
@@ -252,7 +348,7 @@ pub async fn ocr_recognize_ai(
         .map_err(|e| format!("读取 AI 响应失败: {}", e))?;
 
     if !status.is_success() {
-        return Err(format!("AI 接口返回错误 ({}): {}", status, resp_text));
+        return Err(format_ai_http_error(status, &resp_text, used_model));
     }
 
     let json_val: serde_json::Value = serde_json::from_str(&resp_text)

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Camera,
+  Check,
   ClipboardCheck,
   ClipboardPaste,
   Crop,
@@ -11,6 +12,7 @@ import {
   Send,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import type {
   CaptureHistoryItem,
@@ -69,6 +71,113 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   const [hideWindowOnCapture, setHideWindowOnCapture] =
     useState(hideMainDefault);
   const [busy, setBusy] = useState(false);
+
+  // Mobile built-in touch drag-box region capture overlay (Item #7)
+  const [mobileCropSrc, setMobileCropSrc] = useState<string | null>(null);
+  const [mobileBox, setMobileBox] = useState<{
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  } | null>(null);
+  const mobileDragOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const mobileImgRef = useRef<HTMLImageElement | null>(null);
+
+  /** Render current mobile viewport into a crisp PNG dataUrl (fallback when OS blocks cross-app capture) */
+  const captureMobileViewportPng = async (): Promise<string> => {
+    const vw = Math.max(320, window.innerWidth);
+    const vh = Math.max(480, window.innerHeight);
+    const dpr = Math.min(window.devicePixelRatio || 2, 2);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(vw * dpr);
+    canvas.height = Math.round(vh * dpr);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas unavailable");
+    ctx.scale(dpr, dpr);
+
+    const cs = getComputedStyle(document.documentElement);
+    const bg = cs.getPropertyValue("--bg-canvas").trim() || "#0b101b";
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, vw, vh);
+
+    try {
+      const clone = document.documentElement.cloneNode(true) as HTMLElement;
+      clone.querySelectorAll("script").forEach((s) => s.remove());
+      const xhtml = new XMLSerializer().serializeToString(clone);
+      const svgStr = `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}"><foreignObject width="100%" height="100%">${xhtml}</foreignObject></svg>`;
+      const svgUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgStr)}`;
+      await new Promise<void>((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => {
+          ctx.drawImage(img, 0, 0, vw, vh);
+          resolve();
+        };
+        img.onerror = () => reject(new Error("svg_err"));
+        img.src = svgUrl;
+      });
+      return canvas.toDataURL("image/png");
+    } catch {
+      if (currentImage) {
+        await new Promise<void>((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            const scale = Math.min((vw - 24) / img.naturalWidth, (vh - 24) / img.naturalHeight);
+            const dw = img.naturalWidth * scale;
+            const dh = img.naturalHeight * scale;
+            ctx.drawImage(img, (vw - dw) / 2, (vh - dh) / 2, dw, dh);
+            resolve();
+          };
+          img.onerror = () => resolve();
+          img.src = currentImage;
+        });
+      }
+      return canvas.toDataURL("image/png");
+    }
+  };
+
+  const handleConfirmMobileCrop = async () => {
+    const imgEl = mobileImgRef.current;
+    if (!imgEl || !mobileBox || mobileBox.w < 10 || mobileBox.h < 10) {
+      onToast(
+        lang === "zh" ? "请在屏幕上拖拽框选截取区域" : "Drag to draw a crop box first",
+        "info"
+      );
+      return;
+    }
+    const rect = imgEl.getBoundingClientRect();
+    const scaleX = imgEl.naturalWidth / Math.max(1, rect.width);
+    const scaleY = imgEl.naturalHeight / Math.max(1, rect.height);
+    const sx = Math.max(0, Math.round((mobileBox.x - rect.left) * scaleX));
+    const sy = Math.max(0, Math.round((mobileBox.y - rect.top) * scaleY));
+    const sw = Math.min(
+      imgEl.naturalWidth - sx,
+      Math.max(1, Math.round(mobileBox.w * scaleX))
+    );
+    const sh = Math.min(
+      imgEl.naturalHeight - sy,
+      Math.max(1, Math.round(mobileBox.h * scaleY))
+    );
+    if (sw < 4 || sh < 4) return;
+
+    const out = document.createElement("canvas");
+    out.width = sw;
+    out.height = sh;
+    const octx = out.getContext("2d");
+    if (!octx) return;
+    octx.drawImage(imgEl, sx, sy, sw, sh, 0, 0, sw, sh);
+    const cropped = out.toDataURL("image/png");
+    setMobileCropSrc(null);
+    setMobileBox(null);
+    onImageCaptured(
+      cropped,
+      lang === "zh" ? `区域截图 (${sw}×${sh})` : `Region (${sw}×${sh})`
+    );
+    await copyImageToClipboard(cropped).catch(() => {});
+    onToast(
+      lang === "zh" ? `已完成区域截图 (${sw}×${sh})` : `Cropped (${sw}×${sh})`,
+      "success"
+    );
+  };
 
   // Context menu for Recent Captures (Right-click on Desktop / Long-press on Mobile)
   const [ctxMenu, setCtxMenu] = useState<{
@@ -134,21 +243,13 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
 
   const handleRegionCapture = async () => {
     if (!platform.supports_screen_capture) {
-      // Mobile: pick a screenshot/photo or send current image to Whiteboard for region annotation
-      if (currentImage) {
-        onSendToWhiteboard(currentImage);
-        onToast(
-          lang === "zh"
-            ? "已进入白板标注（移动端系统不支持跨应用截屏，可先系统截屏再导入）"
-            : "Opened in Whiteboard (mobile OS restricts cross-app screen capture)",
-          "info"
-        );
-        return;
-      }
-      const picked = await pickLocalImageAsDataUrl();
-      if (picked) {
-        onImageCaptured(picked.dataUrl, picked.name);
-        onSendToWhiteboard(picked.dataUrl);
+      // Mobile built-in touch drag-box region capture (Item #7)
+      try {
+        const src = currentImage || (await captureMobileViewportPng());
+        setMobileBox(null);
+        setMobileCropSrc(src);
+      } catch (err) {
+        onToast(String(err), "error");
       }
       return;
     }
@@ -161,40 +262,27 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
 
   const handleFullCapture = async () => {
     if (!platform.supports_screen_capture) {
-      // Mobile: try clipboard screenshot first, otherwise open photo picker for latest system screenshot
+      // Mobile full viewport capture directly into preview & clipboard (Item #7)
+      setBusy(true);
       try {
-        const dataUrl = await readImageFromClipboard();
+        const dataUrl = await captureMobileViewportPng();
+        await copyImageToClipboard(dataUrl).catch(() => {});
         onImageCaptured(
           dataUrl,
-          lang === "zh" ? "系统截图" : "System Screenshot"
+          lang === "zh" ? "全屏截图" : "Full Screenshot"
         );
         onToast(
           lang === "zh"
-            ? "已捕获剪贴板中的系统截图"
-            : "Loaded screenshot from clipboard",
+            ? "已捕获当前全屏画面并写入剪贴板"
+            : "Captured full screen to preview & clipboard",
           "success"
         );
-        return;
-      } catch {
-        const picked = await pickLocalImageAsDataUrl();
-        if (picked) {
-          onImageCaptured(picked.dataUrl, picked.name);
-          onToast(
-            lang === "zh"
-              ? `已载入截图：${picked.name}`
-              : `Loaded screenshot: ${picked.name}`,
-            "success"
-          );
-        } else {
-          onToast(
-            lang === "zh"
-              ? "移动端受系统限制无法跨应用截屏，请先使用手机系统截屏后再导入"
-              : "Mobile OS restricts cross-app capture; take a system screenshot then import",
-            "info"
-          );
-        }
-        return;
+      } catch (err) {
+        onToast(String(err), "error");
+      } finally {
+        setBusy(false);
       }
+      return;
     }
     setBusy(true);
     try {
@@ -360,41 +448,41 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
       <section className="glass-card preview-stage-card">
         <div className="card-header-bar">
           <h3>{t.capture.previewTitle}</h3>
-          {currentImage && (
-            <div className="action-btn-group">
-              <button
-                className="btn btn-sm btn-primary"
-                onClick={handleCopyMemory}
-              >
-                <ClipboardCheck size={14} /> {t.capture.copyMem}
-              </button>
-              <button
-                className="btn btn-sm btn-secondary"
-                onClick={handleSaveDisk}
-              >
-                <Download size={14} /> {t.capture.saveFile}
-              </button>
-              <button
-                className="btn btn-sm btn-outline"
-                onClick={() => onSendToWhiteboard(currentImage)}
-              >
-                <Palette size={14} /> {t.capture.toBoard}
-              </button>
-              <button
-                className="btn btn-sm btn-outline"
-                onClick={() => onSendToOcr(currentImage)}
-              >
-                <ScanText size={14} /> {t.capture.toOcr}
-              </button>
-              <button
-                className="btn btn-sm btn-outline"
-                onClick={() => onSendToAirSync(currentImage)}
-              >
-                <Send size={14} /> {t.capture.toSync}
-              </button>
-            </div>
-          )}
         </div>
+        {currentImage && (
+          <div className="preview-actions-centered">
+            <button
+              className="btn btn-sm btn-primary"
+              onClick={handleCopyMemory}
+            >
+              <ClipboardCheck size={14} /> {t.capture.copyMem}
+            </button>
+            <button
+              className="btn btn-sm btn-secondary"
+              onClick={handleSaveDisk}
+            >
+              <Download size={14} /> {t.capture.saveFile}
+            </button>
+            <button
+              className="btn btn-sm btn-outline"
+              onClick={() => onSendToWhiteboard(currentImage)}
+            >
+              <Palette size={14} /> {t.capture.toBoard}
+            </button>
+            <button
+              className="btn btn-sm btn-outline"
+              onClick={() => onSendToOcr(currentImage)}
+            >
+              <ScanText size={14} /> {t.capture.toOcr}
+            </button>
+            <button
+              className="btn btn-sm btn-outline"
+              onClick={() => onSendToAirSync(currentImage)}
+            >
+              <Send size={14} /> {t.capture.toSync}
+            </button>
+          </div>
+        )}
 
         <div className="preview-viewport">
           {currentImage ? (
@@ -451,6 +539,76 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
           </div>
         )}
       </section>
+
+      {/* Mobile Touch Drag-Box Region Capture Overlay (Item #7) */}
+      {mobileCropSrc && (
+        <div
+          className="mobile-crop-overlay"
+          onPointerDown={(e) => {
+            if ((e.target as HTMLElement).closest(".mobile-crop-bar")) return;
+            mobileDragOriginRef.current = { x: e.clientX, y: e.clientY };
+            setMobileBox({ x: e.clientX, y: e.clientY, w: 0, h: 0 });
+          }}
+          onPointerMove={(e) => {
+            const origin = mobileDragOriginRef.current;
+            if (!origin) return;
+            const x = Math.min(origin.x, e.clientX);
+            const y = Math.min(origin.y, e.clientY);
+            const w = Math.abs(e.clientX - origin.x);
+            const h = Math.abs(e.clientY - origin.y);
+            setMobileBox({ x, y, w, h });
+          }}
+          onPointerUp={() => {
+            mobileDragOriginRef.current = null;
+          }}
+        >
+          <img
+            ref={mobileImgRef}
+            src={mobileCropSrc}
+            alt="Mobile capture canvas"
+            className="mobile-crop-bg-img"
+            draggable={false}
+          />
+          <div className="mobile-crop-hint">
+            {lang === "zh"
+              ? "手指在屏幕上拖拽画框选取截图区域"
+              : "Drag on screen to draw crop box"}
+          </div>
+          {mobileBox && mobileBox.w > 4 && mobileBox.h > 4 && (
+            <div
+              className="mobile-crop-selection"
+              style={{
+                left: mobileBox.x,
+                top: mobileBox.y,
+                width: mobileBox.w,
+                height: mobileBox.h,
+              }}
+            >
+              <span className="mobile-crop-dim">
+                {Math.round(mobileBox.w)} × {Math.round(mobileBox.h)}
+              </span>
+            </div>
+          )}
+          <div className="mobile-crop-bar">
+            <button
+              className="btn btn-sm btn-outline"
+              onClick={() => {
+                setMobileCropSrc(null);
+                setMobileBox(null);
+              }}
+            >
+              <X size={15} /> {lang === "zh" ? "取消" : "Cancel"}
+            </button>
+            <button
+              className="btn btn-sm btn-primary"
+              disabled={!mobileBox || mobileBox.w < 10 || mobileBox.h < 10}
+              onClick={handleConfirmMobileCrop}
+            >
+              <Check size={15} /> {lang === "zh" ? "确认截取" : "Capture"}
+            </button>
+          </div>
+        </div>
+      )}
 
       {ctxMenu && (
         <div

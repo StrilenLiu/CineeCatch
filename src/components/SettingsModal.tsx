@@ -57,6 +57,7 @@ import {
   getOcrCapabilities,
   listMobileSaveDirs,
   listMonitors,
+  ocrTestAiConnection,
   p2pAddManualPeer,
   p2pGetQrPortal,
   p2pGetStatus,
@@ -128,6 +129,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     prompt:
       "请精准提取图片中的所有文字内容，保持原有的段落和换行排版，不要输出任何额外的解释。",
   });
+  const [showAiKey, setShowAiKey] = useState(false);
+  const [testingAi, setTestingAi] = useState(false);
+  const [aiTestMsg, setAiTestMsg] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
   const [manualAddr, setManualAddr] = useState("");
   const [showQrModal, setShowQrModal] = useState(false);
   const [qrPortal, setQrPortal] = useState<QrPortalInfo | null>(null);
@@ -205,8 +212,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (!open) return;
     setForm(settings);
-    // Always re-mask room passphrase when reopening Settings (Item #8)
+    // Always re-mask room passphrase & AI API Key when reopening Settings
     setShowPassphrase(false);
+    setShowAiKey(false);
+    setAiTestMsg(null);
     // Load OCR engine preferences from localStorage (Item #10)
     try {
       const savedEng = localStorage.getItem("cineecatch_ocr_engine_cfg_v1");
@@ -469,7 +478,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.10.0)
+            (v0.11.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -987,15 +996,79 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
                 <label style={{ marginTop: 6, display: "block" }}>
                   <span>API Key</span>
-                  <input
-                    type="password"
-                    placeholder="sk-..."
-                    value={aiCfg.apiKey}
-                    onChange={(e) =>
-                      setAiCfg({ ...aiCfg, apiKey: e.target.value })
-                    }
-                  />
+                  <div className="settings-inline-row" style={{ marginTop: 4 }}>
+                    <div className="passphrase-input-wrap" style={{ flex: 1 }}>
+                      <input
+                        type={showAiKey ? "text" : "password"}
+                        placeholder="sk-..."
+                        style={{ paddingLeft: 10 }}
+                        value={aiCfg.apiKey}
+                        onChange={(e) =>
+                          setAiCfg({ ...aiCfg, apiKey: e.target.value })
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="passphrase-eye-btn"
+                        title={
+                          showAiKey
+                            ? form.language === "zh"
+                              ? "隐藏 API Key"
+                              : "Hide API Key"
+                            : form.language === "zh"
+                            ? "显示 API Key"
+                            : "Show API Key"
+                        }
+                        onClick={() => setShowAiKey((v) => !v)}
+                      >
+                        {showAiKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-secondary"
+                      disabled={testingAi}
+                      onClick={async () => {
+                        setTestingAi(true);
+                        setAiTestMsg(null);
+                        try {
+                          const msg = await ocrTestAiConnection({
+                            apiBase: aiCfg.apiBase,
+                            apiKey: aiCfg.apiKey,
+                            model: aiCfg.model,
+                          });
+                          setAiTestMsg({ ok: true, text: msg });
+                          onToast(msg, "success");
+                        } catch (err) {
+                          const em = String(err);
+                          setAiTestMsg({ ok: false, text: em });
+                          onToast(em, "error");
+                        } finally {
+                          setTestingAi(false);
+                        }
+                      }}
+                    >
+                      {testingAi ? (
+                        <Loader2 size={13} className="spin" />
+                      ) : (
+                        <CheckCircle2 size={13} />
+                      )}{" "}
+                      {form.language === "zh" ? "测试连接" : "Test"}
+                    </button>
+                  </div>
                 </label>
+                {aiTestMsg && (
+                  <p
+                    className="field-hint-mini"
+                    style={{
+                      marginTop: 6,
+                      color: aiTestMsg.ok ? "#34d399" : "#f87171",
+                      wordBreak: "break-word",
+                    }}
+                  >
+                    {aiTestMsg.text}
+                  </p>
+                )}
               </div>
             )}
           </div>

@@ -359,6 +359,181 @@ pub fn resolve_user_save_dir(app_handle: &AppHandle, requested: &str) -> Result<
     }
 }
 
+/// Detect accurate Title-Case OS display name (e.g., "Windows 11", "macOS 15.3 Sequoia", "iOS 18.3", "Android 15")
+fn detect_pretty_os_name() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        if let Ok(out) = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                "/v",
+                "CurrentBuildNumber",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for tok in text.split_whitespace().rev() {
+                    if let Ok(build) = tok.parse::<u32>() {
+                        return if build >= 22000 {
+                            "Windows 11".to_string()
+                        } else {
+                            "Windows 10".to_string()
+                        };
+                    }
+                }
+            }
+        }
+        "Windows".to_string()
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .output()
+        {
+            if out.status.success() {
+                let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let parts: Vec<&str> = ver.split('.').collect();
+                let major: u32 = parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let minor: u32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let codename = match (major, minor) {
+                    (27, _) => " Golden Gate",
+                    (26, _) => " Tahoe",
+                    (15, _) => " Sequoia",
+                    (14, _) => " Sonoma",
+                    (13, _) => " Ventura",
+                    (12, _) => " Monterey",
+                    (11, _) => " Big Sur",
+                    (10, 15) => " Catalina",
+                    _ => "",
+                };
+                if !ver.is_empty() {
+                    return format!("macOS {}{}", ver, codename);
+                }
+            }
+        }
+        "macOS".to_string()
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        use std::ffi::{c_char, c_void};
+        #[repr(C)]
+        struct NSOperatingSystemVersion {
+            major: isize,
+            minor: isize,
+            patch: isize,
+        }
+        extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(str: *const c_char) -> *mut c_void;
+            fn objc_msgSend(receiver: *mut c_void, sel: *mut c_void) -> *mut c_void;
+        }
+        unsafe {
+            let cls = objc_getClass(b"NSProcessInfo\0".as_ptr() as *const c_char);
+            if !cls.is_null() {
+                let sel_pi = sel_registerName(b"processInfo\0".as_ptr() as *const c_char);
+                let pi = objc_msgSend(cls, sel_pi);
+                if !pi.is_null() {
+                    let sel_ver =
+                        sel_registerName(b"operatingSystemVersion\0".as_ptr() as *const c_char);
+                    let msg_ver: unsafe extern "C" fn(
+                        *mut c_void,
+                        *mut c_void,
+                    ) -> NSOperatingSystemVersion =
+                        std::mem::transmute(objc_msgSend as *const c_void);
+                    let v = msg_ver(pi, sel_ver);
+                    if v.major > 0 {
+                        return if v.patch > 0 {
+                            format!("iOS {}.{}.{}", v.major, v.minor, v.patch)
+                        } else {
+                            format!("iOS {}.{}", v.major, v.minor)
+                        };
+                    }
+                }
+            }
+        }
+        "iOS".to_string()
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(out) = std::process::Command::new("getprop")
+            .arg("ro.build.version.release")
+            .output()
+        {
+            if out.status.success() {
+                let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !ver.is_empty() {
+                    return format!("Android {}", ver);
+                }
+            }
+        }
+        "Android".to_string()
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(content) = std::fs::read_to_string("/etc/os-release") {
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
+                    let clean = rest.trim().trim_matches('"').trim();
+                    if !clean.is_empty() {
+                        return clean.to_string();
+                    }
+                }
+            }
+        }
+        "Linux".to_string()
+    }
+
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "linux"
+    )))]
+    {
+        std::env::consts::OS.to_string()
+    }
+}
+
+/// Strip legacy OS suffixes like " (windows)" or " - Windows" so stored machine name stays pure!
+fn strip_legacy_os_suffix(name: &str) -> String {
+    let mut s = name.trim().to_string();
+    for suffix in [
+        " (windows)",
+        " (macos)",
+        " (ios)",
+        " (android)",
+        " (linux)",
+        " - Windows",
+        " - windows",
+        " - macOS",
+        " - macos",
+        " - iOS",
+        " - ios",
+        " - Android",
+        " - android",
+        " - Linux",
+        " - linux",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            if !stripped.trim().is_empty() {
+                s = stripped.trim().to_string();
+            }
+        }
+    }
+    s
+}
+
 impl P2pState {
     pub fn new(app_handle: AppHandle, settings_state: Arc<SettingsState>) -> Arc<Self> {
         let saved = settings_state.get();
@@ -366,7 +541,7 @@ impl P2pState {
             .ok()
             .and_then(|h| h.into_string().ok())
             .unwrap_or_else(|| "CineeCatch".to_string());
-        let os = std::env::consts::OS.to_string();
+        let os = detect_pretty_os_name();
         let ip = detect_best_physical_lan_ip();
 
         let resolved_save_dir = if !saved.save_dir.trim().is_empty() {
@@ -380,15 +555,23 @@ impl P2pState {
             resolve_default_save_dir(&app_handle)
         };
 
-        let default_dev_name = if host == "localhost" {
-            format!("CineeCatch ({})", os)
+        let clean_host = host
+            .trim()
+            .trim_end_matches(".local")
+            .to_string();
+        let default_dev_name = if clean_host.is_empty() || clean_host == "localhost" {
+            if cfg!(target_os = "ios") {
+                "iPhone".to_string()
+            } else {
+                "CineeCatch".to_string()
+            }
         } else {
-            format!("{} ({})", host, os)
+            clean_host
         };
         let dev_name = if saved.device_name.trim().is_empty() {
             default_dev_name
         } else {
-            saved.device_name.clone()
+            strip_legacy_os_suffix(&saved.device_name)
         };
 
         // Record initial OS clipboard sequence number ONLY — NEVER open/lock clipboard on startup!

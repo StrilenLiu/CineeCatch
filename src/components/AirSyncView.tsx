@@ -6,6 +6,7 @@ import {
   Camera,
   ClipboardCheck,
   ClipboardList,
+  Copy,
   Download,
   ExternalLink,
   FileText,
@@ -152,6 +153,32 @@ function hitTestDropElement(x: number, y: number): Element | null {
 const PEER_PREFS_STORAGE_KEY = "cineecatch_peer_sync_prefs_v1";
 const TARGET_DIRS_STORAGE_KEY = "cineecatch_target_dir_tags_v1";
 const ACTIVE_TARGET_DIR_KEY = "cineecatch_active_target_dir_v1";
+
+function formatPrettyOsLabel(rawOs: string): string {
+  const s = (rawOs || "").trim();
+  const lc = s.toLowerCase();
+  if (!s) return "";
+  if (lc === "windows") return "Windows";
+  if (lc === "macos" || lc === "darwin") return "macOS";
+  if (lc === "ios") return "iOS";
+  if (lc === "android") return "Android";
+  if (lc === "linux") return "Linux";
+  return s;
+}
+
+function formatPeerDisplayName(deviceName: string, os: string): string {
+  let clean = (deviceName || "").trim();
+  clean = clean
+    .replace(/\s*\((windows|macos|ios|android|linux)\)\s*$/i, "")
+    .replace(/\s*-\s*(windows|macos|ios|android|linux)\s*$/i, "")
+    .trim();
+  const prettyOs = formatPrettyOsLabel(os);
+  if (!prettyOs) return clean || "Device";
+  if (clean.toLowerCase().endsWith(`- ${prettyOs.toLowerCase()}`)) {
+    return clean;
+  }
+  return `${clean} - ${prettyOs}`;
+}
 
 function loadTargetDirTags(): string[] {
   try {
@@ -340,6 +367,49 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     y: number;
     targetId: string;
   } | null>(null);
+
+  // Context Menu for Target Directory Tags (Item #9: Right-click Copy / Delete + Ctrl+C)
+  const [dirTagCtxMenu, setDirTagCtxMenu] = useState<{
+    x: number;
+    y: number;
+    dir: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
+        const activeDir = activeTargetDirRef.current.trim();
+        if (!activeDir) return;
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA") return;
+        if (window.getSelection()?.toString()) return;
+        e.preventDefault();
+        copyTextToClipboard(activeDir)
+          .then(() =>
+            onToast(
+              lang === "zh"
+                ? `已复制目录路径：${activeDir}`
+                : `Copied path: ${activeDir}`,
+              "success"
+            )
+          )
+          .catch(() => {});
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lang, onToast]);
+
+  useEffect(() => {
+    if (!dirTagCtxMenu) return;
+    const close = () => setDirTagCtxMenu(null);
+    window.addEventListener("click", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [dirTagCtxMenu]);
 
   // Multi-file Open / Open Folder popup menu (Item #8)
   const [batchMenu, setBatchMenu] = useState<{
@@ -1221,11 +1291,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   return (
     <div className="airsync-layout">
-      {/* Hidden inputs for iOS / Android Photo Album (multi), Camera & Files */}
+      {/* Hidden inputs for iOS / Android Photo Album (multi) & Camera */}
       <input
         ref={photoInputRef}
         type="file"
-        accept="image/*,video/*"
+        accept="image/*"
         multiple
         style={{ display: "none" }}
         onChange={handleMobileFilesChosen}
@@ -1282,7 +1352,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 ? selectedCloudIds.includes(mp.cloudPeer.device_id)
                 : false;
               const isSelected = lanSel || cloudSel;
-              const isMobile = mp.os === "android" || mp.os === "ios";
+              const osLc = mp.os.toLowerCase();
+              const isMobile = osLc.includes("android") || osLc.includes("ios");
+              const displayTitle = formatPeerDisplayName(mp.device_name, mp.os);
               const dropId = mp.lanPeer?.device_id || mp.cloudPeer?.device_id || mp.key;
               const dropKind = mp.lanPeer ? "lan" : "cloud";
               const isDropTarget =
@@ -1322,7 +1394,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   </div>
                   <div className="peer-meta">
                     <div className="peer-title">
-                      <strong>{mp.device_name}</strong>
+                      <strong>{displayTitle}</strong>
                       {mp.lanPeer?.pin_required && (
                         <Lock size={12} className="warn-icon" />
                       )}
@@ -1457,12 +1529,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
       {/* MAIN WORKBENCH: Live Shared Clipboard + Action Buttons + Text Composer + History */}
       <section className="glass-card beam-composer-card">
-        {/* 1. Exclusive Top Zone: Live Real-Time Shared Clipboard (Drop files here = Ctrl+C!) */}
+        {/* 1. Exclusive Top Zone: Live Real-Time Shared Clipboard (Source/size/time moved to tooltip per Item #3) */}
         <div
           data-drop-zone="live-clipboard"
           className={`live-clipboard-zone ${
             dropHover?.kind === "live-clipboard" ? "drop-active" : ""
           }`}
+          title={
+            liveClip.kind !== "empty"
+              ? `${liveClip.source_device ? `${liveClip.source_device} · ` : ""}${formatBytes(
+                  liveClip.size_bytes
+                )}${liveClip.updated_at ? ` · ${liveClip.updated_at}` : ""}`
+              : t.sync.liveClipEmpty
+          }
         >
           <div className="live-clip-header">
             <div className="live-clip-title-left">
@@ -1493,13 +1572,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 )
               )}
             </div>
-            {liveClip.kind !== "empty" && (
-              <span className="meta-tag">
-                {liveClip.source_device && `${liveClip.source_device} · `}
-                {formatBytes(liveClip.size_bytes)}
-                {liveClip.updated_at && ` · ${liveClip.updated_at}`}
-              </span>
-            )}
           </div>
 
           {liveClip.kind === "empty" ? (
@@ -1655,15 +1727,25 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <div
                 key={dir}
                 className={`dir-tag-chip ${activeTargetDir === dir ? "active" : ""}`}
-                title={dir}
+                title={`${dir} (${lang === "zh" ? "点选后 Ctrl+C 复制，右键可复制/删除" : "Ctrl+C to copy, right-click for menu"})`}
                 onClick={() =>
                   handleSelectTargetDir(activeTargetDir === dir ? "" : dir)
                 }
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleSelectTargetDir(dir);
+                  setDirTagCtxMenu({
+                    x: Math.max(8, Math.min(e.clientX, window.innerWidth - 150)),
+                    y: Math.max(8, Math.min(e.clientY, window.innerHeight - 96)),
+                    dir,
+                  });
+                }}
               >
                 <span className="dir-tag-text">{dir}</span>
                 <span
                   className="dir-tag-del"
-                  title="删除标签"
+                  title={lang === "zh" ? "删除标签" : "Delete tag"}
                   onClick={(e) => handleRemoveTargetDirTag(dir, e)}
                 >
                   ×
@@ -1707,18 +1789,16 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           )}
         </div>
 
-        {/* 2. Two Stacked Minimalist Full-Width Action Buttons (Items #1, #6, #15) */}
+        {/* 2. Standard Full-Width Action Buttons matching OCR Start Button style (Item #2 & #8) */}
         <div className="quick-beam-2col">
           <button
-            className="wide-action-card compact-wide-btn"
+            className="btn btn-secondary btn-block sync-wide-std-btn"
             title={t.sync.pushClipSub}
             disabled={sending}
             onClick={handleForcePushClipboard}
           >
-            <div className="wide-card-row1">
-              <ClipboardList size={18} className="accent-icon" />
-              <strong>{t.sync.pushClipTitle}</strong>
-            </div>
+            <ClipboardList size={16} />
+            <span>{t.sync.pushClipTitle}</span>
           </button>
 
           {platform.is_mobile ? (
@@ -1742,7 +1822,16 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <button
                 className="btn btn-outline"
                 disabled={sending}
-                onClick={() => fileInputRef.current?.click()}
+                onClick={async () => {
+                  try {
+                    const files = await pickFilesForTransfer();
+                    if (files.length > 0) {
+                      await executeSendFilePaths(files);
+                    }
+                  } catch {
+                    fileInputRef.current?.click();
+                  }
+                }}
               >
                 <FileUp size={15} />
                 <span>{t.sync.browseFile}</span>
@@ -1751,21 +1840,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           ) : (
             <button
               data-drop-zone="send-files"
-              className={`wide-action-card compact-wide-btn accent ${
+              className={`btn btn-primary btn-block sync-wide-std-btn ${
                 dropHover?.kind === "send-files" ? "drop-active" : ""
               }`}
               title={t.sync.sendFileSub}
               disabled={sending}
               onClick={handleDesktopPickAndSendFiles}
             >
-              <div className="wide-card-row1">
-                <FileUp size={18} className="accent-icon" />
-                <strong>
-                  {dropHover?.kind === "send-files"
-                    ? t.sync.dropSendHint
-                    : t.sync.sendFileTitle}
-                </strong>
-              </div>
+              <FileUp size={16} />
+              <span>
+                {dropHover?.kind === "send-files"
+                  ? t.sync.dropSendHint
+                  : t.sync.sendFileTitle}
+              </span>
             </button>
           )}
         </div>
@@ -1806,16 +1893,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             value={stagedText}
             onChange={(e) => onSetStagedText(e.target.value)}
           />
-          <div className="text-composer-footer" style={{ justifyContent: "flex-end" }}>
-            <button
-              className="btn btn-primary send-text-compact-btn"
-              title={t.sync.sendTextSub}
-              disabled={sending || !stagedText.trim()}
-              onClick={() => executeSendText(stagedText)}
-            >
-              <Send size={14} /> {t.sync.sendTextBtn}
-            </button>
-          </div>
+          <button
+            className="btn btn-primary btn-block sync-wide-std-btn"
+            title={t.sync.sendTextSub}
+            disabled={sending || !stagedText.trim()}
+            onClick={() => executeSendText(stagedText)}
+          >
+            <Send size={15} /> {t.sync.sendTextBtn}
+          </button>
         </div>
 
         {/* 4. Transfer History with Batch Open / Open Folder Menus & Resend (Items #1, #8 & #21) */}
@@ -2025,6 +2110,45 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </div>
         </div>
       </section>
+
+      {/* Target Directory Tag Context Menu (Item #9: Copy & Delete) */}
+      {dirTagCtxMenu && (
+        <div
+          className="floating-context-menu"
+          style={{ left: dirTagCtxMenu.x, top: dirTagCtxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              const target = dirTagCtxMenu.dir;
+              setDirTagCtxMenu(null);
+              copyTextToClipboard(target)
+                .then(() =>
+                  onToast(
+                    lang === "zh"
+                      ? `已复制目录路径：${target}`
+                      : `Copied path: ${target}`,
+                    "success"
+                  )
+                )
+                .catch((err) => onToast(String(err), "error"));
+            }}
+          >
+            <Copy size={14} /> {lang === "zh" ? "复制" : "Copy"}
+          </button>
+          <button
+            className="ctx-menu-item danger"
+            onClick={(e) => {
+              const target = dirTagCtxMenu.dir;
+              setDirTagCtxMenu(null);
+              handleRemoveTargetDirTag(target, e);
+            }}
+          >
+            <Trash2 size={14} /> {lang === "zh" ? "删除" : "Delete"}
+          </button>
+        </div>
+      )}
 
       {/* History Right-Click / Long-Press Context Menu */}
       {histCtxMenu && (

@@ -91,6 +91,7 @@ export const OcrView: React.FC<OcrViewProps> = ({
   const [progressMsg, setProgressMsg] = useState("");
   const [ocrResult, setOcrResult] = useState<OcrResultPayload | null>(null);
   const [editableText, setEditableText] = useState("");
+  const [editingResult, setEditingResult] = useState(false);
 
   useEffect(() => {
     const syncPrefs = () => {
@@ -223,7 +224,7 @@ export const OcrView: React.FC<OcrViewProps> = ({
   return (
     <div className="ocr-split-layout">
       <section className="glass-card ocr-pane">
-        <div className="card-header-bar">
+        <div className="card-header-bar ocr-pane-header">
           <h3>
             <ScanText size={18} className="accent-icon" /> {t.ocr.sourceTitle}
           </h3>
@@ -240,9 +241,9 @@ export const OcrView: React.FC<OcrViewProps> = ({
           </div>
         </div>
 
-        {/* Start OCR Button moved up into top control slot (Item #10) */}
+        {/* Start OCR Button aligned at exact same height as right-side 4-button row (Item #1) */}
         <button
-          className="btn btn-primary btn-block"
+          className="btn btn-primary btn-block ocr-action-bar-btn"
           disabled={!sourceImage || running}
           onClick={() => runOcr()}
         >
@@ -275,21 +276,19 @@ export const OcrView: React.FC<OcrViewProps> = ({
       </section>
 
       <section className="glass-card ocr-pane">
-        <div className="card-header-bar">
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <h3>
-              <FileText size={18} className="accent-icon" /> {t.ocr.resultTitle}
-            </h3>
-            {ocrResult && (
-              <span className="meta-tag">
-                {ocrResult.engine} · {ocrResult.elapsed_ms}ms ·{" "}
-                {editableText.length} {t.ocr.chars}
-              </span>
-            )}
-          </div>
+        <div className="card-header-bar ocr-pane-header">
+          <h3>
+            <FileText size={18} className="accent-icon" /> {t.ocr.resultTitle}
+          </h3>
+          {ocrResult && (
+            <span className="meta-tag">
+              {ocrResult.engine} · {ocrResult.elapsed_ms}ms ·{" "}
+              {editableText.length} {t.ocr.chars}
+            </span>
+          )}
         </div>
 
-        <div className="centered-btn-group cols-4">
+        <div className="ocr-result-btn-row">
           <button
             className="btn btn-sm btn-outline"
             disabled={!editableText}
@@ -320,12 +319,29 @@ export const OcrView: React.FC<OcrViewProps> = ({
           </button>
         </div>
 
-        <textarea
-          className="ocr-result-textarea"
-          placeholder={t.ocr.placeholder}
-          value={editableText}
-          onChange={(e) => setEditableText(e.target.value)}
-        />
+        {editableText || editingResult ? (
+          <textarea
+            autoFocus={editingResult && !editableText}
+            className="ocr-result-textarea"
+            title={t.ocr.placeholder}
+            value={editableText}
+            onChange={(e) => setEditableText(e.target.value)}
+            onBlur={() => {
+              if (!editableText) setEditingResult(false);
+            }}
+          />
+        ) : (
+          <div
+            className="ocr-result-empty-box"
+            title={t.ocr.placeholder}
+            onClick={() => setEditingResult(true)}
+          >
+            <div className="empty-placeholder">
+              <FileText size={40} strokeWidth={1.4} />
+              <p>{lang === "zh" ? "暂无识别结果" : "No OCR Result"}</p>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

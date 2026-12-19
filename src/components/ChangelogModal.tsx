@@ -35,7 +35,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.10.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.11.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>图转文字左右严丝合缝对齐 & 空态大图标</strong>：左右标题同高对齐，右侧 4 按钮组与左侧「开始图转文字识别」等高且窄屏自动换行不溢出；空态改为大图标 +「暂无识别结果」，长提示移入气球。
+                  </li>
+                  <li>
+                    <strong>AI 大模型测试连接、API Key 隐藏 & DeepSeek 诊断</strong>：设置窗 API Key 新增小眼睛隐藏保护与「测试连接」按钮；修复完整 <code>/chat/completions</code> 路径调用并针对纯文本模型返回清晰的多模态指引。
+                  </li>
+                  <li>
+                    <strong>纯净机器名 + 精准系统版本名</strong>：本机仅保存纯净机器名，设备列表自动以标准英文标题格式显示 <code>MachineName - Windows 11</code> / <code>macOS 15.3 Sequoia</code> / <code>iOS 18.3</code>。
+                  </li>
+                  <li>
+                    <strong>快传区统一超宽按钮 & 目录标签 Ctrl+C / 右键菜单</strong>：发送文本、推送剪贴板、发送照片/文件统一超宽居中标准按钮；实时剪贴板来源信息移至气球提示；目录标签支持点选后 <code>Ctrl+C</code> 复制路径与右键「复制 / 删除」菜单。
+                  </li>
+                  <li>
+                    <strong>预览五钮居中 & 手机版真画框截图 / 系统文件直达</strong>：当前预览五个操作钮居中排列；手机版「区域截图」支持全屏触摸画框裁剪、「全屏截图」直接捕获当前画面预览；手机版「选择文件」直达系统文件浏览器。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.10.0</h4>
                 <ul>
                   <li>
                     <strong>彻底根治系统拷贝粘贴失灵</strong>：无已勾选在线设备或关闭自动同步时完全不碰系统剪贴板；Windows 增加 <code>GetOpenClipboardWindow()</code> 零锁占用检测与 420ms 稳定防抖并放至后台线程；macOS 接入零锁原生 <code>NSPasteboard.changeCount</code>，彻底杜绝抢锁与延迟渲染卡顿。
@@ -191,7 +212,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.10.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.11.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Aligned OCR Split Layout & Clean Empty State</strong>: Horizontally aligned OCR headers and equal-height responsive action bars; replaced empty result placeholder text with a clean large icon + "No OCR Result" and hover tooltip.
+                  </li>
+                  <li>
+                    <strong>AI Vision Test Button, API Key Eye Toggle & Smart Diagnostics</strong>: Added Eye mask toggle and Test Connection button in Settings; handled full <code>/chat/completions</code> URLs and clear diagnostics for text-only models like <code>deepseek-chat</code>.
+                  </li>
+                  <li>
+                    <strong>Pure Machine Name + Standard Title-Case OS Version</strong>: Devices now automatically display as <code>MachineName - Windows 11</code>, <code>macOS 15.3 Sequoia</code>, or <code>iOS 18.3</code>.
+                  </li>
+                  <li>
+                    <strong>Unified Full-Width AirSync Buttons & Folder Tag Context Menu</strong>: Standardized full-width buttons, moved live clipboard source metadata into hover tooltip, and added <code>Ctrl+C</code> + right-click Copy/Delete on Target Folder tags.
+                  </li>
+                  <li>
+                    <strong>Centered Preview Actions & Mobile Touch Crop Capture</strong>: Centered the 5 preview action buttons; implemented mobile touch drag-box region capture, full viewport capture, and direct native file picker.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.10.0</h4>
                 <ul>
                   <li>
                     <strong>Zero-Interference OS Copy/Paste Reliability</strong>: Never opens the OS clipboard when auto-sync is off or no peers are checked; added Windows <code>GetOpenClipboardWindow()</code> busy guard + 420ms settle debounce on a background thread and zero-lock native macOS <code>NSPasteboard.changeCount</code>.

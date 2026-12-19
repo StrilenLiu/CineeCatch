@@ -124,6 +124,7 @@ pub fn run() {
             ocr::get_ocr_capabilities,
             ocr::ocr_recognize_native,
             ocr::ocr_recognize_ai,
+            ocr::ocr_test_ai_connection,
             p2p::p2p_get_status,
             p2p::p2p_set_sync_peers,
             p2p::p2p_sync_clipboard_once,

@@ -454,6 +454,21 @@ export async function ocrRecognizeAi(params: {
   });
 }
 
+export async function ocrTestAiConnection(params: {
+  apiBase: string;
+  apiKey: string;
+  model: string;
+}): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "Web preview mode";
+  }
+  return invoke<string>("ocr_test_ai_connection", {
+    apiBase: params.apiBase,
+    apiKey: params.apiKey,
+    model: params.model,
+  });
+}
+
 export async function ocrRecognizeWasm(
   imageBase64: string,
   lang = "chi_sim+eng",
