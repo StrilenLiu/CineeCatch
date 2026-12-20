@@ -5,6 +5,7 @@ import {
   History,
   Palette,
   Radio,
+  RefreshCw,
   ScanText,
   Settings,
 } from "lucide-react";
@@ -83,14 +84,18 @@ export const App: React.FC = () => {
   const [stagedP2pText, setStagedP2pText] = useState("");
   const [incomingSharedFiles, setIncomingSharedFiles] = useState<string[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [globalCtxMenu, setGlobalCtxMenu] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
 
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.11.0"
+  // Keep OS window title strictly "CineeCatch v0.12.0"
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.11.0";
+      document.title = "CineeCatch v0.12.0";
     }
   }, [isCaptureOverlay, lang]);
 
@@ -108,6 +113,37 @@ export const App: React.FC = () => {
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, [isCaptureOverlay, platform.os]);
+
+  // Global localized context menu: replaces native WebView English "Reload" with Chinese "刷新" (Item #1)
+  useEffect(() => {
+    if (isCaptureOverlay) return;
+    const onContextMenu = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      const el = e.target as HTMLElement | null;
+      if (
+        el &&
+        (el.tagName === "INPUT" ||
+          el.tagName === "TEXTAREA" ||
+          el.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setGlobalCtxMenu({
+        x: Math.max(8, Math.min(e.clientX, window.innerWidth - 150)),
+        y: Math.max(8, Math.min(e.clientY, window.innerHeight - 60)),
+      });
+    };
+    const closeMenu = () => setGlobalCtxMenu(null);
+    window.addEventListener("contextmenu", onContextMenu);
+    window.addEventListener("click", closeMenu);
+    window.addEventListener("scroll", closeMenu, true);
+    return () => {
+      window.removeEventListener("contextmenu", onContextMenu);
+      window.removeEventListener("click", closeMenu);
+      window.removeEventListener("scroll", closeMenu, true);
+    };
+  }, [isCaptureOverlay]);
 
   // Apply Dark / Light / System Theme onto <html data-theme="..."> in real time
   useEffect(() => {
@@ -548,6 +584,25 @@ export const App: React.FC = () => {
         }}
         onToast={showToast}
       />
+
+      {/* Global Localized Context Menu (Chinese "刷新" / English "Reload") */}
+      {globalCtxMenu && (
+        <div
+          className="floating-context-menu"
+          style={{ left: globalCtxMenu.x, top: globalCtxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setGlobalCtxMenu(null);
+              window.location.reload();
+            }}
+          >
+            <RefreshCw size={14} /> {lang === "zh" ? "刷新" : "Reload"}
+          </button>
+        </div>
+      )}
 
       {/* Toast Stack */}
       <div className="toast-container">

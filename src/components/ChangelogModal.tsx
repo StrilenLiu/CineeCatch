@@ -35,7 +35,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.11.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.12.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底修复 macOS 截屏窗口与元素自动吸附</strong>：移除失效的 <code>osascript</code> JXA 桥接，改用原生 CoreGraphics + CoreFoundation FFI (<code>CGWindowListCopyWindowInfo</code>) 毫秒级精准采集所有可见窗口、标题栏、内容区、菜单栏与 Dock（兼容 macOS 10.15+ Intel 与 Apple Silicon 及多显示器坐标）。
+                  </li>
+                  <li>
+                    <strong>全局中文右键菜单 & OCR 清除图像</strong>：接管全局 WebView 右键菜单，中文界面下统一显示「刷新」（英文显示 Reload）；图转文字待识别图像有图时右键新增「清除图像」选项。
+                  </li>
+                  <li>
+                    <strong>OCR 四钮严格等宽 2×2 换行 & 全区按钮紧致间距</strong>：识别结果 4 按钮改用 CSS Container Query + Grid，宽屏 4 列等宽、窄屏自动 2×2 等宽换行（杜绝 3+1 变形）；全界面同组按钮间距统一收紧至 3px。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.11.0</h4>
                 <ul>
                   <li>
                     <strong>图转文字左右严丝合缝对齐 & 空态大图标</strong>：左右标题同高对齐，右侧 4 按钮组与左侧「开始图转文字识别」等高且窄屏自动换行不溢出；空态改为大图标 +「暂无识别结果」，长提示移入气球。
@@ -212,7 +227,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.11.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.12.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Fixed macOS Smart Window & Element Capture Snapping</strong>: Replaced broken JXA <code>osascript</code> bridging with native CoreGraphics + CoreFoundation FFI (<code>CGWindowListCopyWindowInfo</code>) for instant window, titlebar, content, Menu Bar & Dock snapping on macOS 10.15+ (Intel & Apple Silicon).
+                  </li>
+                  <li>
+                    <strong>Localized Right-Click Menu & OCR Clear Image</strong>: Replaced native WebView English "Reload" with localized Chinese "刷新" / English "Reload" across the entire app, plus "Clear Image" on right-clicking loaded OCR images.
+                  </li>
+                  <li>
+                    <strong>Strict Equal-Width 2×2 OCR Buttons & Tight 3px Group Gaps</strong>: Switched OCR result buttons to Container-Query Grid (4 equal columns or clean 2×2 wrap — never 3+1); tightened all same-group button gaps to a crisp 3px.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.11.0</h4>
                 <ul>
                   <li>
                     <strong>Aligned OCR Split Layout & Clean Empty State</strong>: Horizontally aligned OCR headers and equal-height responsive action bars; replaced empty result placeholder text with a clean large icon + "No OCR Result" and hover tooltip.

@@ -6,8 +6,10 @@ import {
   FileText,
   FolderOpen,
   Loader2,
+  RefreshCw,
   ScanText,
   Send,
+  Trash2,
   WrapText,
 } from "lucide-react";
 import type {
@@ -31,7 +33,7 @@ interface OcrViewProps {
   lang: LangCode;
   sourceImage: string | null;
   autoRunTrigger: number;
-  onSetSourceImage: (dataUrl: string) => void;
+  onSetSourceImage: (dataUrl: string | null) => void;
   onSendTextToAirSync: (text: string) => void;
   onToast: (msg: string, kind?: "success" | "error" | "info") => void;
 }
@@ -92,6 +94,20 @@ export const OcrView: React.FC<OcrViewProps> = ({
   const [ocrResult, setOcrResult] = useState<OcrResultPayload | null>(null);
   const [editableText, setEditableText] = useState("");
   const [editingResult, setEditingResult] = useState(false);
+  const [imgCtxMenu, setImgCtxMenu] = useState<{ x: number; y: number } | null>(
+    null
+  );
+
+  useEffect(() => {
+    if (!imgCtxMenu) return;
+    const close = () => setImgCtxMenu(null);
+    window.addEventListener("click", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [imgCtxMenu]);
 
   useEffect(() => {
     const syncPrefs = () => {
@@ -260,7 +276,18 @@ export const OcrView: React.FC<OcrViewProps> = ({
           )}
         </button>
 
-        <div className="ocr-image-box">
+        <div
+          className="ocr-image-box"
+          onContextMenu={(e) => {
+            if (!sourceImage) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setImgCtxMenu({
+              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 156)),
+              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 96)),
+            });
+          }}
+        >
           {sourceImage ? (
             <img src={sourceImage} alt="OCR source" />
           ) : (
@@ -343,6 +370,39 @@ export const OcrView: React.FC<OcrViewProps> = ({
           </div>
         )}
       </section>
+      {imgCtxMenu && (
+        <div
+          className="floating-context-menu"
+          style={{ left: imgCtxMenu.x, top: imgCtxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="ctx-menu-item danger"
+            onClick={() => {
+              setImgCtxMenu(null);
+              onSetSourceImage(null);
+              setOcrResult(null);
+              setEditableText("");
+              setEditingResult(false);
+              onToast(
+                lang === "zh" ? "已清除待识别图像" : "Cleared OCR image",
+                "info"
+              );
+            }}
+          >
+            <Trash2 size={14} /> {lang === "zh" ? "清除图像" : "Clear Image"}
+          </button>
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setImgCtxMenu(null);
+              window.location.reload();
+            }}
+          >
+            <RefreshCw size={14} /> {lang === "zh" ? "刷新" : "Reload"}
+          </button>
+        </div>
+      )}
     </div>
   );
 };

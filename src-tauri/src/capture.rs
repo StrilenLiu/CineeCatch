@@ -963,78 +963,256 @@ fn collect_snap_rects(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<Sna
 }
 
 #[cfg(target_os = "macos")]
-fn collect_snap_rects_macos(mon_w: u32, mon_h: u32, scale_factor: f32) -> Vec<SnapRect> {
-    let mut rects = Vec::new();
-    let jxa = r#"
-ObjC.import('CoreGraphics');
-var opts = $.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements;
-var list = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(opts, $.kCGNullWindowID));
-var out = [];
-if (list && list.length) {
-  for (var i = 0; i < list.length && out.length < 40; i++) {
-    var w = list[i];
-    var layer = w.kCGWindowLayer || 0;
-    if (layer < 0 || layer > 25) continue;
-    var b = w.kCGWindowBounds;
-    if (!b || b.Width < 24 || b.Height < 20) continue;
-    var owner = w.kCGWindowOwnerName || '';
-    var name = w.kCGWindowName || '';
-    if (name === 'CineeCatch Capture') continue;
-    out.push({
-      x: b.X, y: b.Y, w: b.Width, h: b.Height,
-      label: name ? (owner + ' - ' + name) : (owner || 'Window'),
-      kind: (owner === 'Dock' || owner === 'Window Server') ? 'taskbar' : 'window'
-    });
-  }
-}
-JSON.stringify(out);
-"#;
-    if let Ok(output) = std::process::Command::new("/usr/bin/osascript")
-        .args(["-l", "JavaScript", "-e", jxa])
-        .output()
-    {
-        if output.status.success() {
-            if let Ok(text) = String::from_utf8(output.stdout) {
-                if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(text.trim()) {
-                    let sf = scale_factor.max(1.0);
-                    for item in items {
-                        let x = (item["x"].as_f64().unwrap_or(0.0) as f32 * sf)
-                            .max(0.0)
-                            .min(mon_w as f32);
-                        let y = (item["y"].as_f64().unwrap_or(0.0) as f32 * sf)
-                            .max(0.0)
-                            .min(mon_h as f32);
-                        let w = (item["w"].as_f64().unwrap_or(0.0) as f32 * sf)
-                            .min(mon_w as f32 - x);
-                        let h = (item["h"].as_f64().unwrap_or(0.0) as f32 * sf)
-                            .min(mon_h as f32 - y);
-                        if w >= 20.0 && h >= 20.0 {
-                            let label = item["label"].as_str().unwrap_or("Window").to_string();
-                            let kind = item["kind"].as_str().unwrap_or("window").to_string();
-                            rects.push(SnapRect {
-                                x,
-                                y,
-                                width: w,
-                                height: h,
-                                label: label.clone(),
-                                kind: kind.clone(),
-                            });
-                            if kind == "window" && h > 72.0 * sf {
-                                rects.push(SnapRect {
-                                    x,
-                                    y,
-                                    width: w,
-                                    height: 28.0 * sf,
-                                    label: format!("{} · Titlebar", label),
-                                    kind: "titlebar".to_string(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
+fn collect_snap_rects_macos(
+    mon_x_phys: i32,
+    mon_y_phys: i32,
+    mon_w: u32,
+    mon_h: u32,
+    scale_factor: f32,
+) -> Vec<SnapRect> {
+    use std::ffi::{c_char, c_void, CStr};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
+        fn CGRectMakeWithDictionaryRepresentation(
+            dict: *const c_void,
+            rect: *mut CGRect,
+        ) -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFNumberGetValue(
+            number: *const c_void,
+            the_type: isize,
+            value_ptr: *mut c_void,
+        ) -> bool;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    const K_CG_WINDOW_LIST_ON_SCREEN_ONLY: u32 = 1 << 0;
+    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP: u32 = 1 << 4;
+
+    unsafe fn cf_key(s: &[u8]) -> *const c_void {
+        CFStringCreateWithCString(
+            std::ptr::null(),
+            s.as_ptr() as *const c_char,
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    }
+
+    unsafe fn cf_to_string(cf_str: *const c_void) -> String {
+        if cf_str.is_null() {
+            return String::new();
+        }
+        let mut buf = [0i8; 256];
+        if CFStringGetCString(
+            cf_str,
+            buf.as_mut_ptr() as *mut c_char,
+            buf.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+        ) {
+            CStr::from_ptr(buf.as_ptr() as *const c_char)
+                .to_string_lossy()
+                .to_string()
+        } else {
+            String::new()
         }
     }
+
+    let mut rects = Vec::new();
+    let sf = scale_factor.max(1.0);
+    let mon_x_pts = mon_x_phys as f64 / sf as f64;
+    let mon_y_pts = mon_y_phys as f64 / sf as f64;
+
+    unsafe {
+        let info_list = CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP,
+            0,
+        );
+        if !info_list.is_null() {
+            let k_bounds = cf_key(b"kCGWindowBounds\0");
+            let k_layer = cf_key(b"kCGWindowLayer\0");
+            let k_owner = cf_key(b"kCGWindowOwnerName\0");
+            let k_name = cf_key(b"kCGWindowName\0");
+            let k_alpha = cf_key(b"kCGWindowAlpha\0");
+
+            let count = CFArrayGetCount(info_list);
+            let mut win_added = 0usize;
+
+            for i in 0..count {
+                if win_added >= 48 {
+                    break;
+                }
+                let dict = CFArrayGetValueAtIndex(info_list, i);
+                if dict.is_null() {
+                    continue;
+                }
+
+                // Filter out invisible / high-overlay system layers (keep normal windows 0..=25)
+                let mut layer: i32 = 0;
+                let layer_val = CFDictionaryGetValue(dict, k_layer);
+                if !layer_val.is_null() {
+                    let _ = CFNumberGetValue(
+                        layer_val,
+                        K_CF_NUMBER_SINT32_TYPE,
+                        &mut layer as *mut i32 as *mut c_void,
+                    );
+                }
+                if !(0..=25).contains(&layer) {
+                    continue;
+                }
+
+                // Skip zero-alpha hidden helper windows
+                let mut alpha: f64 = 1.0;
+                let alpha_val = CFDictionaryGetValue(dict, k_alpha);
+                if !alpha_val.is_null() {
+                    // kCFNumberFloat64Type = 6
+                    let _ = CFNumberGetValue(
+                        alpha_val,
+                        6,
+                        &mut alpha as *mut f64 as *mut c_void,
+                    );
+                    if alpha <= 0.01 {
+                        continue;
+                    }
+                }
+
+                let bounds_dict = CFDictionaryGetValue(dict, k_bounds);
+                if bounds_dict.is_null() {
+                    continue;
+                }
+                let mut cg_rect = CGRect::default();
+                if !CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut cg_rect) {
+                    continue;
+                }
+                if cg_rect.size.width < 24.0 || cg_rect.size.height < 20.0 {
+                    continue;
+                }
+
+                let owner = cf_to_string(CFDictionaryGetValue(dict, k_owner));
+                let name = cf_to_string(CFDictionaryGetValue(dict, k_name));
+                if name == "CineeCatch Capture" {
+                    continue;
+                }
+
+                // Convert global macOS display points into monitor-local physical pixels
+                let rx_f = ((cg_rect.origin.x - mon_x_pts) * sf as f64) as f32;
+                let ry_f = ((cg_rect.origin.y - mon_y_pts) * sf as f64) as f32;
+                let rw_f = (cg_rect.size.width * sf as f64) as f32;
+                let rh_f = (cg_rect.size.height * sf as f64) as f32;
+
+                let x = rx_f.max(0.0).min(mon_w as f32);
+                let y = ry_f.max(0.0).min(mon_h as f32);
+                let x2 = (rx_f + rw_f).max(0.0).min(mon_w as f32);
+                let y2 = (ry_f + rh_f).max(0.0).min(mon_h as f32);
+                let w = x2 - x;
+                let h = y2 - y;
+
+                if w < 24.0 || h < 20.0 {
+                    continue;
+                }
+
+                let label = if !name.is_empty() && !owner.is_empty() {
+                    format!("{} - {}", owner, name)
+                } else if !owner.is_empty() {
+                    owner.clone()
+                } else {
+                    "Window".to_string()
+                };
+                let kind = if owner == "Dock" || owner == "Window Server" || layer >= 20 {
+                    "taskbar"
+                } else {
+                    "window"
+                };
+
+                rects.push(SnapRect {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                    label: label.clone(),
+                    kind: kind.to_string(),
+                });
+
+                // Add sub-regions for normal app windows (titlebar + client content area)
+                if kind == "window" && h > 80.0 * sf {
+                    let tb_h = 28.0 * sf;
+                    rects.push(SnapRect {
+                        x,
+                        y,
+                        width: w,
+                        height: tb_h,
+                        label: format!("{} · Titlebar", label),
+                        kind: "titlebar".to_string(),
+                    });
+                    rects.push(SnapRect {
+                        x,
+                        y: y + tb_h,
+                        width: w,
+                        height: (h - tb_h).max(20.0),
+                        label: format!("{} · Content", label),
+                        kind: "element".to_string(),
+                    });
+                }
+                win_added += 1;
+            }
+
+            for k in [k_bounds, k_layer, k_owner, k_name, k_alpha] {
+                if !k.is_null() {
+                    CFRelease(k);
+                }
+            }
+            CFRelease(info_list);
+        }
+    }
+
+    // Include macOS top Menu Bar as snap target
+    rects.push(SnapRect {
+        x: 0.0,
+        y: 0.0,
+        width: mon_w as f32,
+        height: 25.0 * sf,
+        label: "Menu Bar / 菜单栏".to_string(),
+        kind: "taskbar".to_string(),
+    });
+
     rects.push(SnapRect {
         x: 0.0,
         y: 0.0,
@@ -1154,7 +1332,7 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<u32>) -> Result<
         .unwrap_or((0, 0));
 
     let data_url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
-    let snap_rects = collect_snap_rects_macos(w, h, scale_factor);
+    let snap_rects = collect_snap_rects_macos(monitor_x, monitor_y, w, h, scale_factor);
     Ok(CapturedScreenPayload {
         image_base64: data_url,
         width: w,
