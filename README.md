@@ -1,12 +1,12 @@
 # CineeCatch 妙捕
 
-![version](https://img.shields.io/badge/version-v0.12.0-3ba58d)
+![version](https://img.shields.io/badge/version-v0.13.0-3ba58d)
 ![license](https://img.shields.io/badge/license-GPL--3.0-2b7de9)
 ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20iOS%20%7C%20Android-7a7f87)
 ![export](https://img.shields.io/badge/export-PNG%20%7C%20JPG%20%7C%20WebP%20%7C%20TXT-6cc644)
 ![lang](https://img.shields.io/badge/lang-%E4%B8%AD%E6%96%87%20%7C%20English-d97724)
 
-**简洁、极速的跨平台屏幕截图、点阵白板涂鸦、离线/AI 图转文字 (OCR) 与多类型实时共享剪贴板 / 隔空快传工具，中文名「妙捕」。当前版本：v0.12.0。**  
+**简洁、极速的跨平台屏幕截图、点阵白板涂鸦、离线/AI 图转文字 (OCR) 与多类型实时共享剪贴板 / 隔空快传工具，中文名「妙捕」。当前版本：v0.13.0。**  
 *A sleek, lightweight cross-platform Screen Capture, Whiteboard & Markup, Hybrid Offline/AI OCR, and Real-Time Multi-Format Shared Clipboard & Lossless File AirSync utility.*
 
 > **核心标签 / Tags**：`实时共享` · `共享剪贴板` · `跨设备剪贴板` · `隔空投递` · `隔空快传` · `拖拽快传` · `微信文件互传` · `投递` · `快传` · `简洁` · `截图` · `图转文字` · `涂鸦` · `白板` · `跨平台快传` · `跨屏台快传` · `Real-Time Sync` · `Shared Clipboard` · `Cross-Device Clipboard` · `Drag and Drop Transfer` · `Screen Capture` · `Whiteboard` · `Offline OCR`
@@ -29,7 +29,7 @@
 
 ---
 
-## ✨ 核心亮点（中文介绍 · v0.12.0 全面升级）
+## ✨ 核心亮点（中文介绍 · v0.13.0 全面升级）
 
 1. **⚡ BitTorrent / 迅雷级断点续传 & 自适应防卡死文件快传（v0.6.0 核心引擎）**
    - **磁盘分片真断点续传 + AIMD 拥塞控制**：采用确定性文件指纹 + 16KB 安全分片 + 磁盘 `.cineecatch_resume` 位图缓存，弱网断线或点击重试直接从断点继续，不再从 0% 重头传；同时通过跨网信令自动探测对方局域网 IP，支持同网段自动升级 HTTP 满速直传。

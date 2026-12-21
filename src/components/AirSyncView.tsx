@@ -47,6 +47,7 @@ import {
   cloudSendClipboard,
   cloudSendFile,
   copyFilesToClipboard,
+  copyFilesToDirectory,
   copyImageToClipboard,
   copyTextToClipboard,
   expandPathsRecursive,
@@ -65,6 +66,7 @@ import {
   pauseActiveTransfer,
   pickDirectoryDialog,
   pickFilesForTransfer,
+  pickPhotosNative,
   pushCurrentClipboardAll,
   resumeActiveTransfer,
   saveImageWithDialog,
@@ -133,6 +135,7 @@ function hitTestDropElement(x: number, y: number): Element | null {
     [x / dpr, y / dpr],
     [x, y],
   ];
+  // Expanded hit-test (Item #4): check exact point first, then generous 18px halo around peer cards & button areas!
   for (const [cx, cy] of candidates) {
     if (
       cx < 0 ||
@@ -143,9 +146,26 @@ function hitTestDropElement(x: number, y: number): Element | null {
       continue;
     }
     const el = document.elementFromPoint(cx, cy);
-    if (!el) continue;
-    const hit = el.closest("[data-drop-peer-id], [data-drop-zone]");
-    if (hit) return hit;
+    if (el) {
+      const hit = el.closest("[data-drop-peer-id], [data-drop-zone]");
+      if (hit) return hit;
+    }
+    // Generous bounding-box hit test for all peer cards & action zones
+    const zones = document.querySelectorAll(
+      "[data-drop-peer-id], [data-drop-zone]"
+    );
+    for (const z of Array.from(zones)) {
+      const r = z.getBoundingClientRect();
+      const pad = z.hasAttribute("data-drop-peer-id") ? 14 : 8;
+      if (
+        cx >= r.left - pad &&
+        cx <= r.right + pad &&
+        cy >= r.top - pad &&
+        cy <= r.bottom + pad
+      ) {
+        return z;
+      }
+    }
   }
   return null;
 }
@@ -679,17 +699,21 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         "info"
       );
 
-      // Wait up to 6 seconds (15 × 400ms) for at least one checked LAN or Cloud peer to come online
+      // Wait up to 12 seconds (30 × 400ms) for at least one mutually checked LAN or Cloud peer to come online on iOS resume
       let ready = false;
-      for (let attempt = 0; attempt < 15; attempt++) {
+      for (let attempt = 0; attempt < 30; attempt++) {
         await refreshStatus();
-        const hasLan = peersRef.current.some((p) =>
-          selectedLanRef.current.includes(p.device_id)
+        const hasLan = peersRef.current.some(
+          (p) =>
+            selectedLanRef.current.includes(p.device_id) &&
+            p.peer_checked_me !== false
         );
         const hasCloud =
           cloudStatusRef.current.connected &&
-          cloudStatusRef.current.peers.some((cp) =>
-            selectedCloudRef.current.includes(cp.device_id)
+          cloudStatusRef.current.peers.some(
+            (cp) =>
+              selectedCloudRef.current.includes(cp.device_id) &&
+              cp.peer_checked_me !== false
           );
         if (hasLan || hasCloud) {
           ready = true;
@@ -1252,7 +1276,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         device_name: string;
         os: string;
         lanPeer?: PeerDevice;
-        cloudPeer?: { device_id: string; device_name: string; os: string };
+        cloudPeer?: {
+          device_id: string;
+          device_name: string;
+          os: string;
+          peer_checked_me?: boolean;
+        };
       }
     >();
     for (const p of peers) {
@@ -1352,6 +1381,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 ? selectedCloudIds.includes(mp.cloudPeer.device_id)
                 : false;
               const isSelected = lanSel || cloudSel;
+              const peerCheckedMe =
+                (mp.lanPeer ? mp.lanPeer.peer_checked_me !== false : false) ||
+                (mp.cloudPeer ? mp.cloudPeer.peer_checked_me !== false : false);
+              const isMutualActive = isSelected && peerCheckedMe;
+              const peerWantsMe = !isSelected && peerCheckedMe;
+              const waitingForPeer = isSelected && !peerCheckedMe;
               const osLc = mp.os.toLowerCase();
               const isMobile = osLc.includes("android") || osLc.includes("ios");
               const displayTitle = formatPeerDisplayName(mp.device_name, mp.os);
@@ -1366,15 +1401,37 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   ? `${t.sync.lanTag} · ${mp.lanPeer.ip}:${mp.lanPeer.http_port}`
                   : `${t.sync.cloudTag} · AES-256`;
 
+              const statusClass = isMutualActive
+                ? "selected mutual-flowing"
+                : peerWantsMe
+                ? "unchecked peer-invited"
+                : waitingForPeer
+                ? "unchecked peer-waiting"
+                : "unchecked";
+
               return (
                 <div
                   key={mp.key}
                   data-drop-peer-id={dropId}
                   data-drop-peer-kind={dropKind}
-                  title={`${channelTip} · ${mp.os.toUpperCase()} · ${t.sync.peersSyncHint}`}
+                  title={`${channelTip} · ${mp.os.toUpperCase()} · ${
+                    isMutualActive
+                      ? lang === "zh"
+                        ? "双方已互相勾选，可实时互传"
+                        : "Mutually checked & active"
+                      : peerWantsMe
+                      ? lang === "zh"
+                        ? "对方已勾选您，点击勾选即可同意互传"
+                        : "Peer checked you — click to accept & sync"
+                      : waitingForPeer
+                      ? lang === "zh"
+                        ? "您已勾选对方，等待对方勾选后即可互传"
+                        : "Waiting for peer to check you back"
+                      : t.sync.peersSyncHint
+                  }`}
                   className={`peer-item ${
                     mp.cloudPeer && !mp.lanPeer ? "cloud-peer" : ""
-                  } compact-peer ${isSelected ? "selected" : "unchecked"} ${
+                  } compact-peer ${statusClass} ${
                     isDropTarget ? "drop-active" : ""
                   }`}
                   onClick={() =>
@@ -1399,7 +1456,17 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                         <Lock size={12} className="warn-icon" />
                       )}
                     </div>
-                    {isDropTarget && <span>{t.sync.dropPeerHint}</span>}
+                    {isDropTarget ? (
+                      <span>{t.sync.dropPeerHint}</span>
+                    ) : peerWantsMe ? (
+                      <span className="peer-consent-badge invite">
+                        {lang === "zh" ? "对方已勾选 · 点此同意" : "Peer checked you · Accept"}
+                      </span>
+                    ) : waitingForPeer ? (
+                      <span className="peer-consent-badge waiting">
+                        {lang === "zh" ? "等待对方勾选" : "Waiting for peer"}
+                      </span>
+                    ) : null}
                   </div>
                   <input type="checkbox" checked={isSelected} readOnly />
                 </div>
@@ -1806,7 +1873,16 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <button
                 className="btn btn-primary"
                 disabled={sending}
-                onClick={() => photoInputRef.current?.click()}
+                onClick={async () => {
+                  try {
+                    const photos = await pickPhotosNative();
+                    if (photos.length > 0) {
+                      await executeSendFilePaths(photos);
+                    }
+                  } catch {
+                    photoInputRef.current?.click();
+                  }
+                }}
               >
                 <Images size={15} />
                 <span>{t.sync.albumMulti}</span>
@@ -1933,8 +2009,20 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   <div
                     key={item.id}
                     className="transfer-row"
+                    draggable={allPaths.length > 0 && !platform.is_mobile}
+                    onDragStart={(e) => {
+                      if (allPaths.length === 0) return;
+                      const uris = allPaths
+                        .map((fp) => `file:///${fp.replace(/\\/g, "/")}`)
+                        .join("\r\n");
+                      e.dataTransfer.setData("text/uri-list", uris);
+                      e.dataTransfer.setData("text/plain", allPaths.join("\n"));
+                      e.dataTransfer.effectAllowed = "copy";
+                      copyFilesToClipboard(allPaths).catch(() => {});
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault();
+                      e.stopPropagation();
                       openHistMenuAt(e.clientX, e.clientY, item.id);
                     }}
                     onTouchStart={(e) => handleTouchStartHist(e, item.id)}
@@ -2150,27 +2238,169 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         </div>
       )}
 
-      {/* History Right-Click / Long-Press Context Menu */}
-      {histCtxMenu && (
-        <div
-          className="floating-context-menu"
-          style={{ left: histCtxMenu.x, top: histCtxMenu.y }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            className="ctx-menu-item"
-            onClick={() => handleDeleteOneHistory(histCtxMenu.targetId)}
+      {/* History Right-Click / Long-Press Context Menu (Item #6: Full Actions + Copy to Folder + Forward!) */}
+      {histCtxMenu && (() => {
+        const rec = history.find((h) => h.id === histCtxMenu.targetId);
+        const recPaths = rec
+          ? rec.file_paths && rec.file_paths.length > 0
+            ? rec.file_paths
+            : rec.file_path
+            ? [rec.file_path]
+            : []
+          : [];
+        return (
+          <div
+            className="floating-context-menu"
+            style={{
+              left: Math.max(8, Math.min(histCtxMenu.x, window.innerWidth - 196)),
+              top: Math.max(8, Math.min(histCtxMenu.y, window.innerHeight - 280)),
+            }}
+            onClick={(e) => e.stopPropagation()}
           >
-            <Trash2 size={14} /> {t.common.ctxDeleteOne}
-          </button>
-          <button
-            className="ctx-menu-item danger"
-            onClick={handleClearAllHistory}
-          >
-            <Trash2 size={14} /> {t.common.ctxClearAll}
-          </button>
-        </div>
-      )}
+            {rec && (
+              <>
+                <button
+                  className="ctx-menu-item"
+                  onClick={async () => {
+                    setHistCtxMenu(null);
+                    try {
+                      if (rec.kind === "image" && rec.image_base64) {
+                        await copyImageToClipboard(rec.image_base64);
+                      } else if (rec.kind === "file" && recPaths.length > 0) {
+                        await copyFilesToClipboard(recPaths);
+                      } else if (rec.text_content) {
+                        await copyTextToClipboard(rec.text_content);
+                      }
+                      onToast(
+                        lang === "zh" ? "已复制到系统剪贴板" : "Copied to clipboard",
+                        "success"
+                      );
+                    } catch (err) {
+                      onToast(String(err), "error");
+                    }
+                  }}
+                >
+                  <ClipboardCheck size={14} />{" "}
+                  {lang === "zh" ? "复制剪贴板" : "Copy to Clipboard"}
+                </button>
+
+                <button
+                  className="ctx-menu-item"
+                  onClick={async () => {
+                    setHistCtxMenu(null);
+                    if (rec.kind === "image" && rec.image_base64) {
+                      await executeSendImage(rec.image_base64);
+                    } else if (rec.kind === "file" && recPaths.length > 0) {
+                      await executeSendFilePaths(recPaths);
+                    } else if (rec.text_content) {
+                      await executeSendText(rec.text_content);
+                    }
+                  }}
+                >
+                  <Send size={14} />{" "}
+                  {lang === "zh" ? "传送到其它设备" : "Send to Other Devices"}
+                </button>
+
+                {rec.kind === "image" && rec.image_base64 && (
+                  <>
+                    <button
+                      className="ctx-menu-item"
+                      onClick={() => {
+                        setHistCtxMenu(null);
+                        saveImageWithDialog(rec.image_base64!).catch((e) =>
+                          onToast(String(e), "error")
+                        );
+                      }}
+                    >
+                      <Download size={14} /> {t.capture.saveFile}
+                    </button>
+                    <button
+                      className="ctx-menu-item"
+                      onClick={() => {
+                        setHistCtxMenu(null);
+                        onOpenImageInWhiteboard(rec.image_base64!);
+                      }}
+                    >
+                      <Palette size={14} /> {t.capture.toBoard}
+                    </button>
+                    <button
+                      className="ctx-menu-item"
+                      onClick={() => {
+                        setHistCtxMenu(null);
+                        onOpenImageInOcr(rec.image_base64!);
+                      }}
+                    >
+                      <ScanText size={14} /> {t.capture.toOcr}
+                    </button>
+                  </>
+                )}
+
+                {rec.kind === "file" && recPaths.length > 0 && !platform.is_mobile && (
+                  <>
+                    <button
+                      className="ctx-menu-item"
+                      onClick={async () => {
+                        setHistCtxMenu(null);
+                        const dir = await pickDirectoryDialog();
+                        if (!dir) return;
+                        try {
+                          const count = await copyFilesToDirectory(recPaths, dir);
+                          onToast(
+                            lang === "zh"
+                              ? `已复制 ${count} 个文件至：${dir}`
+                              : `Copied ${count} file(s) to: ${dir}`,
+                            "success"
+                          );
+                        } catch (err) {
+                          onToast(String(err), "error");
+                        }
+                      }}
+                    >
+                      <FolderPlus size={14} />{" "}
+                      {lang === "zh" ? "复制到指定位置..." : "Copy Files To..."}
+                    </button>
+                    <button
+                      className="ctx-menu-item"
+                      onClick={() => {
+                        setHistCtxMenu(null);
+                        openMultipleFiles(recPaths).catch((e) =>
+                          onToast(String(e), "error")
+                        );
+                      }}
+                    >
+                      <ExternalLink size={14} /> {t.sync.openFile}
+                    </button>
+                    <button
+                      className="ctx-menu-item"
+                      onClick={() => {
+                        setHistCtxMenu(null);
+                        openMultipleFolders(recPaths).catch((e) =>
+                          onToast(String(e), "error")
+                        );
+                      }}
+                    >
+                      <FolderOpen size={14} /> {t.sync.openFolder}
+                    </button>
+                  </>
+                )}
+                <div className="ctx-menu-divider" />
+              </>
+            )}
+            <button
+              className="ctx-menu-item"
+              onClick={() => handleDeleteOneHistory(histCtxMenu.targetId)}
+            >
+              <Trash2 size={14} /> {t.common.ctxDeleteOne}
+            </button>
+            <button
+              className="ctx-menu-item danger"
+              onClick={handleClearAllHistory}
+            >
+              <Trash2 size={14} /> {t.common.ctxClearAll}
+            </button>
+          </div>
+        );
+      })()}
 
       {/* Batch Multi-File Open / Open Folder Popup Menu (Item #8) */}
       {batchMenu && (

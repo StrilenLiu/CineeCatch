@@ -72,7 +72,23 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
     useState(hideMainDefault);
   const [busy, setBusy] = useState(false);
 
-  // Mobile built-in touch drag-box region capture overlay (Item #7)
+  const [previewCtxMenu, setPreviewCtxMenu] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!previewCtxMenu) return;
+    const close = () => setPreviewCtxMenu(null);
+    window.addEventListener("click", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [previewCtxMenu]);
+
+  // Mobile built-in touch drag-box region capture overlay (Item #5 & #7)
   const [mobileCropSrc, setMobileCropSrc] = useState<string | null>(null);
   const [mobileBox, setMobileBox] = useState<{
     x: number;
@@ -83,56 +99,16 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   const mobileDragOriginRef = useRef<{ x: number; y: number } | null>(null);
   const mobileImgRef = useRef<HTMLImageElement | null>(null);
 
-  /** Render current mobile viewport into a crisp PNG dataUrl (fallback when OS blocks cross-app capture) */
-  const captureMobileViewportPng = async (): Promise<string> => {
-    const vw = Math.max(320, window.innerWidth);
-    const vh = Math.max(480, window.innerHeight);
-    const dpr = Math.min(window.devicePixelRatio || 2, 2);
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.round(vw * dpr);
-    canvas.height = Math.round(vh * dpr);
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("Canvas unavailable");
-    ctx.scale(dpr, dpr);
-
-    const cs = getComputedStyle(document.documentElement);
-    const bg = cs.getPropertyValue("--bg-canvas").trim() || "#0b101b";
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, vw, vh);
-
+  /** Load a real crisp image on mobile (Clipboard first -> Photo picker fallback; NEVER broken SVG foreignObject!) */
+  const loadRealMobileScreenshot = async (): Promise<string | null> => {
     try {
-      const clone = document.documentElement.cloneNode(true) as HTMLElement;
-      clone.querySelectorAll("script").forEach((s) => s.remove());
-      const xhtml = new XMLSerializer().serializeToString(clone);
-      const svgStr = `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}"><foreignObject width="100%" height="100%">${xhtml}</foreignObject></svg>`;
-      const svgUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgStr)}`;
-      await new Promise<void>((resolve, reject) => {
-        const img = new Image();
-        img.onload = () => {
-          ctx.drawImage(img, 0, 0, vw, vh);
-          resolve();
-        };
-        img.onerror = () => reject(new Error("svg_err"));
-        img.src = svgUrl;
-      });
-      return canvas.toDataURL("image/png");
+      const clipImg = await readImageFromClipboard();
+      if (clipImg) return clipImg;
     } catch {
-      if (currentImage) {
-        await new Promise<void>((resolve) => {
-          const img = new Image();
-          img.onload = () => {
-            const scale = Math.min((vw - 24) / img.naturalWidth, (vh - 24) / img.naturalHeight);
-            const dw = img.naturalWidth * scale;
-            const dh = img.naturalHeight * scale;
-            ctx.drawImage(img, (vw - dw) / 2, (vh - dh) / 2, dw, dh);
-            resolve();
-          };
-          img.onerror = () => resolve();
-          img.src = currentImage;
-        });
-      }
-      return canvas.toDataURL("image/png");
+      // Clipboard has no image -> pick latest screenshot directly
     }
+    const picked = await pickLocalImageAsDataUrl();
+    return picked ? picked.dataUrl : null;
   };
 
   const handleConfirmMobileCrop = async () => {
@@ -243,9 +219,10 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
 
   const handleRegionCapture = async () => {
     if (!platform.supports_screen_capture) {
-      // Mobile built-in touch drag-box region capture (Item #7)
+      // Mobile: crop existing preview image OR load real system screenshot/photo into touch crop overlay (Item #5)
       try {
-        const src = currentImage || (await captureMobileViewportPng());
+        const src = currentImage || (await loadRealMobileScreenshot());
+        if (!src) return;
         setMobileBox(null);
         setMobileCropSrc(src);
       } catch (err) {
@@ -262,10 +239,19 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
 
   const handleFullCapture = async () => {
     if (!platform.supports_screen_capture) {
-      // Mobile full viewport capture directly into preview & clipboard (Item #7)
+      // Mobile: read crisp OS screenshot from clipboard or pick real screenshot from album (Item #5)
       setBusy(true);
       try {
-        const dataUrl = await captureMobileViewportPng();
+        const dataUrl = await loadRealMobileScreenshot();
+        if (!dataUrl) {
+          onToast(
+            lang === "zh"
+              ? "请先使用 iOS/手机系统截屏，再点此一键载入预览"
+              : "Take a system screenshot first, then tap here to load",
+            "info"
+          );
+          return;
+        }
         await copyImageToClipboard(dataUrl).catch(() => {});
         onImageCaptured(
           dataUrl,
@@ -273,8 +259,8 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
         );
         onToast(
           lang === "zh"
-            ? "已捕获当前全屏画面并写入剪贴板"
-            : "Captured full screen to preview & clipboard",
+            ? "已载入高清系统截图并写入剪贴板"
+            : "Loaded crisp screenshot into preview & clipboard",
           "success"
         );
       } catch (err) {
@@ -484,7 +470,18 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
           </div>
         )}
 
-        <div className="preview-viewport">
+        <div
+          className="preview-viewport"
+          onContextMenu={(e) => {
+            if (!currentImage) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setPreviewCtxMenu({
+              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 170)),
+              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 230)),
+            });
+          }}
+        >
           {currentImage ? (
             <img
               src={currentImage}
@@ -607,6 +604,61 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
               <Check size={15} /> {lang === "zh" ? "确认截取" : "Capture"}
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Preview Image Right-Click Context Menu matching all 5 buttons (Item #8) */}
+      {previewCtxMenu && currentImage && (
+        <div
+          className="floating-context-menu"
+          style={{ left: previewCtxMenu.x, top: previewCtxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setPreviewCtxMenu(null);
+              handleCopyMemory();
+            }}
+          >
+            <ClipboardCheck size={14} /> {t.capture.copyMem}
+          </button>
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setPreviewCtxMenu(null);
+              handleSaveDisk();
+            }}
+          >
+            <Download size={14} /> {t.capture.saveFile}
+          </button>
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setPreviewCtxMenu(null);
+              onSendToWhiteboard(currentImage);
+            }}
+          >
+            <Palette size={14} /> {t.capture.toBoard}
+          </button>
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setPreviewCtxMenu(null);
+              onSendToOcr(currentImage);
+            }}
+          >
+            <ScanText size={14} /> {t.capture.toOcr}
+          </button>
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setPreviewCtxMenu(null);
+              onSendToAirSync(currentImage);
+            }}
+          >
+            <Send size={14} /> {t.capture.toSync}
+          </button>
         </div>
       )}
 

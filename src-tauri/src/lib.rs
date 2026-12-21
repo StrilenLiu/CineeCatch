@@ -19,15 +19,60 @@ pub struct PendingSharedFiles(pub RwLock<Vec<String>>);
 
 pub mod intake {
     use super::PendingSharedFiles;
+    #[cfg(target_os = "ios")]
+    use crate::{logger, p2p};
     use std::sync::Arc;
+    #[cfg(target_os = "ios")]
+    use tauri::Manager;
 
+    /// Drain pending shared files AND actively scan iOS `Documents/Inbox/` where WeChat / iOS Share
+    /// places "Open With CineeCatch" files (guaranteed pickup even if `RunEvent::Opened` was missed!).
     #[tauri::command]
     pub fn take_pending_shared_files(
+        app_handle: tauri::AppHandle,
         state: tauri::State<'_, Arc<PendingSharedFiles>>,
     ) -> Vec<String> {
-        let mut guard = state.0.write();
-        let out = guard.clone();
-        guard.clear();
+        #[allow(unused_mut)]
+        let mut out = {
+            let mut guard = state.0.write();
+            let drained = guard.clone();
+            guard.clear();
+            drained
+        };
+
+        #[cfg(target_os = "ios")]
+        {
+            if let Ok(doc_dir) = app_handle.path().document_dir() {
+                let inbox_dir = doc_dir.join("Inbox");
+                if let Ok(entries) = std::fs::read_dir(&inbox_dir) {
+                    let stage_dir = std::env::temp_dir().join("cineecatch_shared_inbox");
+                    let _ = std::fs::create_dir_all(&stage_dir);
+                    for entry in entries.flatten() {
+                        let src = entry.path();
+                        if !src.is_file() {
+                            continue;
+                        }
+                        let fname = src
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(p2p::sanitize_filename_pub)
+                            .unwrap_or_else(|| format!("wechat_{}.bin", uuid::Uuid::new_v4()));
+                        let dest = p2p::unique_dest_path_pub(&stage_dir, &fname);
+                        if std::fs::copy(&src, &dest).is_ok() {
+                            let _ = std::fs::remove_file(&src);
+                            let s = dest.to_string_lossy().to_string();
+                            logger::log_info("intake", format!("Picked up iOS Documents/Inbox file: {}", s));
+                            if !out.contains(&s) {
+                                out.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "ios"))]
+        let _ = app_handle;
+
         out
     }
 }
@@ -148,6 +193,7 @@ pub fn run() {
             p2p::open_multiple_files,
             p2p::open_file_folder,
             p2p::open_multiple_folders,
+            p2p::copy_files_to_directory,
             cloud_room::cloud_get_status,
             cloud_room::cloud_join_room,
             cloud_room::cloud_leave_room,

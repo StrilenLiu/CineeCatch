@@ -6,6 +6,7 @@ import {
   FileText,
   FolderOpen,
   Loader2,
+  Palette,
   RefreshCw,
   ScanText,
   Send,
@@ -18,13 +19,16 @@ import type {
   OcrResultPayload,
 } from "../types";
 import {
+  copyImageToClipboard,
   copyTextToClipboard,
+  formatCineeCatchFilename,
   getOcrCapabilities,
   ocrRecognizeAi,
   ocrRecognizeNative,
   ocrRecognizeWasm,
   pickLocalImageAsDataUrl,
   readImageFromClipboard,
+  saveImageWithDialog,
   saveTextWithDialog,
 } from "../services/tauriBridge";
 import { getText } from "../i18n";
@@ -34,6 +38,8 @@ interface OcrViewProps {
   sourceImage: string | null;
   autoRunTrigger: number;
   onSetSourceImage: (dataUrl: string | null) => void;
+  onSendImageToWhiteboard?: (dataUrl: string) => void;
+  onSendImageToAirSync?: (dataUrl: string) => void;
   onSendTextToAirSync: (text: string) => void;
   onToast: (msg: string, kind?: "success" | "error" | "info") => void;
 }
@@ -79,6 +85,8 @@ export const OcrView: React.FC<OcrViewProps> = ({
   sourceImage,
   autoRunTrigger,
   onSetSourceImage,
+  onSendImageToWhiteboard,
+  onSendImageToAirSync,
   onSendTextToAirSync,
   onToast,
 }) => {
@@ -370,12 +378,77 @@ export const OcrView: React.FC<OcrViewProps> = ({
           </div>
         )}
       </section>
-      {imgCtxMenu && (
+      {imgCtxMenu && sourceImage && (
         <div
           className="floating-context-menu"
-          style={{ left: imgCtxMenu.x, top: imgCtxMenu.y }}
+          style={{
+            left: Math.max(8, Math.min(imgCtxMenu.x, window.innerWidth - 170)),
+            top: Math.max(8, Math.min(imgCtxMenu.y, window.innerHeight - 250)),
+          }}
           onClick={(e) => e.stopPropagation()}
         >
+          <button
+            className="ctx-menu-item"
+            onClick={async () => {
+              setImgCtxMenu(null);
+              try {
+                await copyImageToClipboard(sourceImage);
+                onToast(
+                  lang === "zh" ? "图像已复制到剪贴板" : "Image copied",
+                  "success"
+                );
+              } catch (err) {
+                onToast(String(err), "error");
+              }
+            }}
+          >
+            <ClipboardCheck size={14} /> {t.capture.copyMem}
+          </button>
+          <button
+            className="ctx-menu-item"
+            onClick={async () => {
+              setImgCtxMenu(null);
+              try {
+                const saved = await saveImageWithDialog(
+                  sourceImage,
+                  formatCineeCatchFilename("Image", "png")
+                );
+                if (saved) {
+                  onToast(
+                    lang === "zh" ? `已保存至：${saved}` : `Saved: ${saved}`,
+                    "success"
+                  );
+                }
+              } catch (err) {
+                onToast(String(err), "error");
+              }
+            }}
+          >
+            <Download size={14} /> {t.capture.saveFile}
+          </button>
+          {onSendImageToWhiteboard && (
+            <button
+              className="ctx-menu-item"
+              onClick={() => {
+                setImgCtxMenu(null);
+                onSendImageToWhiteboard(sourceImage);
+              }}
+            >
+              <Palette size={14} /> {t.capture.toBoard}
+            </button>
+          )}
+          {onSendImageToAirSync && (
+            <button
+              className="ctx-menu-item"
+              onClick={() => {
+                setImgCtxMenu(null);
+                onSendImageToAirSync(sourceImage);
+              }}
+            >
+              <Send size={14} /> {t.capture.toSync}
+            </button>
+          )}
+          <div className="ctx-menu-divider" />
           <button
             className="ctx-menu-item danger"
             onClick={() => {

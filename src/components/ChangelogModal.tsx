@@ -35,7 +35,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.12.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.13.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>双向勾选始终可见 & 蓝紫流动渐变边框</strong>：对方未勾选您时仍保持可见（灰暗提示「等待对方勾选」），对方已勾选您而您未同意时显示紫蓝提示「对方已勾选 · 点此同意」；双方互检激活的设备外框升级为与 Logo 同色系的蓝紫渐变细线条缓慢流动效果。
+                  </li>
+                  <li>
+                    <strong>多屏幕「分屏截图」与「合并截图（PNG 支持透明）」</strong>：多显示器环境下，设置窗屏幕下拉列表自动新增「分屏截图」和「合并截图」两项，合并模式按屏幕真实排列拼合大图，空白区域在 PNG 下自动透明。
+                  </li>
+                  <li>
+                    <strong>iOS 微信分享 `Documents/Inbox` 自动接管 & 原生直达相册</strong>：主动扫描 iOS <code>Documents/Inbox</code> 目录并在 App 切回前台时立即接管自动发送至目标电脑；手机版「相册多选」直调原生相册选择器跳过多余菜单；修复 iOS 截图错乱，改为载入高清真实系统截图并支持全屏触摸画框裁剪。
+                  </li>
+                  <li>
+                    <strong>收发记录拖拽复制 & 全界面图像右键全功能菜单</strong>：扩大桌面拖放命中热区；收发记录支持拖拽单/多文件与右键「复制剪贴板 / 传送到其它设备 / 复制到指定位置…」；截图预览、白板按钮统一命名为「复制图像 / 图转文字 / 隔空快传」，预览图与 OCR 图像右键同步开放全部对应功能。
+                  </li>
+                  <li>
+                    <strong>CI 防错加固</strong>：动态读取版本号、增加并发锁与上传重试机制，杜绝 GitHub Actions 偶发误报。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.12.0</h4>
                 <ul>
                   <li>
                     <strong>彻底修复 macOS 截屏窗口与元素自动吸附</strong>：移除失效的 <code>osascript</code> JXA 桥接，改用原生 CoreGraphics + CoreFoundation FFI (<code>CGWindowListCopyWindowInfo</code>) 毫秒级精准采集所有可见窗口、标题栏、内容区、菜单栏与 Dock（兼容 macOS 10.15+ Intel 与 Apple Silicon 及多显示器坐标）。
@@ -227,7 +248,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.12.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.13.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Visible Mutual Consent States & Flowing Gradient Border</strong>: Peers remain visible even when unchecked, displaying clear "Peer checked you · Accept" or "Waiting for peer" badges; mutually checked devices feature a smooth animated blue-purple gradient border.
+                  </li>
+                  <li>
+                    <strong>Multi-Monitor Split & Merged Capture (PNG Alpha)</strong>: Added "Split Capture" and "Merged Canvas" options in Settings for multi-display setups, preserving transparent empty areas in PNG exports.
+                  </li>
+                  <li>
+                    <strong>iOS WeChat Inbox Auto-Pickup & Direct Native Photo Picker</strong>: Actively scans iOS <code>Documents/Inbox</code> on resume to auto-send shared files; switched mobile Album Multi-Select to native photo picker; fixed iOS capture preview distortion.
+                  </li>
+                  <li>
+                    <strong>History Drag/Copy-To & Full Image Context Menus</strong>: Expanded drop target halos; added drag & rich right-click actions ("Copy to Clipboard", "Send to Other Devices", "Copy Files To...") on History plus full image context menus in Capture Preview and OCR.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.12.0</h4>
                 <ul>
                   <li>
                     <strong>Fixed macOS Smart Window & Element Capture Snapping</strong>: Replaced broken JXA <code>osascript</code> bridging with native CoreGraphics + CoreFoundation FFI (<code>CGWindowListCopyWindowInfo</code>) for instant window, titlebar, content, Menu Bar & Dock snapping on macOS 10.15+ (Intel & Apple Silicon).

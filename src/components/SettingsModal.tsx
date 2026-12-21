@@ -478,7 +478,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.12.0)
+            (v0.13.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -759,6 +759,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         {m.is_primary ? ` (${t.capture.primary})` : ""}
                       </option>
                     ))}
+                    {monitors.length > 1 && (
+                      <>
+                        <option value={-1}>
+                          {form.language === "zh"
+                            ? "多屏幕 · 分屏截图（分别截取每块屏）"
+                            : "Multi-Display · Split Capture"}
+                        </option>
+                        <option value={-2}>
+                          {form.language === "zh"
+                            ? "多屏幕 · 合并截图（按排列拼合大图，PNG支持透明）"
+                            : "Multi-Display · Merged Canvas (PNG Alpha)"}
+                        </option>
+                      </>
+                    )}
                   </select>
                 </label>
               )}

@@ -51,6 +51,12 @@ pub struct CloudPeer {
     pub device_name: String,
     pub os: String,
     pub last_seen_secs: u64,
+    #[serde(default = "cloud_default_true")]
+    pub peer_checked_me: bool,
+}
+
+fn cloud_default_true() -> bool {
+    true
 }
 
 #[derive(Debug)]
@@ -253,7 +259,7 @@ async fn upload_encrypted_blob_https(enc_blob: Vec<u8>) -> Result<String, String
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(75))
         .connect_timeout(Duration::from_secs(10))
-        .user_agent("CineeCatch/0.12.0")
+        .user_agent("CineeCatch/0.13.0")
         .build()
         .map_err(|e| format!("HTTPS client init failed: {}", e))?;
 
@@ -666,12 +672,12 @@ impl CloudRoomState {
 
         let mut peers: Vec<CloudPeer> = peers_map
             .values()
-            .filter(|p| !self.p2p_state.is_blocked_by_peer(&p.blocked_peers))
             .map(|p| CloudPeer {
                 device_id: p.device_id.clone(),
                 device_name: p.device_name.clone(),
                 os: p.os.clone(),
                 last_seen_secs: now.duration_since(p.last_seen).as_secs(),
+                peer_checked_me: !self.p2p_state.is_blocked_by_peer(&p.blocked_peers),
             })
             .collect();
         peers.sort_by(|a, b| a.device_name.cmp(&b.device_name));

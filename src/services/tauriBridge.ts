@@ -312,6 +312,31 @@ export async function pickFilesForTransfer(): Promise<string[]> {
   return Array.isArray(selected) ? selected : [selected];
 }
 
+/** Native Photo Library picker (on iOS, Tauri plugin-dialog opens PHPickerViewController directly without 3-option sheet!) */
+export async function pickPhotosNative(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  const selected = await open({
+    multiple: true,
+    directory: false,
+    filters: [
+      {
+        name: "Photos",
+        extensions: ["png", "jpg", "jpeg", "heic", "webp", "gif", "mov", "mp4"],
+      },
+    ],
+  });
+  if (!selected) return [];
+  return Array.isArray(selected) ? selected : [selected];
+}
+
+export async function copyFilesToDirectory(
+  filePaths: string[],
+  destDir: string
+): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>("copy_files_to_directory", { filePaths, destDir });
+}
+
 export async function stageBrowserFilesToTemp(
   files: FileList | File[]
 ): Promise<string[]> {

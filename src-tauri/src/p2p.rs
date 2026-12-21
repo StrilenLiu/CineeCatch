@@ -80,6 +80,12 @@ pub struct PeerDevice {
     pub pin_required: bool,
     pub last_seen_secs: u64,
     pub manual: bool,
+    #[serde(default = "default_true_flag")]
+    pub peer_checked_me: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
 }
 
 #[derive(Debug)]
@@ -690,13 +696,11 @@ impl P2pState {
         let mut peers = self.peers.write();
         peers.retain(|_, p| p.manual || now.duration_since(p.last_seen) < Duration::from_secs(25));
 
-        // Strictly deduplicate same-name+OS devices, keeping only the freshest entry,
-        // and hide any peer that has unchecked (blocked) this device!
+        // Strictly deduplicate same-name+OS devices, keeping only the freshest entry;
+        // ALWAYS keep peers visible with `peer_checked_me` flag so mutual consent is never deadlocked!
         let mut dedup: HashMap<String, PeerDevice> = HashMap::new();
         for p in peers.values() {
-            if self.is_blocked_by_peer(&p.blocked_peers) {
-                continue;
-            }
+            let peer_checked_me = !self.is_blocked_by_peer(&p.blocked_peers);
             let key = format!(
                 "{}::{}",
                 p.device_name.trim().to_lowercase(),
@@ -711,6 +715,7 @@ impl P2pState {
                 pin_required: p.pin_required,
                 last_seen_secs: now.duration_since(p.last_seen).as_secs(),
                 manual: p.manual,
+                peer_checked_me,
             };
             match dedup.get(&key) {
                 Some(existing) if existing.last_seen_secs <= candidate.last_seen_secs => {}
@@ -1632,7 +1637,7 @@ async fn start_clipboard_auto_sync(
             state
                 .list_peers()
                 .into_iter()
-                .filter(|p| selected_ids.contains(&p.device_id))
+                .filter(|p| selected_ids.contains(&p.device_id) && p.peer_checked_me)
                 .collect()
         } else {
             Vec::new()
@@ -1643,7 +1648,7 @@ async fn start_clipboard_auto_sync(
                 cloud_status
                     .peers
                     .into_iter()
-                    .filter(|cp| selected_ids.contains(&cp.device_id))
+                    .filter(|cp| selected_ids.contains(&cp.device_id) && cp.peer_checked_me)
                     .map(|cp| cp.device_id)
                     .collect()
             } else {
@@ -1742,14 +1747,14 @@ pub async fn p2p_sync_clipboard_once(
     let lan_targets: Vec<PeerDevice> = p2p
         .list_peers()
         .into_iter()
-        .filter(|p| selected_ids.contains(&p.device_id))
+        .filter(|p| selected_ids.contains(&p.device_id) && p.peer_checked_me)
         .collect();
     let cloud_status = cloud.get_status();
     let cloud_targets: Vec<String> = if cloud_status.connected {
         cloud_status
             .peers
             .into_iter()
-            .filter(|cp| selected_ids.contains(&cp.device_id))
+            .filter(|cp| selected_ids.contains(&cp.device_id) && cp.peer_checked_me)
             .map(|cp| cp.device_id)
             .collect()
     } else {
@@ -2324,6 +2329,33 @@ pub fn p2p_set_sync_peers(
 }
 
 #[tauri::command]
+pub fn copy_files_to_directory(file_paths: Vec<String>, dest_dir: String) -> Result<usize, String> {
+    let dest = PathBuf::from(dest_dir.trim());
+    if !dest.exists() {
+        std::fs::create_dir_all(&dest).map_err(|e| format!("无法创建目标目录: {}", e))?;
+    }
+    let mut copied = 0usize;
+    for fp in file_paths {
+        let src = PathBuf::from(fp.trim());
+        if !src.is_file() {
+            continue;
+        }
+        let fname = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file.bin");
+        let target = unique_dest_path(&dest, fname);
+        std::fs::copy(&src, &target)
+            .map_err(|e| format!("复制文件 {} 失败: {}", fname, e))?;
+        copied += 1;
+    }
+    if copied == 0 {
+        return Err("未找到可复制的源文件（文件可能已被移动或删除）".to_string());
+    }
+    Ok(copied)
+}
+
+#[tauri::command]
 pub fn p2p_delete_history_item(
     p2p: tauri::State<'_, Arc<P2pState>>,
     id: String,
@@ -2815,6 +2847,7 @@ pub async fn p2p_add_manual_peer(
         pin_required: info.pin_required,
         last_seen_secs: 0,
         manual: true,
+        peer_checked_me: true,
     };
 
     p2p.peers.write().insert(

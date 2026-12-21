@@ -92,26 +92,41 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.12.0"
+  // Keep OS window title strictly "CineeCatch v0.13.0"
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.12.0";
+      document.title = "CineeCatch v0.13.0";
     }
   }, [isCaptureOverlay, lang]);
 
-  // iOS One-Shot Foreground Clipboard Sync (Item #18: NO 1-second timer spam -> zero repeated "粘贴自" banners!)
+  // iOS Foreground: one-shot clipboard sync + ALWAYS drain Documents/Inbox shared files (WeChat Open-With #12!)
   useEffect(() => {
     if (isCaptureOverlay || platform.os !== "ios") return;
     let lastSyncTs = 0;
+    const drainInbox = () => {
+      takePendingSharedFiles()
+        .then((files) => {
+          if (files && files.length > 0) {
+            setIncomingSharedFiles((prev) => [...prev, ...files]);
+            setActiveTab("airsync");
+          }
+        })
+        .catch(() => {});
+    };
     const onVisible = () => {
       if (document.visibilityState !== "visible") return;
+      drainInbox();
       const now = Date.now();
       if (now - lastSyncTs < 2200) return;
       lastSyncTs = now;
       p2pSyncClipboardOnce().catch(() => {});
     };
     document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", drainInbox);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", drainInbox);
+    };
   }, [isCaptureOverlay, platform.os]);
 
   // Global localized context menu: replaces native WebView English "Reload" with Chinese "刷新" (Item #1)
@@ -519,7 +534,18 @@ export const App: React.FC = () => {
             lang={lang}
             sourceImage={ocrImage ?? currentCapture}
             autoRunTrigger={ocrAutoTrigger}
-            onSetSourceImage={(img) => setOcrImage(img)}
+            onSetSourceImage={(img) => {
+              setOcrImage(img);
+              if (img === null) setCurrentCapture(null);
+            }}
+            onSendImageToWhiteboard={(img) => {
+              setWhiteboardImage(img);
+              setActiveTab("whiteboard");
+            }}
+            onSendImageToAirSync={(img) => {
+              setStagedP2pImage(img);
+              setActiveTab("airsync");
+            }}
             onSendTextToAirSync={(text) => {
               setStagedP2pText(text);
               setActiveTab("airsync");

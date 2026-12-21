@@ -1237,16 +1237,75 @@ fn collect_snap_rects(_mon_x: i32, _mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<S
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-fn capture_monitor_snapshot(_app: &AppHandle, monitor_id: Option<u32>) -> Result<CapturedScreenPayload, String> {
+fn capture_monitor_snapshot(_app: &AppHandle, monitor_id: Option<i32>) -> Result<CapturedScreenPayload, String> {
     let monitors = xcap::Monitor::all().map_err(|e| format!("获取屏幕列表失败: {}", e))?;
     if monitors.is_empty() {
         return Err("未检测到可用显示器".to_string());
     }
 
-    let target = if let Some(id) = monitor_id {
+    // Special mode -2: Multi-monitor MERGED capture arranged by physical monitor layout!
+    // Uncovered canvas regions stay transparent (RGBA 0,0,0,0) in PNG and black in opaque formats.
+    if monitor_id == Some(-2) && monitors.len() > 1 {
+        let mut captures: Vec<(i32, i32, u32, u32, RgbaImage, Vec<SnapRect>)> = Vec::new();
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+
+        for m in &monitors {
+            let mx = m.x().unwrap_or(0);
+            let my = m.y().unwrap_or(0);
+            if let Ok(ximg) = m.capture_image() {
+                let w = ximg.width();
+                let h = ximg.height();
+                let rects = collect_snap_rects(mx, my, w, h);
+                if let Some(rgba) = RgbaImage::from_raw(w, h, ximg.into_raw()) {
+                    min_x = min_x.min(mx);
+                    min_y = min_y.min(my);
+                    max_x = max_x.max(mx + w as i32);
+                    max_y = max_y.max(my + h as i32);
+                    captures.push((mx, my, w, h, rgba, rects));
+                }
+            }
+        }
+        if !captures.is_empty() {
+            let total_w = (max_x - min_x).max(1) as u32;
+            let total_h = (max_y - min_y).max(1) as u32;
+            let mut canvas = RgbaImage::from_pixel(total_w, total_h, image::Rgba([0, 0, 0, 0]));
+            let mut all_rects = Vec::new();
+            for (mx, my, _w, _h, img, rects) in captures {
+                let ox = (mx - min_x).max(0) as i64;
+                let oy = (my - min_y).max(0) as i64;
+                image::imageops::replace(&mut canvas, &img, ox, oy);
+                for mut r in rects {
+                    r.x += ox as f32;
+                    r.y += oy as f32;
+                    all_rects.push(r);
+                }
+            }
+            let primary_sf = monitors
+                .iter()
+                .find(|m| m.is_primary().unwrap_or(false))
+                .and_then(|m| m.scale_factor().ok())
+                .unwrap_or(1.0);
+            let data_url = encode_rgba_to_png_data_url(&canvas)?;
+            return Ok(CapturedScreenPayload {
+                image_base64: data_url,
+                width: total_w,
+                height: total_h,
+                scale_factor: primary_sf,
+                monitor_name: format!("Merged {} Displays", monitors.len()),
+                monitor_x: min_x,
+                monitor_y: min_y,
+                snap_rects: all_rects,
+            });
+        }
+    }
+
+    let target = if let Some(id) = monitor_id.filter(|&v| v > 0) {
         monitors
             .iter()
-            .find(|m| m.id().unwrap_or(0) == id)
+            .find(|m| m.id().unwrap_or(0) == id as u32)
             .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
             .unwrap_or(&monitors[0])
     } else {
@@ -1285,8 +1344,87 @@ fn capture_monitor_snapshot(_app: &AppHandle, monitor_id: Option<u32>) -> Result
 /// Native macOS 10.15+ (Intel & Apple Silicon) screen snapshot using `/usr/sbin/screencapture -x`
 /// Avoids linking macOS 12.3+ `ScreenCaptureKit.framework` so legacy Intel Macs launch cleanly!
 #[cfg(target_os = "macos")]
-fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<u32>) -> Result<CapturedScreenPayload, String> {
-    let display_idx = monitor_id.unwrap_or(1).max(1);
+fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<i32>) -> Result<CapturedScreenPayload, String> {
+    // Special mode -2: Multi-monitor MERGED capture arranged by monitor layout (transparent empty space in PNG!)
+    if monitor_id == Some(-2) {
+        if let Ok(avail) = app.available_monitors() {
+            if avail.len() > 1 {
+                let mut captures: Vec<(i32, i32, RgbaImage, Vec<SnapRect>)> = Vec::new();
+                let mut min_x = i32::MAX;
+                let mut min_y = i32::MAX;
+                let mut max_x = i32::MIN;
+                let mut max_y = i32::MIN;
+                let mut primary_sf = 2.0f32;
+
+                for (idx, m) in avail.iter().enumerate() {
+                    let did = (idx + 1) as i32;
+                    let tmp_path = std::env::temp_dir().join(format!(
+                        "cineecatch_merge_{}_{}.png",
+                        did,
+                        uuid::Uuid::new_v4()
+                    ));
+                    let tmp_str = tmp_path.to_string_lossy().to_string();
+                    let status = std::process::Command::new("/usr/sbin/screencapture")
+                        .args(["-x", "-t", "png", "-D", &did.to_string(), &tmp_str])
+                        .status();
+                    if status.map(|s| s.success()).unwrap_or(false) && tmp_path.exists() {
+                        if let Ok(bytes) = std::fs::read(&tmp_path) {
+                            let _ = std::fs::remove_file(&tmp_path);
+                            if let Ok(dyn_img) = image::load_from_memory(&bytes) {
+                                let rgba = dyn_img.to_rgba8();
+                                let w = rgba.width();
+                                let h = rgba.height();
+                                let mx = m.position().x;
+                                let my = m.position().y;
+                                let sf = m.scale_factor() as f32;
+                                if idx == 0 {
+                                    primary_sf = sf;
+                                }
+                                let rects = collect_snap_rects_macos(mx, my, w, h, sf);
+                                min_x = min_x.min(mx);
+                                min_y = min_y.min(my);
+                                max_x = max_x.max(mx + w as i32);
+                                max_y = max_y.max(my + h as i32);
+                                captures.push((mx, my, rgba, rects));
+                            }
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&tmp_path);
+                    }
+                }
+                if !captures.is_empty() {
+                    let total_w = (max_x - min_x).max(1) as u32;
+                    let total_h = (max_y - min_y).max(1) as u32;
+                    let mut canvas =
+                        RgbaImage::from_pixel(total_w, total_h, image::Rgba([0, 0, 0, 0]));
+                    let mut all_rects = Vec::new();
+                    for (mx, my, img, rects) in captures {
+                        let ox = (mx - min_x).max(0) as i64;
+                        let oy = (my - min_y).max(0) as i64;
+                        image::imageops::replace(&mut canvas, &img, ox, oy);
+                        for mut r in rects {
+                            r.x += ox as f32;
+                            r.y += oy as f32;
+                            all_rects.push(r);
+                        }
+                    }
+                    let data_url = encode_rgba_to_png_data_url(&canvas)?;
+                    return Ok(CapturedScreenPayload {
+                        image_base64: data_url,
+                        width: total_w,
+                        height: total_h,
+                        scale_factor: primary_sf,
+                        monitor_name: format!("Merged {} Displays", avail.len()),
+                        monitor_x: min_x,
+                        monitor_y: min_y,
+                        snap_rects: all_rects,
+                    });
+                }
+            }
+        }
+    }
+
+    let display_idx = monitor_id.filter(|&v| v > 0).unwrap_or(1) as u32;
     let tmp_path = std::env::temp_dir().join(format!(
         "cineecatch_snap_{}.png",
         uuid::Uuid::new_v4()
@@ -1295,10 +1433,8 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<u32>) -> Result<
 
     let mut cmd = std::process::Command::new("/usr/sbin/screencapture");
     cmd.args(["-x", "-t", "png"]);
-    if let Some(mid) = monitor_id {
-        if mid > 1 {
-            cmd.args(["-D", &mid.to_string()]);
-        }
+    if display_idx > 1 {
+        cmd.args(["-D", &display_idx.to_string()]);
     }
     let status = cmd
         .arg(&tmp_str)
@@ -1349,7 +1485,7 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<u32>) -> Result<
 pub async fn capture_fullscreen(
     app: AppHandle,
     cap_state: tauri::State<'_, Arc<CaptureState>>,
-    monitor_id: Option<u32>,
+    monitor_id: Option<i32>,
     hide_main: bool,
 ) -> Result<CapturedScreenPayload, String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1361,6 +1497,46 @@ pub async fn capture_fullscreen(
                     let _ = main_win.hide();
                     hidden = true;
                     tokio::time::sleep(Duration::from_millis(180)).await;
+                }
+            }
+        }
+
+        // Special mode -1: Split-screen capture (captures EVERY monitor individually and pushes extras to history!)
+        if monitor_id == Some(-1) {
+            let mons = list_monitors(app.clone()).unwrap_or_default();
+            if mons.len() > 1 {
+                let mut all_snaps = Vec::new();
+                for m in &mons {
+                    let app_c = app.clone();
+                    let mid = m.id as i32;
+                    if let Ok(Ok(snap)) =
+                        tokio::task::spawn_blocking(move || capture_monitor_snapshot(&app_c, Some(mid))).await
+                    {
+                        all_snaps.push(snap);
+                    }
+                }
+                if hidden {
+                    if let Some(main_win) = app.get_webview_window("main") {
+                        let _ = main_win.unminimize();
+                        let _ = main_win.show();
+                        let _ = main_win.set_focus();
+                    }
+                }
+                if !all_snaps.is_empty() {
+                    for extra in all_snaps.iter().skip(1) {
+                        let _ = app.emit(
+                            "capture://completed",
+                            CaptureCompletedEvent {
+                                action: "preview".to_string(),
+                                image_base64: extra.image_base64.clone(),
+                                width: extra.width,
+                                height: extra.height,
+                            },
+                        );
+                    }
+                    let first = all_snaps.remove(0);
+                    *cap_state.latest_snapshot.write() = Some(first.clone());
+                    return Ok(first);
                 }
             }
         }
@@ -1393,7 +1569,7 @@ pub async fn capture_fullscreen(
 pub async fn trigger_region_capture_flow(
     app: AppHandle,
     cap_state: Arc<CaptureState>,
-    monitor_id: Option<u32>,
+    monitor_id: Option<i32>,
     hide_main: bool,
 ) -> Result<(), String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1558,7 +1734,7 @@ pub async fn trigger_region_capture_flow(
 pub async fn start_region_capture(
     app: AppHandle,
     cap_state: tauri::State<'_, Arc<CaptureState>>,
-    monitor_id: Option<u32>,
+    monitor_id: Option<i32>,
     hide_main: bool,
 ) -> Result<(), String> {
     trigger_region_capture_flow(app, cap_state.inner().clone(), monitor_id, hide_main).await

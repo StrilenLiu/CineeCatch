@@ -48,6 +48,7 @@ export interface CloudPeer {
   device_name: string;
   os: string;
   last_seen_secs: number;
+  peer_checked_me?: boolean;
 }
 
 export interface CloudRoomStatus {
@@ -164,6 +165,7 @@ export interface PeerDevice {
   pin_required: boolean;
   last_seen_secs: number;
   manual: boolean;
+  peer_checked_me?: boolean;
 }
 
 export interface TransferRecord {
