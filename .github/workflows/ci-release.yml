@@ -90,6 +90,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+          prefix-key: "v2-ios-macos15"
 
       - name: Install frontend dependencies
         run: npm ci
@@ -165,6 +166,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+          prefix-key: "v2-ios-macos15"
 
       - name: Install frontend dependencies & build web assets
         run: |
@@ -278,6 +280,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+          prefix-key: "v2-ios-macos15"
 
       - name: Install frontend dependencies & build web assets
         run: |
