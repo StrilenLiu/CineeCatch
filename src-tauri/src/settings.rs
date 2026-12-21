@@ -18,6 +18,8 @@ pub struct AppSettings {
     pub default_image_format: String,
     /// "dots" | "grid" | "white" | "dark" (Default: "dots" per v0.4.0 standard)
     pub default_board_bg: String,
+    /// When true, exporting whiteboard/blackboard always uses pure solid white/black background (no dots/grid)
+    pub board_export_pure_bg: bool,
     /// "zh" | "en" (Default: "zh")
     pub language: String,
     /// "dark" | "light" | "system" (Default: "dark")
@@ -44,6 +46,7 @@ impl Default for AppSettings {
             hide_main_on_capture: true,
             default_image_format: "png".to_string(),
             default_board_bg: "dots".to_string(),
+            board_export_pure_bg: false,
             language: "zh".to_string(),
             theme: "dark".to_string(),
             saved_room_passphrase: String::new(),

@@ -3163,7 +3163,7 @@ textarea:focus,
   height: 40px;
 }
 
-/* Always strictly equal width: 4 in 1 row when wide enough, clean 2x2 (two wrapped to row 2) when narrow! */
+/* Always strictly equal width: 4 in 1 row until ultra-narrow (<340px), then clean 2x2 wrap! (Item #8) */
 .ocr-result-btn-row {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -3171,7 +3171,7 @@ textarea:focus,
   width: 100%;
 }
 
-@container (max-width: 440px) {
+@container (max-width: 340px) {
   .ocr-result-btn-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -3182,7 +3182,9 @@ textarea:focus,
   min-width: 0;
   min-height: 40px;
   justify-content: center;
-  padding: 0 6px;
+  padding: 0 4px;
+  font-size: 12px;
+  gap: 3px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3302,37 +3304,80 @@ textarea:focus,
   border: 1px solid rgba(255, 255, 255, 0.16);
 }
 
-/* ===== v0.13.0 Flowing Blue-Purple Gradient Peer Border & Mutual Consent Badges (Items #1 & #11) ===== */
-@property --peer-border-angle {
-  syntax: "<angle>";
-  initial-value: 0deg;
-  inherits: false;
-}
-
-@keyframes peerBorderFlow {
+/* ===== v0.14.0 Flowing Blue-Purple Thin Line Border (100% WebView2 + macOS WKWebView Compatible), Drop Highlight & Native-Free Select ===== */
+@keyframes peerThinLineFlow {
   0% {
-    --peer-border-angle: 0deg;
+    background-position: 0% 50%;
   }
   100% {
-    --peer-border-angle: 360deg;
+    background-position: 300% 50%;
   }
 }
 
 .peer-item.mutual-flowing {
   position: relative;
   border: 1.5px solid transparent !important;
-  background:
-    linear-gradient(var(--bg-card), var(--bg-card)) padding-box,
-    conic-gradient(
-      from var(--peer-border-angle),
-      #4f8cff,
-      #7c5cff,
-      #c084fc,
-      #38bdf8,
-      #4f8cff
-    ) border-box !important;
-  animation: peerBorderFlow 5.5s linear infinite;
-  box-shadow: 0 2px 12px rgba(124, 92, 255, 0.16);
+  background-clip: padding-box, border-box !important;
+  background-origin: padding-box, border-box !important;
+  background-image:
+    linear-gradient(var(--bg-card), var(--bg-card)),
+    linear-gradient(
+      90deg,
+      #4f8cff 0%,
+      #7c5cff 25%,
+      #c084fc 50%,
+      #38bdf8 75%,
+      #4f8cff 100%
+    ) !important;
+  background-size: 100% 100%, 300% 100% !important;
+  animation: peerThinLineFlow 5s linear infinite;
+  box-shadow: 0 2px 10px rgba(124, 92, 255, 0.16);
+}
+
+/* Item #3: Strong unmistakable border highlight when dragging files into expanded peer drop zone! */
+.peer-item.drop-active,
+.peer-item.mutual-flowing.drop-active,
+.peer-item.unchecked.drop-active {
+  border: 2px solid #38bdf8 !important;
+  background-image: none !important;
+  background: rgba(56, 189, 248, 0.16) !important;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.38), 0 8px 24px rgba(79, 140, 255, 0.28) !important;
+  animation: none !important;
+  opacity: 1 !important;
+  transform: translateY(-1px) scale(1.01);
+}
+
+/* Item #5: Unified sleek custom-styled <select> dropdowns across macOS WKWebView & Windows */
+select.settings-select,
+select.mini-select {
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-input);
+  border-radius: 8px;
+  padding: 6px 28px 6px 10px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 13px 13px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+select.settings-select:hover,
+select.mini-select:hover {
+  border-color: var(--accent);
+}
+
+select.settings-select:focus,
+select.mini-select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(79, 140, 255, 0.22);
 }
 
 .peer-item.peer-invited {

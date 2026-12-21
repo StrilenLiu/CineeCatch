@@ -381,6 +381,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   // Desktop Drag-and-Drop hover target
   const [dropHover, setDropHover] = useState<DropHoverTarget>(null);
 
+  // Context Menu for Live Shared Clipboard (Item #6)
+  const [liveClipCtxMenu, setLiveClipCtxMenu] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
+
   // Context Menu for Transfer History (Right-click on Desktop / Long-press on Mobile)
   const [histCtxMenu, setHistCtxMenu] = useState<{
     x: number;
@@ -738,10 +744,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   }, [incomingSharedFiles]);
 
   useEffect(() => {
-    if (!histCtxMenu && !batchMenu) return;
+    if (!histCtxMenu && !batchMenu && !liveClipCtxMenu) return;
     const close = () => {
       setHistCtxMenu(null);
       setBatchMenu(null);
+      setLiveClipCtxMenu(null);
     };
     window.addEventListener("click", close);
     window.addEventListener("scroll", close, true);
@@ -749,7 +756,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       window.removeEventListener("click", close);
       window.removeEventListener("scroll", close, true);
     };
-  }, [histCtxMenu, batchMenu]);
+  }, [histCtxMenu, batchMenu, liveClipCtxMenu]);
 
   const openHistMenuAt = (clientX: number, clientY: number, id: string) => {
     const x = Math.min(clientX, window.innerWidth - 176);
@@ -1596,12 +1603,23 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
       {/* MAIN WORKBENCH: Live Shared Clipboard + Action Buttons + Text Composer + History */}
       <section className="glass-card beam-composer-card">
-        {/* 1. Exclusive Top Zone: Live Real-Time Shared Clipboard (Source/size/time moved to tooltip per Item #3) */}
+        {/* 1. Exclusive Top Zone: Live Real-Time Shared Clipboard (Right-click full actions menu per Item #6) */}
         <div
           data-drop-zone="live-clipboard"
           className={`live-clipboard-zone ${
             dropHover?.kind === "live-clipboard" ? "drop-active" : ""
           }`}
+          onContextMenu={(e) => {
+            if (liveClip.kind === "empty") return;
+            e.preventDefault();
+            e.stopPropagation();
+            setHistCtxMenu(null);
+            setBatchMenu(null);
+            setLiveClipCtxMenu({
+              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 196)),
+              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 250)),
+            });
+          }}
           title={
             liveClip.kind !== "empty"
               ? `${liveClip.source_device ? `${liveClip.source_device} · ` : ""}${formatBytes(
@@ -2005,20 +2023,33 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     : [];
                 const isMulti = allPaths.length > 1;
 
+                const canDragImage =
+                  item.kind === "image" && Boolean(item.image_base64) && !platform.is_mobile;
+                const canDragFiles =
+                  item.kind === "file" && allPaths.length > 0 && !platform.is_mobile;
+
                 return (
                   <div
                     key={item.id}
                     className="transfer-row"
-                    draggable={allPaths.length > 0 && !platform.is_mobile}
+                    draggable={canDragImage || canDragFiles}
                     onDragStart={(e) => {
-                      if (allPaths.length === 0) return;
-                      const uris = allPaths
-                        .map((fp) => `file:///${fp.replace(/\\/g, "/")}`)
-                        .join("\r\n");
-                      e.dataTransfer.setData("text/uri-list", uris);
-                      e.dataTransfer.setData("text/plain", allPaths.join("\n"));
-                      e.dataTransfer.effectAllowed = "copy";
-                      copyFilesToClipboard(allPaths).catch(() => {});
+                      if (canDragImage && item.image_base64) {
+                        const fname = `CineeCatch_${item.timestamp.replace(/:/g, "")}.png`;
+                        e.dataTransfer.setData(
+                          "DownloadURL",
+                          `image/png:${fname}:${item.image_base64}`
+                        );
+                        e.dataTransfer.effectAllowed = "copy";
+                      } else if (canDragFiles) {
+                        // Do NOT set text/plain (prevents Windows Explorer from creating a .txt path file!)
+                        const uris = allPaths
+                          .map((fp) => `file:///${fp.replace(/\\/g, "/")}`)
+                          .join("\r\n");
+                        e.dataTransfer.setData("text/uri-list", uris);
+                        e.dataTransfer.effectAllowed = "copy";
+                        copyFilesToClipboard(allPaths).catch(() => {});
+                      }
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
@@ -2238,6 +2269,171 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         </div>
       )}
 
+      {/* Live Shared Clipboard Right-Click Context Menu (Item #6) */}
+      {liveClipCtxMenu && liveClip.kind !== "empty" && (
+        <div
+          className="floating-context-menu"
+          style={{ left: liveClipCtxMenu.x, top: liveClipCtxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {liveClip.kind === "image" && liveClip.image_base64 && (
+            <>
+              <button
+                className="ctx-menu-item"
+                onClick={async () => {
+                  setLiveClipCtxMenu(null);
+                  await copyImageToClipboard(liveClip.image_base64!).catch((e) =>
+                    onToast(String(e), "error")
+                  );
+                  onToast(
+                    lang === "zh" ? "图像已复制到剪贴板" : "Image copied",
+                    "success"
+                  );
+                }}
+              >
+                <ClipboardCheck size={14} /> {t.capture.copyMem}
+              </button>
+              <button
+                className="ctx-menu-item"
+                onClick={() => {
+                  setLiveClipCtxMenu(null);
+                  saveImageWithDialog(liveClip.image_base64!).catch((e) =>
+                    onToast(String(e), "error")
+                  );
+                }}
+              >
+                <Download size={14} /> {t.capture.saveFile}
+              </button>
+              <button
+                className="ctx-menu-item"
+                onClick={() => {
+                  setLiveClipCtxMenu(null);
+                  onOpenImageInWhiteboard(liveClip.image_base64!);
+                }}
+              >
+                <Palette size={14} /> {t.capture.toBoard}
+              </button>
+              <button
+                className="ctx-menu-item"
+                onClick={() => {
+                  setLiveClipCtxMenu(null);
+                  onOpenImageInOcr(liveClip.image_base64!);
+                }}
+              >
+                <ScanText size={14} /> {t.capture.toOcr}
+              </button>
+              <button
+                className="ctx-menu-item"
+                onClick={() => {
+                  setLiveClipCtxMenu(null);
+                  executeSendImage(liveClip.image_base64!);
+                }}
+              >
+                <Send size={14} /> {t.capture.toSync}
+              </button>
+            </>
+          )}
+
+          {(liveClip.kind === "text" || liveClip.kind === "html") &&
+            (liveClip.text_preview || liveClip.summary) && (
+              <>
+                <button
+                  className="ctx-menu-item"
+                  onClick={async () => {
+                    setLiveClipCtxMenu(null);
+                    await copyTextToClipboard(
+                      liveClip.text_preview || liveClip.summary
+                    );
+                    onToast(
+                      lang === "zh" ? "文本已复制到剪贴板" : "Text copied",
+                      "success"
+                    );
+                  }}
+                >
+                  <ClipboardCheck size={14} /> {t.sync.copy}
+                </button>
+                <button
+                  className="ctx-menu-item"
+                  onClick={() => {
+                    setLiveClipCtxMenu(null);
+                    executeSendText(liveClip.text_preview || liveClip.summary);
+                  }}
+                >
+                  <Send size={14} /> {t.capture.toSync}
+                </button>
+              </>
+            )}
+
+          {liveClip.kind === "files" && liveClip.file_paths.length > 0 && (
+            <>
+              <button
+                className="ctx-menu-item"
+                onClick={async () => {
+                  setLiveClipCtxMenu(null);
+                  await copyFilesToClipboard(liveClip.file_paths).catch((e) =>
+                    onToast(String(e), "error")
+                  );
+                  onToast(
+                    lang === "zh" ? "文件已写入剪贴板" : "Files copied",
+                    "success"
+                  );
+                }}
+              >
+                <ClipboardCheck size={14} />{" "}
+                {lang === "zh" ? "复制剪贴板" : "Copy to Clipboard"}
+              </button>
+              {!platform.is_mobile && (
+                <button
+                  className="ctx-menu-item"
+                  onClick={async () => {
+                    setLiveClipCtxMenu(null);
+                    const dir = await pickDirectoryDialog();
+                    if (!dir) return;
+                    try {
+                      const cnt = await copyFilesToDirectory(
+                        liveClip.file_paths,
+                        dir
+                      );
+                      onToast(
+                        lang === "zh"
+                          ? `已保存 ${cnt} 个文件至：${dir}`
+                          : `Saved ${cnt} file(s) to: ${dir}`,
+                        "success"
+                      );
+                    } catch (err) {
+                      onToast(String(err), "error");
+                    }
+                  }}
+                >
+                  <FolderPlus size={14} />{" "}
+                  {lang === "zh" ? "保存到指定位置..." : "Save To Folder..."}
+                </button>
+              )}
+              <button
+                className="ctx-menu-item"
+                onClick={() => {
+                  setLiveClipCtxMenu(null);
+                  executeSendFilePaths(liveClip.file_paths);
+                }}
+              >
+                <Send size={14} /> {t.capture.toSync}
+              </button>
+            </>
+          )}
+
+          <div className="ctx-menu-divider" />
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setLiveClipCtxMenu(null);
+              window.location.reload();
+            }}
+          >
+            <RefreshCw size={14} /> {lang === "zh" ? "刷新" : "Reload"}
+          </button>
+        </div>
+      )}
+
       {/* History Right-Click / Long-Press Context Menu (Item #6: Full Actions + Copy to Folder + Forward!) */}
       {histCtxMenu && (() => {
         const rec = history.find((h) => h.id === histCtxMenu.targetId);
@@ -2357,7 +2553,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       }}
                     >
                       <FolderPlus size={14} />{" "}
-                      {lang === "zh" ? "复制到指定位置..." : "Copy Files To..."}
+                      {lang === "zh" ? "保存到指定位置..." : "Save To Folder..."}
                     </button>
                     <button
                       className="ctx-menu-item"

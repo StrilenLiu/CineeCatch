@@ -49,7 +49,31 @@ export const App: React.FC = () => {
     typeof window !== "undefined" &&
     new URLSearchParams(window.location.search).get("window") === "capture";
 
-  const [activeTab, setActiveTab] = useState<TabKey>("capture");
+  const [activeTab, setActiveTab] = useState<TabKey>(() => {
+    try {
+      const saved = sessionStorage.getItem("cineecatch_active_tab_v1");
+      if (
+        saved === "capture" ||
+        saved === "whiteboard" ||
+        saved === "ocr" ||
+        saved === "airsync"
+      ) {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return "capture";
+  });
+
+  useEffect(() => {
+    if (isCaptureOverlay) return;
+    try {
+      sessionStorage.setItem("cineecatch_active_tab_v1", activeTab);
+    } catch {
+      // ignore
+    }
+  }, [activeTab, isCaptureOverlay]);
   const [platform, setPlatform] = useState<PlatformInfo>({
     os: "windows",
     arch: "x86_64",
@@ -92,10 +116,10 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.13.0"
+  // Keep OS window title strictly "CineeCatch v0.14.0"
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.13.0";
+      document.title = "CineeCatch v0.14.0";
     }
   }, [isCaptureOverlay, lang]);
 
@@ -231,7 +255,13 @@ export const App: React.FC = () => {
 
     getPlatformInfo().then((info) => {
       setPlatform(info);
-      if (info.is_mobile) {
+      let hasSavedTab = false;
+      try {
+        hasSavedTab = Boolean(sessionStorage.getItem("cineecatch_active_tab_v1"));
+      } catch {
+        // ignore
+      }
+      if (info.is_mobile && !hasSavedTab) {
         setActiveTab("airsync");
       }
     });
@@ -513,6 +543,7 @@ export const App: React.FC = () => {
           <WhiteboardStudioView
             lang={lang}
             defaultBoardBg={appSettings.default_board_bg || "dots"}
+            exportPureBg={Boolean(appSettings.board_export_pure_bg)}
             baseImage={whiteboardImage}
             onClearBaseImage={() => setWhiteboardImage(null)}
             onSetBaseImage={(img) => setWhiteboardImage(img)}

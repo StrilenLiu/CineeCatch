@@ -478,7 +478,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.13.0)
+            (v0.14.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -833,6 +833,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <option value="grid">{t.settings.boardBgGrid}</option>
                   <option value="white">{t.settings.boardBgWhite}</option>
                   <option value="dark">{t.settings.boardBgDark}</option>
+                </select>
+              </label>
+
+              <label>
+                <span>
+                  {form.language === "zh"
+                    ? "白板导出图像背景"
+                    : "Whiteboard Export Background"}
+                </span>
+                <select
+                  className="settings-select"
+                  value={form.board_export_pure_bg ? "pure" : "current"}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      board_export_pure_bg: e.target.value === "pure",
+                    })
+                  }
+                >
+                  <option value="current">
+                    {form.language === "zh"
+                      ? "跟随当前设定（保留点阵/方格）"
+                      : "Keep Current Pattern (Dots / Grid)"}
+                  </option>
+                  <option value="pure">
+                    {form.language === "zh"
+                      ? "纯净背景（纯白 / 纯黑）"
+                      : "Pure Solid Background (White / Black)"}
+                  </option>
                 </select>
               </label>
             </div>

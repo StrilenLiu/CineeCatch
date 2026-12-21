@@ -35,7 +35,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.13.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.14.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>白板导出纯净背景开关 & 白板/实时剪贴板全功能右键菜单</strong>：设置窗新增「白板导出图像背景」选项，可选择跟随当前点阵/方格或强制导出纯净纯白/纯黑背景；白板画布与实时共享剪贴板区域均支持右键全功能菜单。
+                  </li>
+                  <li>
+                    <strong>全页面刷新保持当前位置</strong>：通过 <code>sessionStorage</code> 记忆当前所在页签，在白板、图转文字或隔空快传区点击「刷新」后稳稳停留在原页面，不再跳回截图区。
+                  </li>
+                  <li>
+                    <strong>收发记录拖出真实图像/文件 & 「保存到指定位置」</strong>：修复拖动记录生成路径文本文件的问题，图像记录直接拖出真实 PNG 文件，右键提供「保存到指定位置...」（收发双方均适用）。
+                  </li>
+                  <li>
+                    <strong>蓝紫流动细边框全平台兼容、拖拽强高亮 & macOS 统一下拉样式</strong>：重构激活设备蓝紫色渐变流动细线条动画（100% 兼容 Windows WebView2 与 macOS WKWebView）；拖放至扩大热区时设备框强高亮；统一 macOS 下拉框样式；OCR 识别结果四钮可压缩至极窄再换行。
+                  </li>
+                  <li>
+                    <strong>修复 CI 偶发漏传 iOS IPA</strong>：移动端构建上传前自动确保 Release 已创建并延长重试窗口，确保 Windows / macOS / Linux / Android / iOS 全部产物零遗漏。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.13.0</h4>
                 <ul>
                   <li>
                     <strong>双向勾选始终可见 & 蓝紫流动渐变边框</strong>：对方未勾选您时仍保持可见（灰暗提示「等待对方勾选」），对方已勾选您而您未同意时显示紫蓝提示「对方已勾选 · 点此同意」；双方互检激活的设备外框升级为与 Logo 同色系的蓝紫渐变细线条缓慢流动效果。
@@ -248,7 +269,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.13.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.14.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Pure Solid Whiteboard Export & Full Context Menus</strong>: Added a Settings option to export Whiteboards/Blackboards with pure solid white/black backgrounds or keep dots/grid; added full right-click menus to Whiteboard and Live Shared Clipboard.
+                  </li>
+                  <li>
+                    <strong>Reload Stays on Active Tab</strong>: Persisted active tab in <code>sessionStorage</code> so clicking Reload stays on your current view.
+                  </li>
+                  <li>
+                    <strong>Real Image/File Drag-Out & Save To Folder</strong>: Fixed history drag creating text path files; image records drag out as real PNGs, and right-click offers "Save To Folder..." on both sender and receiver.
+                  </li>
+                  <li>
+                    <strong>Cross-Engine Flowing Gradient Border, Drop Highlight & Custom macOS Selects</strong>: Smooth linear-gradient flowing thin border on active peers, strong drop-target glow, sleek custom-styled dropdowns on macOS, and ultra-compact OCR button wrapping.
+                  </li>
+                  <li>
+                    <strong>Guaranteed iOS IPA Release Attachment</strong>: Mobile CI jobs now auto-ensure Release existence and retry uploads so no platform asset is ever missed.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.13.0</h4>
                 <ul>
                   <li>
                     <strong>Visible Mutual Consent States & Flowing Gradient Border</strong>: Peers remain visible even when unchecked, displaying clear "Peer checked you · Accept" or "Waiting for peer" badges; mutually checked devices feature a smooth animated blue-purple gradient border.

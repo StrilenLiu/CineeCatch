@@ -242,7 +242,10 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           VER=$(node -p "require('./package.json').version")
           FILE="CineeCatch_${VER}_android_arm64.apk"
-          for i in 1 2 3 4 5 6; do
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "CineeCatch 妙捕 $TAG" --generate-notes || true
+          fi
+          for i in $(seq 1 15); do
             if gh release view "$TAG" >/dev/null 2>&1; then
               if gh release upload "$TAG" "$FILE" --clobber; then
                 exit 0
@@ -384,7 +387,10 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           VER=$(node -p "require('./package.json').version")
           FILE="CineeCatch_${VER}_ios_unsigned.ipa"
-          for i in 1 2 3 4 5 6; do
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "CineeCatch 妙捕 $TAG" --generate-notes || true
+          fi
+          for i in $(seq 1 15); do
             if gh release view "$TAG" >/dev/null 2>&1; then
               if gh release upload "$TAG" "$FILE" --clobber; then
                 exit 0

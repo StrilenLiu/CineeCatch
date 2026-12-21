@@ -15,6 +15,7 @@ import {
   MousePointer,
   Pencil,
   Redo2,
+  RefreshCw,
   ScanText,
   Send,
   Square,
@@ -47,6 +48,7 @@ import { getText } from "../i18n";
 interface WhiteboardStudioViewProps {
   lang: LangCode;
   defaultBoardBg: BoardBackground;
+  exportPureBg?: boolean;
   baseImage: string | null;
   onClearBaseImage: () => void;
   onSetBaseImage: (dataUrl: string) => void;
@@ -76,6 +78,7 @@ const PALETTE = [
 export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   lang,
   defaultBoardBg,
+  exportPureBg = false,
   baseImage,
   onClearBaseImage,
   onSetBaseImage,
@@ -84,6 +87,20 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   onToast,
 }) => {
   const t = getText(lang);
+  const [boardCtxMenu, setBoardCtxMenu] = useState<{ x: number; y: number } | null>(
+    null
+  );
+
+  useEffect(() => {
+    if (!boardCtxMenu) return;
+    const close = () => setBoardCtxMenu(null);
+    window.addEventListener("click", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [boardCtxMenu]);
   const [tool, setTool] = useState<DrawTool>("pen");
   const [color, setColor] = useState("#ef4444");
   const [strokeWidth, setStrokeWidth] = useState(4);
@@ -360,7 +377,12 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     if (bgImgEl) {
       ctx.drawImage(bgImgEl, 0, 0, canvasSize.width, canvasSize.height);
     } else {
-      drawBoardBackground(ctx, canvasSize.width, canvasSize.height, boardBg);
+      const exportBg: BoardBackground = exportPureBg
+        ? boardBg === "dark"
+          ? "dark"
+          : "white"
+        : boardBg;
+      drawBoardBackground(ctx, canvasSize.width, canvasSize.height, exportBg);
     }
     for (const s of shapes) {
       drawSingleShape(ctx, s, false);
@@ -635,8 +657,18 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
         </div>
       </div>
 
-      {/* Interactive Canvas Stage */}
-      <div className="canvas-scroll-stage">
+      {/* Interactive Canvas Stage (Right-click full actions menu per Item #1) */}
+      <div
+        className="canvas-scroll-stage"
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setBoardCtxMenu({
+            x: Math.max(8, Math.min(e.clientX, window.innerWidth - 170)),
+            y: Math.max(8, Math.min(e.clientY, window.innerHeight - 250)),
+          });
+        }}
+      >
         <div className="canvas-frame">
           <canvas
             ref={canvasRef}
@@ -672,6 +704,75 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
           )}
         </div>
       </div>
+
+      {boardCtxMenu && (
+        <div
+          className="floating-context-menu"
+          style={{ left: boardCtxMenu.x, top: boardCtxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setBoardCtxMenu(null);
+              handleCopyBoard();
+            }}
+          >
+            <ClipboardCheck size={14} /> {t.board.copyImg}
+          </button>
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setBoardCtxMenu(null);
+              handleSaveBoard();
+            }}
+          >
+            <Download size={14} /> {t.board.exportImg}
+          </button>
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setBoardCtxMenu(null);
+              const out = exportCleanComposite();
+              if (out) onSendToOcr(out);
+            }}
+          >
+            <ScanText size={14} /> {t.board.toOcr}
+          </button>
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setBoardCtxMenu(null);
+              const out = exportCleanComposite();
+              if (out) onSendToAirSync(out);
+            }}
+          >
+            <Send size={14} /> {t.board.toSync}
+          </button>
+          {shapes.length > 0 && (
+            <button
+              className="ctx-menu-item"
+              onClick={() => {
+                setBoardCtxMenu(null);
+                pushHistory([]);
+                setBadgeSeq(1);
+              }}
+            >
+              <Eraser size={14} /> {t.board.clear}
+            </button>
+          )}
+          <div className="ctx-menu-divider" />
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setBoardCtxMenu(null);
+              window.location.reload();
+            }}
+          >
+            <RefreshCw size={14} /> {lang === "zh" ? "刷新" : "Reload"}
+          </button>
+        </div>
+      )}
     </div>
   );
 };

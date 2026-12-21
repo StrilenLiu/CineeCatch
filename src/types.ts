@@ -18,6 +18,7 @@ export interface AppSettings {
   hide_main_on_capture: boolean;
   default_image_format: "png" | "jpg" | "webp";
   default_board_bg: BoardBackground;
+  board_export_pure_bg?: boolean;
   language: LangCode;
   theme: ThemeMode;
   saved_room_passphrase: string;

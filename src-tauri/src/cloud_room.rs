@@ -259,7 +259,7 @@ async fn upload_encrypted_blob_https(enc_blob: Vec<u8>) -> Result<String, String
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(75))
         .connect_timeout(Duration::from_secs(10))
-        .user_agent("CineeCatch/0.13.0")
+        .user_agent("CineeCatch/0.14.0")
         .build()
         .map_err(|e| format!("HTTPS client init failed: {}", e))?;
 

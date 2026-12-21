@@ -46,6 +46,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   hide_main_on_capture: true,
   default_image_format: "png",
   default_board_bg: "dots",
+  board_export_pure_bg: false,
   language: "zh",
   theme: "dark",
   saved_room_passphrase: "",
