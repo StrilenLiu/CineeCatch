@@ -23,10 +23,10 @@ jobs:
           - platform: windows-latest
             args: ""
             rust_targets: ""
-          - platform: macos-latest
+          - platform: macos-14
             args: "--target universal-apple-darwin"
             rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
-          - platform: macos-latest
+          - platform: macos-14
             args: "--target x86_64-apple-darwin"
             rust_targets: "x86_64-apple-darwin"
           - platform: ubuntu-24.04
@@ -47,7 +47,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Configure macOS 10.15 Catalina C/C++ deployment flags for legacy Intel Macs
-        if: matrix.platform == 'macos-latest'
+        if: startsWith(matrix.platform, 'macos-')
         run: |
           echo "CFLAGS=-mmacosx-version-min=10.15" >> $GITHUB_ENV
           echo "CXXFLAGS=-mmacosx-version-min=10.15" >> $GITHUB_ENV
@@ -109,7 +109,7 @@ jobs:
           args: ${{ matrix.args }}
 
       - name: Verify macOS binary compatibility (no ScreenCaptureKit, minos 10.15, ad-hoc signed)
-        if: matrix.platform == 'macos-latest'
+        if: startsWith(matrix.platform, 'macos-')
         run: |
           APP_BIN=$(find src-tauri/target -path "*.app/Contents/MacOS/cineecatch" | head -n 1)
           if [ -n "$APP_BIN" ]; then
@@ -258,7 +258,7 @@ jobs:
 
   # 3. Mobile Build: Unsigned iOS (.ipa) with Vector SVG Icon & Upload to Release
   build-ios:
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
