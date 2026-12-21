@@ -35,7 +35,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.14.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.15.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>根治 iOS 传文件 <code>os error 2</code> 报错</strong>：后端统一规范解码 <code>file://</code> URI 路径，移动端选取文件后立即通过安全域暂存至应用自有缓存目录，彻底消除找不到路径报错。
+                  </li>
+                  <li>
+                    <strong>隔空快传全新「待推送文件缓存框」</strong>：桌面端「选择文件」、手机端三按钮及微信「用其他应用打开」跳转进来后，统一先进入临时文件缓存框清晰展示待发内容，点击「推送文件」才真正发出（成功后自动清空）或点「移除文件」取消。
+                  </li>
+                  <li>
+                    <strong>白板切换保活 & 极致单排工具色板滑杆</strong>：切换页签不再清空已绘制白板内容；10 个工具手机/桌面全部压缩至单排；色块、真实每格有效滑杆（1–12px）、回退/重做/清涂鸦合并同排并按宽度智能精简过渡色；主界面移除点阵/方格栏释放画布空间。
+                  </li>
+                  <li>
+                    <strong>全界面统一 34px 标准按钮高度 & 亮彩 1.25px 蓝紫流动细边框</strong>：截图、预览 5 钮、白板、OCR、快传所有按钮统一 34px 标准高度且手机端单排紧凑；激活设备外框升级为高亮度 1.25px 蓝紫青粉渐变流动细线；手机端区域/全屏截图直接画框与直截并支持隐藏窗口开关。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.14.0</h4>
                 <ul>
                   <li>
                     <strong>白板导出纯净背景开关 & 白板/实时剪贴板全功能右键菜单</strong>：设置窗新增「白板导出图像背景」选项，可选择跟随当前点阵/方格或强制导出纯净纯白/纯黑背景；白板画布与实时共享剪贴板区域均支持右键全功能菜单。
@@ -269,7 +287,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.14.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.15.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Fixed iOS File Transfer <code>os error 2</code></strong>: Normalized <code>file://</code> URIs in Rust and immediately staged mobile picked files into app-owned cache storage.
+                  </li>
+                  <li>
+                    <strong>Unified Staged Files Cache Box (Desktop, Mobile & WeChat Share)</strong>: Picking files or opening from WeChat now stages items in a clean preview cache box with "Push Files" and "Remove Files" controls before sending.
+                  </li>
+                  <li>
+                    <strong>Persistent Whiteboard + Ultra-Compact Single-Row Toolbar</strong>: Switching tabs preserves all whiteboard strokes & undo history; 10 tools fit in 1 row; colors, true 1–12px brush slider & undo/redo/clear share one adaptive row; removed background pills from main toolbar.
+                  </li>
+                  <li>
+                    <strong>Unified 34px Standard Button Height & Bright 1.25px Flowing Gradient Border</strong>: Standardized 34px buttons across every page with single-row mobile compression; upgraded active peer outline to a bright 1.25px animated blue-purple gradient line; direct mobile crop & fullscreen capture.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.14.0</h4>
                 <ul>
                   <li>
                     <strong>Pure Solid Whiteboard Export & Full Context Menus</strong>: Added a Settings option to export Whiteboards/Blackboards with pure solid white/black backgrounds or keep dots/grid; added full right-click menus to Whiteboard and Live Shared Clipboard.

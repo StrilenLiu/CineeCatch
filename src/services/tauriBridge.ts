@@ -303,6 +303,38 @@ export async function pickLocalImageAsDataUrl(): Promise<{
   };
 }
 
+async function stageDialogPathsOnMobile(rawPaths: string[]): Promise<string[]> {
+  const isMobileEnv = /Android|iPhone|iPad/i.test(navigator.userAgent);
+  if (!isMobileEnv) return rawPaths;
+
+  const staged: string[] = [];
+  for (const raw of rawPaths) {
+    try {
+      const bytes = await readFile(raw);
+      const parts: string[] = [];
+      const chunkSize = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+      }
+      const b64 = btoa(parts.join(""));
+      const decoded = decodeURIComponent(raw.replace(/^file:\/\//i, ""));
+      const fname = decoded.split(/[\\/]/).pop() || `file_${Date.now()}.bin`;
+      const stagedPath = await invoke<string>("stage_temp_upload_file", {
+        fileName: fname,
+        base64Data: b64,
+      });
+      staged.push(stagedPath);
+    } catch {
+      // Fallback to normalized local path if plugin-fs didn't need staging
+      const clean = raw.startsWith("file://")
+        ? decodeURIComponent(raw.replace(/^file:\/\//i, ""))
+        : raw;
+      staged.push(clean);
+    }
+  }
+  return staged;
+}
+
 export async function pickFilesForTransfer(): Promise<string[]> {
   if (!isTauriRuntime()) return [];
   const selected = await open({
@@ -310,7 +342,8 @@ export async function pickFilesForTransfer(): Promise<string[]> {
     directory: false,
   });
   if (!selected) return [];
-  return Array.isArray(selected) ? selected : [selected];
+  const list = Array.isArray(selected) ? selected : [selected];
+  return stageDialogPathsOnMobile(list);
 }
 
 /** Native Photo Library picker (on iOS, Tauri plugin-dialog opens PHPickerViewController directly without 3-option sheet!) */
@@ -327,7 +360,8 @@ export async function pickPhotosNative(): Promise<string[]> {
     ],
   });
   if (!selected) return [];
-  return Array.isArray(selected) ? selected : [selected];
+  const list = Array.isArray(selected) ? selected : [selected];
+  return stageDialogPathsOnMobile(list);
 }
 
 export async function copyFilesToDirectory(

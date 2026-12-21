@@ -6,9 +6,10 @@ use crate::{
     },
     logger::{log_error, log_info, log_warn},
     p2p::{
-        clean_display_path, list_all_lan_ipv4s, resolve_default_save_dir,
-        resolve_incoming_dest_dir, sanitize_filename_pub, send_file_to_peer_inner,
-        unique_dest_path_pub, P2pState, TransferControl, TransferProgressPayload, TransferRecord,
+        clean_display_path, list_all_lan_ipv4s, normalize_local_file_path,
+        resolve_default_save_dir, resolve_incoming_dest_dir, sanitize_filename_pub,
+        send_file_to_peer_inner, unique_dest_path_pub, P2pState, TransferControl,
+        TransferProgressPayload, TransferRecord,
     },
     settings::SettingsState,
 };
@@ -259,7 +260,7 @@ async fn upload_encrypted_blob_https(enc_blob: Vec<u8>) -> Result<String, String
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(75))
         .connect_timeout(Duration::from_secs(10))
-        .user_agent("CineeCatch/0.14.0")
+        .user_agent("CineeCatch/0.15.0")
         .build()
         .map_err(|e| format!("HTTPS client init failed: {}", e))?;
 
@@ -1174,7 +1175,7 @@ impl CloudRoomState {
             }
         }
 
-        let path = PathBuf::from(&file_path);
+        let path = normalize_local_file_path(&file_path);
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())

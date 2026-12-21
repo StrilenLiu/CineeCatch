@@ -57,20 +57,33 @@ interface WhiteboardStudioViewProps {
   onToast: (msg: string, kind?: "success" | "error" | "info") => void;
 }
 
-// Expanded rich 14-color palette so Row 1 fills & centers cleanly across screen widths
-const PALETTE = [
+// Desktop 12-color palette with smart progressive trimming (Items #7)
+// Trimmable bridge colors in exact user priority order:
+// 1. #f59e0b (orange-yellow), 2. #10b981 (green-cyan), 3. #6366f1 (blue-purple)
+const DESKTOP_PALETTE = [
+  "#ef4444", // red
+  "#f97316", // orange
+  "#f59e0b", // orange-yellow (trim #1)
+  "#eab308", // yellow
+  "#22c55e", // green
+  "#10b981", // green-cyan (trim #2)
+  "#06b6d4", // cyan
+  "#3b82f6", // blue
+  "#6366f1", // blue-purple (trim #3)
+  "#8b5cf6", // purple
+  "#111827", // black
+  "#ffffff", // white
+];
+
+// Mobile compact 9-color palette: Red, Orange, Yellow, Green, Cyan, Blue, Purple, Black, White (Item #7)
+const MOBILE_PALETTE = [
   "#ef4444",
   "#f97316",
-  "#f59e0b",
   "#eab308",
-  "#84cc16",
   "#22c55e",
-  "#10b981",
   "#06b6d4",
   "#3b82f6",
-  "#6366f1",
   "#8b5cf6",
-  "#ec4899",
   "#111827",
   "#ffffff",
 ];
@@ -90,6 +103,18 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   const [boardCtxMenu, setBoardCtxMenu] = useState<{ x: number; y: number } | null>(
     null
   );
+  const toolbarBoxRef = useRef<HTMLDivElement | null>(null);
+  const [toolbarWidth, setToolbarWidth] = useState(900);
+
+  useEffect(() => {
+    const el = toolbarBoxRef.current;
+    if (!el) return;
+    const update = () => setToolbarWidth(el.clientWidth || window.innerWidth);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     if (!boardCtxMenu) return;
@@ -482,12 +507,23 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   // Show brush size slider only when drawing strokes/shapes/mosaic (not Select)
   const showStrokeSlider = tool !== "select";
 
+  // Smart adaptive palette based on actual toolbar width (Item #7)
+  const isCompactMobile = toolbarWidth < 540;
+  const visiblePalette = isCompactMobile
+    ? MOBILE_PALETTE
+    : DESKTOP_PALETTE.filter((c) => {
+        if (toolbarWidth < 740 && c === "#f59e0b") return false; // drop orange-yellow first
+        if (toolbarWidth < 680 && c === "#10b981") return false; // drop green-cyan second
+        if (toolbarWidth < 620 && c === "#6366f1") return false; // drop blue-purple third
+        return true;
+      });
+
   return (
     <div className="whiteboard-layout">
-      {/* Smart Compact Studio Toolbar */}
-      <div className="glass-card studio-toolbar">
-        {/* Tools Row (Centered) */}
-        <div className="tool-cluster">
+      {/* Smart Compact Studio Toolbar (Items #6, #7, #8) */}
+      <div ref={toolbarBoxRef} className="glass-card studio-toolbar">
+        {/* Tools Row: 10 tools in a single compact row on both Desktop & Mobile! (Item #6) */}
+        <div className="tool-cluster wb-tools-10col">
           {toolButtons.map(([id, Icon, label]) => (
             <button
               key={id}
@@ -495,50 +531,50 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
               className={`tool-icon-btn ${tool === id ? "active" : ""}`}
               onClick={() => setTool(id)}
             >
-              <Icon size={15} />
+              <Icon size={14} />
               <span className="tool-label-mini">{label}</span>
             </button>
           ))}
         </div>
 
-        {/* Conditional Row 1: Centered Color Swatches (hidden for Select & Mosaic!) */}
-        {showColorPalette && (
-          <div className="palette-centered-row">
-            {PALETTE.map((c) => (
-              <button
-                key={c}
-                className={`swatch-btn ${color === c ? "active" : ""}`}
-                style={{ backgroundColor: c }}
-                onClick={() => setColor(c)}
+        {/* Unified Row: Colors + Brush Slider + Undo / Redo / Clear in ONE smart row! (Items #7 & #8) */}
+        <div className="wb-unified-controls-row">
+          {showColorPalette && (
+            <div className="wb-swatches-inline">
+              {visiblePalette.map((c) => (
+                <button
+                  key={c}
+                  className={`swatch-btn ${color === c ? "active" : ""}`}
+                  style={{ backgroundColor: c }}
+                  onClick={() => setColor(c)}
+                />
+              ))}
+              <input
+                type="color"
+                value={color}
+                onChange={(e) => setColor(e.target.value)}
+                className="custom-color-input"
+                title="Custom Color"
               />
-            ))}
-            <input
-              type="color"
-              value={color}
-              onChange={(e) => setColor(e.target.value)}
-              className="custom-color-input"
-              title="Custom Color"
-            />
-          </div>
-        )}
+            </div>
+          )}
 
-        {/* Row 2: Centered Brush Slider + Undo / Redo / Clear */}
-        <div className="brush-and-history-centered-row">
           {showStrokeSlider && (
             <div className="brush-slider-pill">
               <span
                 className="brush-dot-preview"
                 style={{
-                  width: Math.max(4, Math.min(13, strokeWidth)),
-                  height: Math.max(4, Math.min(13, strokeWidth)),
+                  width: strokeWidth + 2,
+                  height: strokeWidth + 2,
                   background: showColorPalette ? color : "currentColor",
                 }}
               />
               <input
                 type="range"
-                min={2}
-                max={14}
-                value={strokeWidth}
+                min={1}
+                max={12}
+                step={1}
+                value={Math.max(1, Math.min(12, strokeWidth))}
                 onChange={(e) => setStrokeWidth(Number(e.target.value))}
                 title={`${strokeWidth}px`}
                 className="stroke-slider"
@@ -553,7 +589,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
               onClick={handleUndo}
               title="Ctrl+Z"
             >
-              <Undo2 size={15} />
+              <Undo2 size={14} />
             </button>
             <button
               className="btn btn-sm btn-ghost"
@@ -561,7 +597,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
               onClick={handleRedo}
               title="Ctrl+Y"
             >
-              <Redo2 size={15} />
+              <Redo2 size={14} />
             </button>
             <button
               className="btn btn-sm btn-outline"
@@ -571,13 +607,13 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
                 setBadgeSeq(1);
               }}
             >
-              <Eraser size={14} /> {t.board.clear}
+              <Eraser size={13} /> {t.board.clear}
             </button>
           </div>
         </div>
       </div>
 
-      {/* Compact Sub-bar: Equal-Width Button Groups (Item #2) */}
+      {/* Compact Sub-bar: Equal-Width Standard-Height Button Groups (Dots/Grid pills removed per Item #9!) */}
       <div className="glass-card studio-subbar">
         <div className="wb-equal-row-3">
           <button
@@ -599,32 +635,6 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
             <FolderOpen size={14} /> {t.board.importBg}
           </button>
         </div>
-
-        {!bgImgEl && (
-          <div className="bg-style-pills centered-pills">
-            {(
-              [
-                ["dots", t.board.bgDots],
-                ["grid", t.board.bgGrid],
-                ["white", t.board.bgWhite],
-                ["dark", t.board.bgDark],
-              ] as const
-            ).map(([bgKey, label]) => (
-              <button
-                key={bgKey}
-                className={`pill-btn ${boardBg === bgKey ? "active" : ""}`}
-                onClick={() => {
-                  setBoardBg(bgKey);
-                  if (bgKey === "dark" && color === "#111827") {
-                    setColor("#ffffff");
-                  }
-                }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        )}
 
         <div className="wb-equal-row-4">
           <button

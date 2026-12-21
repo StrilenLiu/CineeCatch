@@ -682,63 +682,37 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [platform.is_mobile, lang]);
 
-  // Handle "Open With CineeCatch" incoming shared files from WeChat / Files App (Item #2)
-  // Waits up to 6s for LAN or Cloud peers to reconnect on iOS resume before auto-sending!
+  // Handle "Open With CineeCatch" incoming shared files from WeChat / Files App (Items #5 & #15)
+  // Stages directly into the Temporary Staged Files Cache Box so user sees them immediately & taps "推送文件"!
   useEffect(() => {
     if (!incomingSharedFiles || incomingSharedFiles.length === 0) return;
-    const filesToSend = [...incomingSharedFiles];
+    const filesToStage = [...incomingSharedFiles];
     onClearIncomingSharedFiles?.();
 
     (async () => {
-      let expanded = filesToSend;
+      let expanded = filesToStage;
       try {
-        expanded = await expandPathsRecursive(filesToSend);
+        const res = await expandPathsRecursive(filesToStage);
+        if (res.length > 0) expanded = res;
       } catch {
-        // ignore
+        // keep original paths if expand fails
       }
       if (expanded.length === 0) return;
 
+      setPendingSharedQueue((prev) => {
+        const merged = [...prev];
+        for (const f of expanded) {
+          if (!merged.includes(f)) merged.push(f);
+        }
+        return merged;
+      });
+      refreshStatus().catch(() => {});
       onToast(
         lang === "zh"
-          ? `收到外部共享文件 (${expanded.length})，正在自动发送至目标电脑...`
-          : `Received ${expanded.length} shared file(s), auto-sending...`,
-        "info"
+          ? `已载入 ${expanded.length} 个共享文件，点击「推送文件」即可发送`
+          : `Loaded ${expanded.length} shared file(s) — tap Push Files to send`,
+        "success"
       );
-
-      // Wait up to 12 seconds (30 × 400ms) for at least one mutually checked LAN or Cloud peer to come online on iOS resume
-      let ready = false;
-      for (let attempt = 0; attempt < 30; attempt++) {
-        await refreshStatus();
-        const hasLan = peersRef.current.some(
-          (p) =>
-            selectedLanRef.current.includes(p.device_id) &&
-            p.peer_checked_me !== false
-        );
-        const hasCloud =
-          cloudStatusRef.current.connected &&
-          cloudStatusRef.current.peers.some(
-            (cp) =>
-              selectedCloudRef.current.includes(cp.device_id) &&
-              cp.peer_checked_me !== false
-          );
-        if (hasLan || hasCloud) {
-          ready = true;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 400));
-      }
-
-      if (ready) {
-        await executeSendFilePaths(expanded);
-      } else {
-        setPendingSharedQueue((prev) => [...prev, ...expanded]);
-        onToast(
-          lang === "zh"
-            ? "目标设备尚未上线，共享文件已暂存，设备连上后点击「立即发送」即可"
-            : "No online peer yet; shared file queued — tap Send Now once connected",
-          "info"
-        );
-      }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [incomingSharedFiles]);
@@ -1224,10 +1198,21 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     }
   };
 
+  const stageFilesIntoCache = (files: string[]) => {
+    if (files.length === 0) return;
+    setPendingSharedQueue((prev) => {
+      const next = [...prev];
+      for (const f of files) {
+        if (!next.includes(f)) next.push(f);
+      }
+      return next;
+    });
+  };
+
   const handleDesktopPickAndSendFiles = async () => {
     const files = await pickFilesForTransfer();
     if (files.length === 0) return;
-    await executeSendFilePaths(files);
+    stageFilesIntoCache(files);
   };
 
   const handleMobileFilesChosen = async (
@@ -1236,13 +1221,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     const fileList = e.target.files;
     if (!fileList || fileList.length === 0) return;
     try {
-      setSending(true);
       const stagedPaths = await stageBrowserFilesToTemp(fileList);
       e.target.value = "";
-      await executeSendFilePaths(stagedPaths);
+      stageFilesIntoCache(stagedPaths);
     } catch (err) {
       e.target.value = "";
-      setSending(false);
       onToast(String(err), "error");
     }
   };
@@ -1750,39 +1733,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           )}
         </div>
 
-        {/* Pending Incoming Shared Files Banner (if WeChat share arrived while offline) */}
-        {pendingSharedQueue.length > 0 && (
-          <div className="glass-card retry-banner" style={{ marginBottom: 8 }}>
-            <div className="retry-info">
-              <FileUp size={15} className="accent-icon" />
-              <span>
-                {lang === "zh"
-                  ? `待发送外部共享文件 (${pendingSharedQueue.length} 个)`
-                  : `Queued shared files (${pendingSharedQueue.length})`}
-              </span>
-            </div>
-            <div className="action-btn-group">
-              <button
-                className="btn btn-sm btn-primary"
-                disabled={sending}
-                onClick={async () => {
-                  const files = [...pendingSharedQueue];
-                  setPendingSharedQueue([]);
-                  await executeSendFilePaths(files);
-                }}
-              >
-                <Send size={13} /> {t.sync.sendNow}
-              </button>
-              <button
-                className="btn btn-sm btn-ghost"
-                onClick={() => setPendingSharedQueue([])}
-              >
-                <X size={14} />
-              </button>
-            </div>
-          </div>
-        )}
-
         {/* Target Destination Folder Tags Box (Item #3) */}
         <div
           className="target-dir-tags-box"
@@ -1895,7 +1845,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   try {
                     const photos = await pickPhotosNative();
                     if (photos.length > 0) {
-                      await executeSendFilePaths(photos);
+                      stageFilesIntoCache(photos);
                     }
                   } catch {
                     photoInputRef.current?.click();
@@ -1920,7 +1870,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   try {
                     const files = await pickFilesForTransfer();
                     if (files.length > 0) {
-                      await executeSendFilePaths(files);
+                      stageFilesIntoCache(files);
                     }
                   } catch {
                     fileInputRef.current?.click();
@@ -1945,11 +1895,65 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <span>
                 {dropHover?.kind === "send-files"
                   ? t.sync.dropSendHint
-                  : t.sync.sendFileTitle}
+                  : lang === "zh"
+                  ? "选择文件"
+                  : "Select Files"}
               </span>
             </button>
           )}
         </div>
+
+        {/* Temporary Staged Files Cache Box (Items #14 & #15: appears after picking files or WeChat share!) */}
+        {pendingSharedQueue.length > 0 && (
+          <div className="staged-files-cache-box">
+            <div className="staged-files-header">
+              <span className="staged-files-title">
+                <FileUp size={14} className="accent-icon" />{" "}
+                {lang === "zh"
+                  ? `待推送文件缓存 (${pendingSharedQueue.length} 项)`
+                  : `Staged Files (${pendingSharedQueue.length})`}
+              </span>
+            </div>
+            <div className="file-chips-wrap">
+              {pendingSharedQueue.map((fp, idx) => (
+                <span key={`${fp}-${idx}`} className="file-chip-item" title={fp}>
+                  <FileText size={12} /> {baseName(fp)}
+                  <span
+                    className="dir-tag-del"
+                    style={{ marginLeft: 4 }}
+                    onClick={() =>
+                      setPendingSharedQueue((prev) =>
+                        prev.filter((_, i) => i !== idx)
+                      )
+                    }
+                  >
+                    ×
+                  </span>
+                </span>
+              ))}
+            </div>
+            <div className="staged-files-actions">
+              <button
+                className="btn btn-primary"
+                disabled={sending}
+                onClick={async () => {
+                  const files = [...pendingSharedQueue];
+                  await executeSendFilePaths(files);
+                  setPendingSharedQueue([]);
+                }}
+              >
+                <Send size={14} /> {lang === "zh" ? "推送文件" : "Push Files"}
+              </button>
+              <button
+                className="btn btn-outline"
+                disabled={sending}
+                onClick={() => setPendingSharedQueue([])}
+              >
+                <Trash2 size={14} /> {lang === "zh" ? "移除文件" : "Remove Files"}
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Staged Image Bar (from Capture / Whiteboard handoff) */}
         {stagedImage && (

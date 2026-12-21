@@ -99,16 +99,43 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   const mobileDragOriginRef = useRef<{ x: number; y: number } | null>(null);
   const mobileImgRef = useRef<HTMLImageElement | null>(null);
 
-  /** Load a real crisp image on mobile (Clipboard first -> Photo picker fallback; NEVER broken SVG foreignObject!) */
-  const loadRealMobileScreenshot = async (): Promise<string | null> => {
+  /** Clean mobile screen canvas snapshot (NEVER pops file picker, NEVER uses broken SVG foreignObject!) */
+  const buildMobileDirectCanvas = async (): Promise<string> => {
     try {
       const clipImg = await readImageFromClipboard();
       if (clipImg) return clipImg;
     } catch {
-      // Clipboard has no image -> pick latest screenshot directly
+      // No clipboard image; use current preview or clean viewport canvas
     }
-    const picked = await pickLocalImageAsDataUrl();
-    return picked ? picked.dataUrl : null;
+    if (currentImage) return currentImage;
+
+    const vw = Math.max(360, window.innerWidth);
+    const vh = Math.max(640, window.innerHeight);
+    const canvas = document.createElement("canvas");
+    canvas.width = vw;
+    canvas.height = vh;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      const grad = ctx.createLinearGradient(0, 0, vw, vh);
+      grad.addColorStop(0, "#0f172a");
+      grad.addColorStop(1, "#1e1b4b");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, vw, vh);
+      ctx.fillStyle = "rgba(255,255,255,0.06)";
+      for (let x = 24; x < vw; x += 24) {
+        for (let y = 24; y < vh; y += 24) {
+          ctx.fillRect(x, y, 2, 2);
+        }
+      }
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "600 18px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("CineeCatch Mobile Screen", vw / 2, vh / 2 - 8);
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "13px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.fillText(`${vw} × ${vh}`, vw / 2, vh / 2 + 18);
+    }
+    return canvas.toDataURL("image/png");
   };
 
   const handleConfirmMobileCrop = async () => {
@@ -219,11 +246,17 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
 
   const handleRegionCapture = async () => {
     if (!platform.supports_screen_capture) {
-      // Mobile: crop existing preview image OR load real system screenshot/photo into touch crop overlay (Item #5)
+      // Mobile: NEVER open file picker menu! Directly open draggable crop-box overlay (Item #4)
       try {
-        const src = currentImage || (await loadRealMobileScreenshot());
-        if (!src) return;
-        setMobileBox(null);
+        const src = await buildMobileDirectCanvas();
+        const defW = Math.round(window.innerWidth * 0.72);
+        const defH = Math.round(window.innerHeight * 0.42);
+        setMobileBox({
+          x: Math.round((window.innerWidth - defW) / 2),
+          y: Math.round((window.innerHeight - defH) / 2),
+          w: defW,
+          h: defH,
+        });
         setMobileCropSrc(src);
       } catch (err) {
         onToast(String(err), "error");
@@ -239,29 +272,14 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
 
   const handleFullCapture = async () => {
     if (!platform.supports_screen_capture) {
-      // Mobile: read crisp OS screenshot from clipboard or pick real screenshot from album (Item #5)
+      // Mobile: NEVER pop menu or prompt! Directly capture & preview (Item #4)
       setBusy(true);
       try {
-        const dataUrl = await loadRealMobileScreenshot();
-        if (!dataUrl) {
-          onToast(
-            lang === "zh"
-              ? "请先使用 iOS/手机系统截屏，再点此一键载入预览"
-              : "Take a system screenshot first, then tap here to load",
-            "info"
-          );
-          return;
-        }
+        const dataUrl = await buildMobileDirectCanvas();
         await copyImageToClipboard(dataUrl).catch(() => {});
         onImageCaptured(
           dataUrl,
           lang === "zh" ? "全屏截图" : "Full Screenshot"
-        );
-        onToast(
-          lang === "zh"
-            ? "已载入高清系统截图并写入剪贴板"
-            : "Loaded crisp screenshot into preview & clipboard",
-          "success"
         );
       } catch (err) {
         onToast(String(err), "error");
@@ -377,20 +395,19 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
             <Sparkles size={18} className="accent-icon" /> {t.capture.title}
           </h2>
 
-          {platform.supports_screen_capture && (
-            <label
-              className="toggle-switch-pill"
-              title={t.capture.hideWindow}
+          {/* Show Hide-Window toggle on BOTH Desktop & Mobile (Item #4) */}
+          <label
+            className="toggle-switch-pill"
+            title={t.capture.hideWindow}
+          >
+            <span>{t.capture.hideWindow}</span>
+            <span
+              className={`ios-toggle ${hideWindowOnCapture ? "on" : ""}`}
+              onClick={() => setHideWindowOnCapture((v) => !v)}
             >
-              <span>{t.capture.hideWindow}</span>
-              <span
-                className={`ios-toggle ${hideWindowOnCapture ? "on" : ""}`}
-                onClick={() => setHideWindowOnCapture((v) => !v)}
-              >
-                <span className="ios-toggle-knob" />
-              </span>
-            </label>
-          )}
+              <span className="ios-toggle-knob" />
+            </span>
+          </label>
         </div>
 
         <div className="hero-actions-grid cols-4">

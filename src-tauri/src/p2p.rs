@@ -2058,6 +2058,36 @@ async fn send_clipboard_to_peer_inner(
     Ok(())
 }
 
+/// Normalize local paths & `file://` URIs (including percent-encoded iOS/macOS paths)
+pub fn normalize_local_file_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let decoded = urlencoding::decode(rest)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| rest.to_string());
+        #[cfg(target_os = "windows")]
+        let clean = decoded.trim_start_matches('/').to_string();
+        #[cfg(not(target_os = "windows"))]
+        let clean = if decoded.starts_with('/') {
+            decoded
+        } else {
+            format!("/{}", decoded)
+        };
+        return PathBuf::from(clean);
+    }
+    let direct = PathBuf::from(trimmed);
+    if direct.exists() {
+        return direct;
+    }
+    if let Ok(decoded) = urlencoding::decode(trimmed) {
+        let dec_path = PathBuf::from(decoded.as_ref());
+        if dec_path.exists() {
+            return dec_path;
+        }
+    }
+    direct
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn send_file_to_peer_inner(
     p2p: &Arc<P2pState>,
@@ -2070,7 +2100,7 @@ pub async fn send_file_to_peer_inner(
     batch_id: Option<String>,
     target_dir: Option<String>,
 ) -> Result<(), String> {
-    let path = PathBuf::from(file_path);
+    let path = normalize_local_file_path(file_path);
     let raw_bytes = tokio::fs::read(&path)
         .await
         .map_err(|e| format!("无法读取待发送文件: {}", e))?;
@@ -2394,7 +2424,8 @@ pub fn expand_paths_recursive(paths: Vec<String>) -> Vec<String> {
     }
     let mut result = Vec::new();
     for raw in paths {
-        walk(Path::new(&raw), &mut result);
+        let p = normalize_local_file_path(&raw);
+        walk(&p, &mut result);
     }
     result
 }

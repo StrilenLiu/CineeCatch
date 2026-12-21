@@ -116,10 +116,10 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.14.0"
+  // Keep OS window title strictly "CineeCatch v0.15.0"
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.14.0";
+      document.title = "CineeCatch v0.15.0";
     }
   }, [isCaptureOverlay, lang]);
 
@@ -539,7 +539,16 @@ export const App: React.FC = () => {
           />
         )}
 
-        {activeTab === "whiteboard" && (
+        {/* Keep Whiteboard mounted across tab switches so drawings & undo stack are NEVER lost! (Item #1) */}
+        <div
+          style={{
+            display: activeTab === "whiteboard" ? "flex" : "none",
+            flexDirection: "column",
+            flex: 1,
+            minHeight: 0,
+            width: "100%",
+          }}
+        >
           <WhiteboardStudioView
             lang={lang}
             defaultBoardBg={appSettings.default_board_bg || "dots"}
@@ -558,7 +567,7 @@ export const App: React.FC = () => {
             }}
             onToast={showToast}
           />
-        )}
+        </div>
 
         {activeTab === "ocr" && (
           <OcrView

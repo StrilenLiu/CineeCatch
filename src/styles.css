@@ -3304,7 +3304,11 @@ textarea:focus,
   border: 1px solid rgba(255, 255, 255, 0.16);
 }
 
-/* ===== v0.14.0 Flowing Blue-Purple Thin Line Border (100% WebView2 + macOS WKWebView Compatible), Drop Highlight & Native-Free Select ===== */
+/* ===== v0.15.0 Bright Thin Flowing Gradient Border (1.25px), 34px Standard Button Height & Single-Row Compact Mobile ===== */
+:root {
+  --std-btn-h: 34px;
+}
+
 @keyframes peerThinLineFlow {
   0% {
     background-position: 0% 50%;
@@ -3314,24 +3318,206 @@ textarea:focus,
   }
 }
 
+/* Items #3 & #17: Ultra-crisp 1.25px BRIGHT blue-purple-cyan flowing thin border (works on iOS Safari, macOS WKWebView & Windows WebView2!) */
 .peer-item.mutual-flowing {
   position: relative;
-  border: 1.5px solid transparent !important;
-  background-clip: padding-box, border-box !important;
-  background-origin: padding-box, border-box !important;
-  background-image:
-    linear-gradient(var(--bg-card), var(--bg-card)),
-    linear-gradient(
-      90deg,
-      #4f8cff 0%,
-      #7c5cff 25%,
-      #c084fc 50%,
-      #38bdf8 75%,
-      #4f8cff 100%
-    ) !important;
-  background-size: 100% 100%, 300% 100% !important;
-  animation: peerThinLineFlow 5s linear infinite;
-  box-shadow: 0 2px 10px rgba(124, 92, 255, 0.16);
+  border: 1.25px solid transparent !important;
+  background: rgba(79, 140, 255, 0.08) !important;
+  box-shadow: 0 0 10px rgba(96, 165, 250, 0.18);
+  isolation: isolate;
+}
+
+.peer-item.mutual-flowing::before {
+  content: "";
+  position: absolute;
+  inset: -1.25px;
+  border-radius: inherit;
+  padding: 1.25px;
+  background: linear-gradient(
+    90deg,
+    #38bdf8 0%,
+    #60a5fa 20%,
+    #818cf8 40%,
+    #c084fc 60%,
+    #f0abfc 78%,
+    #38bdf8 100%
+  );
+  background-size: 300% 100%;
+  animation: peerThinLineFlow 4.2s linear infinite;
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* Items #10, #11, #12, #13: Unified 34px Standard Button Height across Capture, Whiteboard, OCR & AirSync */
+.hero-actions-grid.cols-4 .btn,
+.preview-actions-centered .btn,
+.wb-equal-row-3 .btn,
+.wb-equal-row-4 .btn,
+.ocr-action-bar-btn,
+.ocr-result-btn-row .btn,
+.ocr-pane-header .action-btn-group .btn,
+.btn-header-refresh,
+.sync-wide-std-btn,
+.mobile-direct-send-3col .btn,
+.staged-files-actions .btn {
+  height: var(--std-btn-h) !important;
+  min-height: var(--std-btn-h) !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  line-height: 1;
+}
+
+/* Item #10: Capture Preview 5 buttons compact & single-row even on mobile! */
+.preview-actions-centered {
+  display: grid !important;
+  grid-template-columns: repeat(5, minmax(0, auto));
+  justify-content: center;
+  gap: 3px !important;
+  width: 100%;
+}
+
+.preview-actions-centered .btn {
+  padding-left: 8px !important;
+  padding-right: 8px !important;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* Item #11: Whiteboard 4 buttons always single-row compact even on mobile! */
+.wb-equal-row-4 {
+  grid-template-columns: repeat(4, minmax(0, 140px)) !important;
+}
+
+/* Item #12: OCR 4 result buttons ultra-compact single-row */
+.ocr-result-btn-row {
+  grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+}
+
+/* Item #6: Whiteboard 10 tools in ONE single row on both Desktop & Mobile! */
+.wb-tools-10col {
+  display: grid !important;
+  grid-template-columns: repeat(10, minmax(0, 1fr));
+  width: 100%;
+  gap: 2px !important;
+}
+
+.wb-tools-10col .tool-icon-btn {
+  min-width: 0;
+  padding: 5px 2px !important;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wb-tools-10col .tool-label-mini {
+  font-size: 10px;
+  line-height: 1.1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* Item #7: Unified Color Swatches + Brush Slider + Undo/Redo/Clear on ONE smart row */
+.wb-unified-controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.wb-swatches-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+
+.wb-unified-controls-row .swatch-btn {
+  width: 18px;
+  height: 18px;
+  min-width: 18px;
+}
+
+.wb-unified-controls-row .custom-color-input {
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+}
+
+.wb-unified-controls-row .stroke-slider {
+  width: 78px;
+}
+
+/* Items #14 & #15: Staged Files Temporary Cache Box */
+.staged-files-cache-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(79, 140, 255, 0.08);
+  border: 1px dashed rgba(96, 165, 250, 0.55);
+}
+
+.staged-files-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.staged-files-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.staged-files-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.staged-files-actions .btn {
+  width: 100%;
+  justify-content: center;
+}
+
+@media (max-width: 600px) {
+  .preview-actions-centered {
+    grid-template-columns: repeat(5, minmax(0, 1fr)) !important;
+  }
+  .preview-actions-centered .btn {
+    padding-left: 3px !important;
+    padding-right: 3px !important;
+    font-size: 10.5px !important;
+    gap: 2px !important;
+  }
+  .wb-equal-row-4 .btn,
+  .ocr-result-btn-row .btn {
+    padding-left: 3px !important;
+    padding-right: 3px !important;
+    font-size: 11px !important;
+    gap: 2px !important;
+  }
+  .wb-tools-10col .tool-label-mini {
+    font-size: 9px;
+  }
+  .wb-unified-controls-row .swatch-btn {
+    width: 15px;
+    height: 15px;
+    min-width: 15px;
+  }
+  .wb-unified-controls-row .stroke-slider {
+    width: 54px;
+  }
 }
 
 /* Item #3: Strong unmistakable border highlight when dragging files into expanded peer drop zone! */
