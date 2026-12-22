@@ -260,7 +260,7 @@ jobs:
 
   # 3. Mobile Build: Unsigned iOS (.ipa) with Vector SVG Icon & Upload to Release
   build-ios:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
