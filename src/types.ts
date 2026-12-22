@@ -21,6 +21,7 @@ export interface AppSettings {
   board_export_pure_bg?: boolean;
   language: LangCode;
   theme: ThemeMode;
+  ui_mode?: "standard" | "compact";
   saved_room_passphrase: string;
   relay_endpoint: string;
   device_name?: string;

@@ -35,7 +35,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.15.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.16.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>无边界无限缩放/平移专业白板（含切换保活）</strong>：白板升级为全区域自适应无边界无限画布，左键专注绘画，中键拖动平移，滚轮或左+中键同时拖拽平滑缩放，右键（手机端长按）呼出含 150% / 200% / 50% / 100% 还原的完整菜单；手机端支持双指捏合缩放与平移；切换页签绝不清空画作；桌面 10 工具紧凑居中、宽窗自动恢复完整 12 色、手机端滑杆与回退/重做/清涂鸦合并同排。
+                  </li>
+                  <li>
+                    <strong>多文件双进度条、严格单调进度防回跳 & 零丢文件保障</strong>：多文件传输实时显示「单文件进度 + 总进度」双进度条；后端与前端双重锁定单调进度彻底根治跳回 0% 问题；内置单文件自动退避重试与防限流节拍，解决 iOS 相册多图传 Windows 漏图问题。
+                  </li>
+                  <li>
+                    <strong>Windows & macOS 原生系统级单/多文件拖出</strong>：底层直接接入 Windows Shell <code>SHDoDragDrop</code> 与 macOS AppKit <code>NSDraggingSession</code>，收发记录中单文件或多文件均可直接拖出至桌面、资源管理器或访达。
+                  </li>
+                  <li>
+                    <strong>iOS 微信「用其他应用打开」彻底生效 & 双屏跨屏区域截图</strong>：将 iOS <code>LSSupportsOpeningDocumentsInPlace</code> 修正为 <code>false</code> 并加入前台轮询，微信分享文件直接拷贝入沙盒 Inbox 并自动跳转快传区缓存框待推送；双屏模式下区域截图支持在双屏任意空间及跨屏画框；修复「截图时隐藏窗口」开关不持久化与 Windows 选目录「桌面没有供标记使用的对象」报错。
+                  </li>
+                  <li>
+                    <strong>全新「标准模式 / 简洁模式」开关、胶囊小按钮与秒级命名</strong>：设置窗新增简洁模式隐藏冗余提示与按钮（移至悬停气球与弹窗提示）；导出文件命名统一精确到秒（如 <code>CineeCatch Capture 2026-12-22 134123.png</code>）；修复安装包/标题栏版本号与 1px 流动细边框细节；小按钮全面升级胶囊风格。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.15.0</h4>
                 <ul>
                   <li>
                     <strong>根治 iOS 传文件 <code>os error 2</code> 报错</strong>：后端统一规范解码 <code>file://</code> URI 路径，移动端选取文件后立即通过安全域暂存至应用自有缓存目录，彻底消除找不到路径报错。
@@ -287,7 +308,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.15.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.16.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Borderless Infinite Pan/Zoom Whiteboard & Guaranteed Tab Persistence</strong>: Full-area responsive infinite canvas with left-click draw, middle-drag pan, wheel or left+middle smooth zoom, right-click / mobile long-press zoom presets (150% / 200% / 50% / Reset 100%), and mobile 2-finger pinch-zoom & pan; drawings never clear across tab switches.
+                  </li>
+                  <li>
+                    <strong>Dual Progress Bars, Monotonic Progress & Zero-Drop Multi-Photo Transfers</strong>: Added Current File + Overall Batch dual progress bars, strict monotonic progress guards (never jumps back to 0%), and automatic per-file retry + pacing for rock-solid iOS-to-Windows multi-photo batches.
+                  </li>
+                  <li>
+                    <strong>Native OS Single/Multi-File Drag-Out (Windows & macOS)</strong>: Powered directly by Windows Shell <code>SHDoDragDrop</code> and macOS AppKit <code>NSDraggingSession</code> so single or multi-file history records drag directly out to Desktop, Explorer, or Finder.
+                  </li>
+                  <li>
+                    <strong>Fixed iOS WeChat "Open With CineeCatch", Dual-Screen Region Capture & Settings Polish</strong>: Set <code>LSSupportsOpeningDocumentsInPlace=false</code> + foreground inbox polling so WeChat files reliably land in the AirSync staged cache box; enabled cross-monitor region capture; persisted "Hide window on capture"; fixed Windows virtual Desktop folder picker error; added Compact UI Mode, capsule pill buttons, and second-precision filenames.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.15.0</h4>
                 <ul>
                   <li>
                     <strong>Fixed iOS File Transfer <code>os error 2</code></strong>: Normalized <code>file://</code> URIs in Rust and immediately staged mobile picked files into app-owned cache storage.

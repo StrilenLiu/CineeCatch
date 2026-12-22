@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
   Circle,
@@ -11,6 +11,7 @@ import {
   Grid,
   Hash,
   Highlighter,
+  Maximize2,
   Minus,
   MousePointer,
   Pencil,
@@ -21,6 +22,8 @@ import {
   Square,
   Type,
   Undo2,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import type {
   AnnotationShape,
@@ -47,6 +50,7 @@ import { getText } from "../i18n";
 
 interface WhiteboardStudioViewProps {
   lang: LangCode;
+  isVisible?: boolean;
   defaultBoardBg: BoardBackground;
   exportPureBg?: boolean;
   baseImage: string | null;
@@ -57,7 +61,7 @@ interface WhiteboardStudioViewProps {
   onToast: (msg: string, kind?: "success" | "error" | "info") => void;
 }
 
-// Desktop 12-color palette with smart progressive trimming (Items #7)
+// Desktop 12-color palette with smart progressive trimming (Item #11)
 // Trimmable bridge colors in exact user priority order:
 // 1. #f59e0b (orange-yellow), 2. #10b981 (green-cyan), 3. #6366f1 (blue-purple)
 const DESKTOP_PALETTE = [
@@ -75,7 +79,7 @@ const DESKTOP_PALETTE = [
   "#ffffff", // white
 ];
 
-// Mobile compact 9-color palette: Red, Orange, Yellow, Green, Cyan, Blue, Purple, Black, White (Item #7)
+// Mobile compact 9-color palette
 const MOBILE_PALETTE = [
   "#ef4444",
   "#f97316",
@@ -88,8 +92,83 @@ const MOBILE_PALETTE = [
   "#ffffff",
 ];
 
+const MIN_ZOOM = 0.25;
+const MAX_ZOOM = 5.0;
+
+function drawInfiniteBackground(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  bg: BoardBackground,
+  panX: number,
+  panY: number,
+  zoom: number
+) {
+  ctx.save();
+  if (bg === "dark") {
+    ctx.fillStyle = "#131722";
+    ctx.fillRect(0, 0, width, height);
+    const step = 28 * zoom;
+    if (step >= 6) {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
+      ctx.lineWidth = 1;
+      const startX = ((panX % step) + step) % step;
+      const startY = ((panY % step) + step) % step;
+      ctx.beginPath();
+      for (let x = startX; x < width; x += step) {
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, height);
+      }
+      for (let y = startY; y < height; y += step) {
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+      }
+      ctx.stroke();
+    }
+  } else {
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, width, height);
+    if (bg === "grid") {
+      const step = 28 * zoom;
+      if (step >= 6) {
+        ctx.strokeStyle = "#eef1f6";
+        ctx.lineWidth = 1;
+        const startX = ((panX % step) + step) % step;
+        const startY = ((panY % step) + step) % step;
+        ctx.beginPath();
+        for (let x = startX; x < width; x += step) {
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, height);
+        }
+        for (let y = startY; y < height; y += step) {
+          ctx.moveTo(0, y);
+          ctx.lineTo(width, y);
+        }
+        ctx.stroke();
+      }
+    } else if (bg === "dots") {
+      const step = 24 * zoom;
+      if (step >= 8) {
+        ctx.fillStyle = "#cbd5e1";
+        const r = Math.max(0.9, Math.min(2.2, 1.3 * Math.sqrt(zoom)));
+        const startX = ((panX % step) + step) % step;
+        const startY = ((panY % step) + step) % step;
+        for (let x = startX; x < width; x += step) {
+          for (let y = startY; y < height; y += step) {
+            ctx.beginPath();
+            ctx.arc(x, y, r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+    }
+  }
+  ctx.restore();
+}
+
 export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   lang,
+  isVisible = true,
   defaultBoardBg,
   exportPureBg = false,
   baseImage,
@@ -104,17 +183,103 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     null
   );
   const toolbarBoxRef = useRef<HTMLDivElement | null>(null);
-  const [toolbarWidth, setToolbarWidth] = useState(900);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  const [toolbarWidth, setToolbarWidth] = useState(960);
+  const [viewportSize, setViewportSize] = useState({ width: 1000, height: 640 });
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
+
+  const [tool, setTool] = useState<DrawTool>("pen");
+  const [color, setColor] = useState("#ef4444");
+  const [strokeWidth, setStrokeWidth] = useState(4);
+  const [boardBg, setBoardBg] = useState<BoardBackground>(
+    defaultBoardBg || "dots"
+  );
+
+  const [bgImgEl, setBgImgEl] = useState<HTMLImageElement | null>(null);
+  const lastLoadedBaseImageRef = useRef<string | null>(null);
+
+  const [shapes, setShapes] = useState<AnnotationShape[]>([]);
+  const [redoStack, setRedoStack] = useState<AnnotationShape[][]>([]);
+  const [undoStack, setUndoStack] = useState<AnnotationShape[][]>([]);
+
+  const [draftShape, setDraftShape] = useState<AnnotationShape | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [dragMoveLast, setDragMoveLast] = useState<Point | null>(null);
+  const [badgeSeq, setBadgeSeq] = useState(1);
+  const [redrawTick, setRedrawTick] = useState(0);
+
+  const [textEditor, setTextEditor] = useState<{
+    canvasPt: Point;
+    cssPt: Point;
+    value: string;
+  } | null>(null);
+
+  // Refs for smooth pan/zoom & multi-touch gestures
+  const zoomRef = useRef(zoom);
+  const panRef = useRef(pan);
+  zoomRef.current = zoom;
+  panRef.current = pan;
+
+  const panModeRef = useRef<"none" | "pan" | "chord-zoom">("none");
+  const lastMouseClientRef = useRef<Point>({ x: 0, y: 0 });
+  const chordAnchorWorldRef = useRef<Point>({ x: 0, y: 0 });
+  const chordAnchorLocalRef = useRef<Point>({ x: 0, y: 0 });
+
+  // Touch multi-pointer tracking (pinch zoom + 2-finger pan + 1-finger long-press)
+  const activeTouchesRef = useRef<Map<number, Point>>(new Map());
+  const pinchPrevRef = useRef<{ dist: number; midX: number; midY: number } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressStartRef = useRef<Point | null>(null);
+
+  const clearLongPress = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressStartRef.current = null;
+  }, []);
+
+  // Measure toolbar & borderless full-area stage (ignore 0x0 when hidden so tab switch NEVER resets!)
   useEffect(() => {
-    const el = toolbarBoxRef.current;
-    if (!el) return;
-    const update = () => setToolbarWidth(el.clientWidth || window.innerWidth);
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
+    const tb = toolbarBoxRef.current;
+    const st = stageRef.current;
+    const updateSizes = () => {
+      if (tb && tb.clientWidth > 0) {
+        setToolbarWidth(tb.clientWidth);
+      }
+      if (st && st.clientWidth > 20 && st.clientHeight > 20) {
+        setViewportSize((prev) =>
+          prev.width === st.clientWidth && prev.height === st.clientHeight
+            ? prev
+            : { width: st.clientWidth, height: st.clientHeight }
+        );
+      }
+    };
+    updateSizes();
+    const ro = new ResizeObserver(updateSizes);
+    if (tb) ro.observe(tb);
+    if (st) ro.observe(st);
     return () => ro.disconnect();
   }, []);
+
+  // Force crisp redraw & re-measure whenever returning to Whiteboard tab (prevents WebKit/GPU canvas eviction!)
+  useEffect(() => {
+    if (!isVisible) return;
+    const raf = window.requestAnimationFrame(() => {
+      const tb = toolbarBoxRef.current;
+      const st = stageRef.current;
+      if (tb && tb.clientWidth > 0) setToolbarWidth(tb.clientWidth);
+      if (st && st.clientWidth > 20 && st.clientHeight > 20) {
+        setViewportSize({ width: st.clientWidth, height: st.clientHeight });
+      }
+      setRedrawTick((n) => n + 1);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [isVisible]);
 
   useEffect(() => {
     if (!boardCtxMenu) return;
@@ -126,32 +291,6 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
       window.removeEventListener("scroll", close, true);
     };
   }, [boardCtxMenu]);
-  const [tool, setTool] = useState<DrawTool>("pen");
-  const [color, setColor] = useState("#ef4444");
-  const [strokeWidth, setStrokeWidth] = useState(4);
-  const [boardBg, setBoardBg] = useState<BoardBackground>(
-    defaultBoardBg || "dots"
-  );
-
-  const [canvasSize, setCanvasSize] = useState({ width: 1280, height: 780 });
-  const [bgImgEl, setBgImgEl] = useState<HTMLImageElement | null>(null);
-
-  const [shapes, setShapes] = useState<AnnotationShape[]>([]);
-  const [redoStack, setRedoStack] = useState<AnnotationShape[][]>([]);
-  const [undoStack, setUndoStack] = useState<AnnotationShape[][]>([]);
-
-  const [draftShape, setDraftShape] = useState<AnnotationShape | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [dragMoveLast, setDragMoveLast] = useState<Point | null>(null);
-  const [badgeSeq, setBadgeSeq] = useState(1);
-
-  const [textEditor, setTextEditor] = useState<{
-    canvasPt: Point;
-    cssPt: Point;
-    value: string;
-  } | null>(null);
-
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   // Sync default board background when changed in Settings if no custom image loaded
   useEffect(() => {
@@ -160,28 +299,68 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     }
   }, [defaultBoardBg, baseImage]);
 
+  // Only reset drawings when baseImage genuinely changes to a NEW image (NEVER on tab switch!)
   useEffect(() => {
+    if (baseImage === lastLoadedBaseImageRef.current) return;
+    lastLoadedBaseImageRef.current = baseImage;
+
     if (!baseImage) {
       setBgImgEl(null);
-      setCanvasSize({ width: 1280, height: 780 });
       return;
     }
     const img = new Image();
     img.onload = () => {
       setBgImgEl(img);
-      setCanvasSize({
-        width: Math.max(320, img.naturalWidth),
-        height: Math.max(240, img.naturalHeight),
-      });
       setShapes([]);
       setUndoStack([]);
       setRedoStack([]);
       setBadgeSeq(1);
+      // Fit image nicely centered in viewport
+      const st = stageRef.current;
+      const vw = st?.clientWidth || viewportSize.width || 1000;
+      const vh = st?.clientHeight || viewportSize.height || 640;
+      const fitScale = Math.min(
+        1,
+        (vw - 24) / Math.max(1, img.naturalWidth),
+        (vh - 24) / Math.max(1, img.naturalHeight)
+      );
+      const nextZoom = Math.max(MIN_ZOOM, Math.min(1, fitScale));
+      setZoom(nextZoom);
+      setPan({
+        x: Math.round((vw - img.naturalWidth * nextZoom) / 2),
+        y: Math.round((vh - img.naturalHeight * nextZoom) / 2),
+      });
     };
     img.src = baseImage;
-  }, [baseImage]);
+  }, [baseImage, viewportSize.height, viewportSize.width]);
+
+  const pushHistory = useCallback(
+    (nextShapes: AnnotationShape[]) => {
+      setUndoStack((prev) => [...prev.slice(-39), shapes]);
+      setRedoStack([]);
+      setShapes(nextShapes);
+    },
+    [shapes]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (undoStack.length === 0) return;
+    const prev = undoStack[undoStack.length - 1];
+    setRedoStack((r) => [...r, shapes]);
+    setUndoStack((u) => u.slice(0, -1));
+    setShapes(prev);
+  }, [shapes, undoStack]);
+
+  const handleRedo = useCallback(() => {
+    if (redoStack.length === 0) return;
+    const next = redoStack[redoStack.length - 1];
+    setUndoStack((u) => [...u, shapes]);
+    setRedoStack((r) => r.slice(0, -1));
+    setShapes(next);
+  }, [redoStack, shapes]);
 
   useEffect(() => {
+    if (!isVisible) return;
     const handler = (e: KeyboardEvent) => {
       if (textEditor) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
@@ -198,21 +377,35 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  });
+  }, [handleRedo, handleUndo, isVisible, pushHistory, selectedId, shapes, textEditor]);
 
+  // Main infinite-canvas render loop
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.width = canvasSize.width;
-    canvas.height = canvasSize.height;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(100, viewportSize.width);
+    const h = Math.max(100, viewportSize.height);
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // 1. Infinite tiled background
+    drawInfiniteBackground(ctx, w, h, boardBg, pan.x, pan.y, zoom);
+
+    // 2. World-space transform
+    ctx.save();
+    ctx.translate(pan.x, pan.y);
+    ctx.scale(zoom, zoom);
+
     if (bgImgEl) {
-      ctx.clearRect(0, 0, canvasSize.width, canvasSize.height);
-      ctx.drawImage(bgImgEl, 0, 0, canvasSize.width, canvasSize.height);
-    } else {
-      drawBoardBackground(ctx, canvasSize.width, canvasSize.height, boardBg);
+      ctx.drawImage(bgImgEl, 0, 0, bgImgEl.naturalWidth, bgImgEl.naturalHeight);
     }
 
     for (const s of shapes) {
@@ -221,48 +414,156 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     if (draftShape) {
       drawSingleShape(ctx, draftShape, false);
     }
-  }, [canvasSize, bgImgEl, boardBg, shapes, draftShape, selectedId]);
+    ctx.restore();
+    ctx.restore();
+  }, [viewportSize, pan, zoom, bgImgEl, boardBg, shapes, draftShape, selectedId, redrawTick]);
 
-  const pushHistory = (nextShapes: AnnotationShape[]) => {
-    setUndoStack((prev) => [...prev.slice(-39), shapes]);
-    setRedoStack([]);
-    setShapes(nextShapes);
+  const clientToLocal = (clientX: number, clientY: number): Point => {
+    const rect = canvasRef.current!.getBoundingClientRect();
+    return { x: clientX - rect.left, y: clientY - rect.top };
   };
 
-  const handleUndo = () => {
-    if (undoStack.length === 0) return;
-    const prev = undoStack[undoStack.length - 1];
-    setRedoStack((r) => [...r, shapes]);
-    setUndoStack((u) => u.slice(0, -1));
-    setShapes(prev);
-  };
-
-  const handleRedo = () => {
-    if (redoStack.length === 0) return;
-    const next = redoStack[redoStack.length - 1];
-    setUndoStack((u) => [...u, shapes]);
-    setRedoStack((r) => r.slice(0, -1));
-    setShapes(next);
-  };
-
-  const toCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>): Point => {
-    const canvas = canvasRef.current!;
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
+  const clientToWorld = (clientX: number, clientY: number): Point => {
+    const local = clientToLocal(clientX, clientY);
     return {
-      x: (e.clientX - rect.left) * scaleX,
-      y: (e.clientY - rect.top) * scaleY,
+      x: (local.x - panRef.current.x) / zoomRef.current,
+      y: (local.y - panRef.current.y) / zoomRef.current,
     };
   };
 
+  const applyZoomPreset = (targetZoom: number, resetPan = false) => {
+    const clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, targetZoom));
+    const vw = viewportSize.width;
+    const vh = viewportSize.height;
+    if (resetPan) {
+      if (bgImgEl) {
+        setZoom(clamped);
+        setPan({
+          x: Math.round((vw - bgImgEl.naturalWidth * clamped) / 2),
+          y: Math.round((vh - bgImgEl.naturalHeight * clamped) / 2),
+        });
+      } else {
+        setZoom(clamped);
+        setPan({ x: 0, y: 0 });
+      }
+      return;
+    }
+    const cx = vw / 2;
+    const cy = vh / 2;
+    const worldX = (cx - panRef.current.x) / zoomRef.current;
+    const worldY = (cy - panRef.current.y) / zoomRef.current;
+    setZoom(clamped);
+    setPan({
+      x: cx - worldX * clamped,
+      y: cy - worldY * clamped,
+    });
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const local = clientToLocal(e.clientX, e.clientY);
+    const oldZoom = zoomRef.current;
+    const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+    const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, oldZoom * factor));
+    const worldX = (local.x - panRef.current.x) / oldZoom;
+    const worldY = (local.y - panRef.current.y) / oldZoom;
+    setZoom(nextZoom);
+    setPan({
+      x: local.x - worldX * nextZoom,
+      y: local.y - worldY * nextZoom,
+    });
+  };
+
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    setBoardCtxMenu(null);
+
+    // Touch multi-pointer handling (pinch zoom + 2-finger pan + 1-finger long-press menu)
+    if (e.pointerType === "touch") {
+      activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      if (activeTouchesRef.current.size >= 2) {
+        // Cancel any 1-finger draft stroke & long press; enter 2-finger pinch/pan!
+        clearLongPress();
+        setDraftShape(null);
+        setDragMoveLast(null);
+        const pts = Array.from(activeTouchesRef.current.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        const midX = (pts[0].x + pts[1].x) / 2;
+        const midY = (pts[0].y + pts[1].y) / 2;
+        pinchPrevRef.current = { dist: Math.max(1, dist), midX, midY };
+        return;
+      }
+
+      // Single finger down: arm 550ms long-press context menu
+      clearLongPress();
+      longPressStartRef.current = { x: e.clientX, y: e.clientY };
+      const sx = e.clientX;
+      const sy = e.clientY;
+      longPressTimerRef.current = window.setTimeout(() => {
+        setDraftShape(null);
+        setDragMoveLast(null);
+        setBoardCtxMenu({
+          x: Math.max(8, Math.min(sx, window.innerWidth - 190)),
+          y: Math.max(8, Math.min(sy, window.innerHeight - 360)),
+        });
+      }, 550);
+    }
+
+    // Desktop mouse strict button rules (Item #21):
+    // - Right click (button 2): NEVER draw, reserved for context menu
+    // - Middle click (button 1) or Left+Middle chord: Pan or Zoom, NEVER draw
+    if (e.pointerType === "mouse") {
+      if (e.button === 2) {
+        return;
+      }
+      const leftHeld = (e.buttons & 1) !== 0 || e.button === 0;
+      const midHeld = (e.buttons & 4) !== 0 || e.button === 1;
+
+      if (leftHeld && midHeld) {
+        // Left + Middle simultaneous drag -> smooth zoom!
+        e.preventDefault();
+        setDraftShape(null);
+        setDragMoveLast(null);
+        panModeRef.current = "chord-zoom";
+        lastMouseClientRef.current = { x: e.clientX, y: e.clientY };
+        chordAnchorLocalRef.current = clientToLocal(e.clientX, e.clientY);
+        chordAnchorWorldRef.current = clientToWorld(e.clientX, e.clientY);
+        setIsPanning(true);
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (midHeld) {
+        // Middle mouse drag -> Pan canvas!
+        e.preventDefault();
+        panModeRef.current = "pan";
+        lastMouseClientRef.current = { x: e.clientX, y: e.clientY };
+        setIsPanning(true);
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (e.button !== 0) {
+        return;
+      }
+    }
+
     if (textEditor) {
       commitText();
       return;
     }
 
-    const pt = toCanvasPoint(e);
+    const pt = clientToWorld(e.clientX, e.clientY);
 
     if (tool === "select") {
       for (let i = shapes.length - 1; i >= 0; i--) {
@@ -270,7 +571,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
           try {
             e.currentTarget.setPointerCapture(e.pointerId);
           } catch {
-            // Safari/older WKWebView fallback
+            // ignore
           }
           setSelectedId(shapes[i].id);
           setDragMoveLast(pt);
@@ -286,7 +587,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
-      // Safari/older WKWebView fallback
+      // ignore
     }
     setSelectedId(null);
 
@@ -307,10 +608,10 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     }
 
     if (tool === "text") {
-      const rect = canvasRef.current!.getBoundingClientRect();
+      const local = clientToLocal(e.clientX, e.clientY);
       setTextEditor({
         canvasPt: pt,
-        cssPt: { x: e.clientX - rect.left, y: e.clientY - rect.top },
+        cssPt: local,
         value: "",
       });
       return;
@@ -338,7 +639,97 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const pt = toCanvasPoint(e);
+    // Handle mobile 2-finger pinch zoom & pan
+    if (e.pointerType === "touch") {
+      if (activeTouchesRef.current.has(e.pointerId)) {
+        activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+      if (longPressStartRef.current) {
+        const moved = Math.hypot(
+          e.clientX - longPressStartRef.current.x,
+          e.clientY - longPressStartRef.current.y
+        );
+        if (moved > 8) clearLongPress();
+      }
+      if (activeTouchesRef.current.size >= 2) {
+        const pts = Array.from(activeTouchesRef.current.values());
+        const dist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+        const midX = (pts[0].x + pts[1].x) / 2;
+        const midY = (pts[0].y + pts[1].y) / 2;
+        const prev = pinchPrevRef.current;
+        if (prev) {
+          const rect = canvasRef.current!.getBoundingClientRect();
+          const localMidX = midX - rect.left;
+          const localMidY = midY - rect.top;
+          const oldZoom = zoomRef.current;
+          const scaleRatio = dist / prev.dist;
+          const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, oldZoom * scaleRatio));
+          const prevLocalMidX = prev.midX - rect.left;
+          const prevLocalMidY = prev.midY - rect.top;
+          const worldX = (prevLocalMidX - panRef.current.x) / oldZoom;
+          const worldY = (prevLocalMidY - panRef.current.y) / oldZoom;
+          setZoom(nextZoom);
+          setPan({
+            x: localMidX - worldX * nextZoom,
+            y: localMidY - worldY * nextZoom,
+          });
+        }
+        pinchPrevRef.current = { dist, midX, midY };
+        return;
+      }
+    }
+
+    // Handle desktop Middle-Pan and Left+Middle Zoom
+    if (e.pointerType === "mouse") {
+      const leftHeld = (e.buttons & 1) !== 0;
+      const midHeld = (e.buttons & 4) !== 0;
+
+      if (leftHeld && midHeld && panModeRef.current !== "chord-zoom") {
+        setDraftShape(null);
+        panModeRef.current = "chord-zoom";
+        lastMouseClientRef.current = { x: e.clientX, y: e.clientY };
+        chordAnchorLocalRef.current = clientToLocal(e.clientX, e.clientY);
+        chordAnchorWorldRef.current = clientToWorld(e.clientX, e.clientY);
+        setIsPanning(true);
+      }
+
+      if (panModeRef.current === "chord-zoom") {
+        if (!leftHeld && !midHeld) {
+          panModeRef.current = "none";
+          setIsPanning(false);
+          return;
+        }
+        const dx = e.clientX - lastMouseClientRef.current.x;
+        const dy = e.clientY - lastMouseClientRef.current.y;
+        lastMouseClientRef.current = { x: e.clientX, y: e.clientY };
+        const delta = dx - dy;
+        const factor = Math.pow(1.006, delta);
+        const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoomRef.current * factor));
+        const anchorLocal = chordAnchorLocalRef.current;
+        const anchorWorld = chordAnchorWorldRef.current;
+        setZoom(nextZoom);
+        setPan({
+          x: anchorLocal.x - anchorWorld.x * nextZoom,
+          y: anchorLocal.y - anchorWorld.y * nextZoom,
+        });
+        return;
+      }
+
+      if (panModeRef.current === "pan") {
+        if (!midHeld) {
+          panModeRef.current = "none";
+          setIsPanning(false);
+          return;
+        }
+        const dx = e.clientX - lastMouseClientRef.current.x;
+        const dy = e.clientY - lastMouseClientRef.current.y;
+        lastMouseClientRef.current = { x: e.clientX, y: e.clientY };
+        setPan((prev) => ({ x: prev.x + dx, y: prev.y + dy }));
+        return;
+      }
+    }
+
+    const pt = clientToWorld(e.clientX, e.clientY);
 
     if (tool === "select" && selectedId && dragMoveLast) {
       const dx = pt.x - dragMoveLast.x;
@@ -364,7 +755,27 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
     }
   };
 
-  const onPointerUp = () => {
+  const onPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    clearLongPress();
+    if (e.pointerType === "touch") {
+      activeTouchesRef.current.delete(e.pointerId);
+      if (activeTouchesRef.current.size < 2) {
+        pinchPrevRef.current = null;
+      }
+    }
+    if (panModeRef.current !== "none") {
+      if ((e.buttons & 4) === 0 && (e.buttons & 1) === 0) {
+        panModeRef.current = "none";
+        setIsPanning(false);
+      } else if (panModeRef.current === "chord-zoom" && (e.buttons & 4) !== 0) {
+        panModeRef.current = "pan";
+        lastMouseClientRef.current = { x: e.clientX, y: e.clientY };
+      } else {
+        panModeRef.current = "none";
+        setIsPanning(false);
+      }
+      return;
+    }
     if (dragMoveLast) {
       setDragMoveLast(null);
       return;
@@ -394,24 +805,35 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
 
   const exportCleanComposite = (): string | null => {
     const off = document.createElement("canvas");
-    off.width = canvasSize.width;
-    off.height = canvasSize.height;
+    if (bgImgEl) {
+      off.width = Math.max(320, bgImgEl.naturalWidth);
+      off.height = Math.max(240, bgImgEl.naturalHeight);
+      const ctx = off.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(bgImgEl, 0, 0, off.width, off.height);
+      for (const s of shapes) {
+        drawSingleShape(ctx, s, false);
+      }
+      return off.toDataURL("image/png");
+    }
+
+    off.width = Math.max(640, viewportSize.width);
+    off.height = Math.max(420, viewportSize.height);
     const ctx = off.getContext("2d");
     if (!ctx) return null;
-
-    if (bgImgEl) {
-      ctx.drawImage(bgImgEl, 0, 0, canvasSize.width, canvasSize.height);
-    } else {
-      const exportBg: BoardBackground = exportPureBg
-        ? boardBg === "dark"
-          ? "dark"
-          : "white"
-        : boardBg;
-      drawBoardBackground(ctx, canvasSize.width, canvasSize.height, exportBg);
-    }
+    const exportBg: BoardBackground = exportPureBg
+      ? boardBg === "dark"
+        ? "dark"
+        : "white"
+      : boardBg;
+    drawBoardBackground(ctx, off.width, off.height, exportBg);
+    ctx.save();
+    ctx.translate(pan.x, pan.y);
+    ctx.scale(zoom, zoom);
     for (const s of shapes) {
       drawSingleShape(ctx, s, false);
     }
+    ctx.restore();
     return off.toDataURL("image/png");
   };
 
@@ -450,12 +872,16 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   };
 
   const handleNewBlankBoard = () => {
+    lastLoadedBaseImageRef.current = null;
     onClearBaseImage();
+    setBgImgEl(null);
     setBoardBg(defaultBoardBg || "dots");
     setShapes([]);
     setUndoStack([]);
     setRedoStack([]);
     setBadgeSeq(1);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
     onToast(
       lang === "zh" ? "已切换至新建白板" : "Switched to new blank board",
       "info"
@@ -504,25 +930,25 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
 
   // Hide color palette when Select or Mosaic is active to save space!
   const showColorPalette = tool !== "select" && tool !== "mosaic";
-  // Show brush size slider only when drawing strokes/shapes/mosaic (not Select)
   const showStrokeSlider = tool !== "select";
 
-  // Smart adaptive palette based on actual toolbar width (Item #7)
+  // Smart adaptive palette based on actual toolbar width (Item #11):
+  // Restores all 12 colors when wide, progressively hides bridge colors only when narrow
   const isCompactMobile = toolbarWidth < 540;
   const visiblePalette = isCompactMobile
     ? MOBILE_PALETTE
     : DESKTOP_PALETTE.filter((c) => {
-        if (toolbarWidth < 740 && c === "#f59e0b") return false; // drop orange-yellow first
-        if (toolbarWidth < 680 && c === "#10b981") return false; // drop green-cyan second
-        if (toolbarWidth < 620 && c === "#6366f1") return false; // drop blue-purple third
+        if (toolbarWidth < 760 && c === "#f59e0b") return false; // drop orange-yellow first
+        if (toolbarWidth < 700 && c === "#10b981") return false; // drop green-cyan second
+        if (toolbarWidth < 640 && c === "#6366f1") return false; // drop blue-purple third
         return true;
       });
 
   return (
     <div className="whiteboard-layout">
-      {/* Smart Compact Studio Toolbar (Items #6, #7, #8) */}
+      {/* Smart Compact Studio Toolbar (Items #9, #11, #18) */}
       <div ref={toolbarBoxRef} className="glass-card studio-toolbar">
-        {/* Tools Row: 10 tools in a single compact row on both Desktop & Mobile! (Item #6) */}
+        {/* Tools Row: 10 tools tightly packed & centered (Item #11) */}
         <div className="tool-cluster wb-tools-10col">
           {toolButtons.map(([id, Icon, label]) => (
             <button
@@ -537,7 +963,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
           ))}
         </div>
 
-        {/* Unified Row: Colors + Brush Slider + Undo / Redo / Clear in ONE smart row! (Items #7 & #8) */}
+        {/* Unified Row: Colors + (Slider + Undo/Redo/Clear kept on same row on Mobile! Item #9) */}
         <div className="wb-unified-controls-row">
           {showColorPalette && (
             <div className="wb-swatches-inline">
@@ -559,77 +985,79 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
             </div>
           )}
 
-          {showStrokeSlider && (
-            <div className="brush-slider-pill">
-              <span
-                className="brush-dot-preview"
-                style={{
-                  width: strokeWidth + 2,
-                  height: strokeWidth + 2,
-                  background: showColorPalette ? color : "currentColor",
-                }}
-              />
-              <input
-                type="range"
-                min={1}
-                max={12}
-                step={1}
-                value={Math.max(1, Math.min(12, strokeWidth))}
-                onChange={(e) => setStrokeWidth(Number(e.target.value))}
-                title={`${strokeWidth}px`}
-                className="stroke-slider"
-              />
-            </div>
-          )}
+          <div className="wb-slider-history-row">
+            {showStrokeSlider && (
+              <div className="brush-slider-pill">
+                <span
+                  className="brush-dot-preview"
+                  style={{
+                    width: strokeWidth + 2,
+                    height: strokeWidth + 2,
+                    background: showColorPalette ? color : "currentColor",
+                  }}
+                />
+                <input
+                  type="range"
+                  min={1}
+                  max={12}
+                  step={1}
+                  value={Math.max(1, Math.min(12, strokeWidth))}
+                  onChange={(e) => setStrokeWidth(Number(e.target.value))}
+                  title={`${strokeWidth}px`}
+                  className="stroke-slider"
+                />
+              </div>
+            )}
 
-          <div className="history-btns-compact">
-            <button
-              className="btn btn-sm btn-ghost"
-              disabled={undoStack.length === 0}
-              onClick={handleUndo}
-              title="Ctrl+Z"
-            >
-              <Undo2 size={14} />
-            </button>
-            <button
-              className="btn btn-sm btn-ghost"
-              disabled={redoStack.length === 0}
-              onClick={handleRedo}
-              title="Ctrl+Y"
-            >
-              <Redo2 size={14} />
-            </button>
-            <button
-              className="btn btn-sm btn-outline"
-              disabled={shapes.length === 0}
-              onClick={() => {
-                pushHistory([]);
-                setBadgeSeq(1);
-              }}
-            >
-              <Eraser size={13} /> {t.board.clear}
-            </button>
+            <div className="history-btns-compact">
+              <button
+                className="btn btn-sm btn-ghost"
+                disabled={undoStack.length === 0}
+                onClick={handleUndo}
+                title="Ctrl+Z"
+              >
+                <Undo2 size={14} />
+              </button>
+              <button
+                className="btn btn-sm btn-ghost"
+                disabled={redoStack.length === 0}
+                onClick={handleRedo}
+                title="Ctrl+Y"
+              >
+                <Redo2 size={14} />
+              </button>
+              <button
+                className="btn btn-sm btn-outline btn-pill"
+                disabled={shapes.length === 0}
+                onClick={() => {
+                  pushHistory([]);
+                  setBadgeSeq(1);
+                }}
+              >
+                <Eraser size={13} /> {t.board.clear}
+              </button>
+            </div>
           </div>
         </div>
       </div>
 
-      {/* Compact Sub-bar: Equal-Width Standard-Height Button Groups (Dots/Grid pills removed per Item #9!) */}
+      {/* Compact Sub-bar: Pill small buttons + Standard action buttons (Item #18) */}
       <div className="glass-card studio-subbar">
         <div className="wb-equal-row-3">
           <button
-            className="btn btn-sm btn-outline"
+            className="btn btn-sm btn-outline btn-pill"
             onClick={handleNewBlankBoard}
           >
             <FilePlus2 size={14} /> {t.board.newBoard}
           </button>
           <button
-            className="btn btn-sm btn-outline"
+            className="btn btn-sm btn-outline btn-pill"
             onClick={handlePasteBackground}
           >
             <ClipboardPaste size={14} /> {t.board.pasteBg}
           </button>
           <button
-            className="btn btn-sm btn-outline"
+            className="btn btn-sm btn-outline btn-pill"
             onClick={handleImportBackground}
           >
             <FolderOpen size={14} /> {t.board.importBg}
@@ -667,52 +1095,65 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
         </div>
       </div>
 
-      {/* Interactive Canvas Stage (Right-click full actions menu per Item #1) */}
+      {/* Borderless Infinite Pan/Zoom Canvas Stage (Item #21) */}
       <div
-        className="canvas-scroll-stage"
+        ref={stageRef}
+        className="canvas-scroll-stage canvas-infinite-stage"
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
           setBoardCtxMenu({
-            x: Math.max(8, Math.min(e.clientX, window.innerWidth - 170)),
-            y: Math.max(8, Math.min(e.clientY, window.innerHeight - 250)),
+            x: Math.max(8, Math.min(e.clientX, window.innerWidth - 190)),
+            y: Math.max(8, Math.min(e.clientY, window.innerHeight - 360)),
           });
         }}
       >
-        <div className="canvas-frame">
-          <canvas
-            ref={canvasRef}
-            className={`whiteboard-canvas ${
-              tool === "select" && !selectedId ? "scroll-friendly" : ""
-            }`}
-            onPointerDown={onPointerDown}
-            onPointerMove={onPointerMove}
-            onPointerUp={onPointerUp}
-          />
-          {textEditor && (
-            <textarea
-              autoFocus
-              className="canvas-inline-textarea"
-              style={{
-                left: textEditor.cssPt.x,
-                top: textEditor.cssPt.y,
-                color,
-              }}
-              placeholder={t.board.inputPlaceholder}
-              value={textEditor.value}
-              onChange={(e) =>
-                setTextEditor({ ...textEditor, value: e.target.value })
+        <canvas
+          ref={canvasRef}
+          className={`whiteboard-canvas whiteboard-infinite-canvas ${
+            isPanning ? "panning" : ""
+          }`}
+          onWheel={handleWheel}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
+        />
+
+        {/* Subtle non-intrusive zoom badge when zoomed */}
+        {Math.abs(zoom - 1) > 0.02 && (
+          <button
+            className="wb-zoom-badge btn-pill"
+            title={lang === "zh" ? "点击还原 100%" : "Click to reset 100%"}
+            onClick={() => applyZoomPreset(1, true)}
+          >
+            {Math.round(zoom * 100)}%
+          </button>
+        )}
+
+        {textEditor && (
+          <textarea
+            autoFocus
+            className="canvas-inline-textarea"
+            style={{
+              left: textEditor.cssPt.x,
+              top: textEditor.cssPt.y,
+              color,
+            }}
+            placeholder={t.board.inputPlaceholder}
+            value={textEditor.value}
+            onChange={(e) =>
+              setTextEditor({ ...textEditor, value: e.target.value })
+            }
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                commitText();
               }
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  commitText();
-                }
-              }}
-              onBlur={commitText}
-            />
-          )}
-        </div>
+            }}
+            onBlur={commitText}
+          />
+        )}
       </div>
 
       {boardCtxMenu && (
@@ -721,6 +1162,43 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
           style={{ left: boardCtxMenu.x, top: boardCtxMenu.y }}
           onClick={(e) => e.stopPropagation()}
         >
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setBoardCtxMenu(null);
+              applyZoomPreset(1.5);
+            }}
+          >
+            <ZoomIn size={14} /> {lang === "zh" ? "放大 150%" : "Zoom 150%"}
+          </button>
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setBoardCtxMenu(null);
+              applyZoomPreset(2.0);
+            }}
+          >
+            <ZoomIn size={14} /> {lang === "zh" ? "放大 200%" : "Zoom 200%"}
+          </button>
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setBoardCtxMenu(null);
+              applyZoomPreset(0.5);
+            }}
+          >
+            <ZoomOut size={14} /> {lang === "zh" ? "缩小 50%" : "Zoom 50%"}
+          </button>
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setBoardCtxMenu(null);
+              applyZoomPreset(1.0, true);
+            }}
+          >
+            <Maximize2 size={14} /> {lang === "zh" ? "还原 100%" : "Reset 100%"}
+          </button>
+          <div className="ctx-menu-divider" />
           <button
             className="ctx-menu-item"
             onClick={() => {

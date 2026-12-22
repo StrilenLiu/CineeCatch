@@ -35,6 +35,7 @@ interface CaptureHubViewProps {
   lang: LangCode;
   captureShortcut: string;
   hideMainDefault: boolean;
+  onToggleHideMainOnCapture?: (next: boolean) => void;
   selectedMonitorId?: number | null;
   platform: PlatformInfo;
   currentImage: string | null;
@@ -53,6 +54,7 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   lang,
   captureShortcut,
   hideMainDefault,
+  onToggleHideMainOnCapture,
   selectedMonitorId,
   platform,
   currentImage,
@@ -99,43 +101,17 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   const mobileDragOriginRef = useRef<{ x: number; y: number } | null>(null);
   const mobileImgRef = useRef<HTMLImageElement | null>(null);
 
-  /** Clean mobile screen canvas snapshot (NEVER pops file picker, NEVER uses broken SVG foreignObject!) */
-  const buildMobileDirectCanvas = async (): Promise<string> => {
+  /** Resolve a real image on mobile (Clipboard -> Current Preview -> Native Photo Library) — NEVER a fake placeholder! */
+  const resolveMobileCaptureSource = async (): Promise<string | null> => {
     try {
       const clipImg = await readImageFromClipboard();
       if (clipImg) return clipImg;
     } catch {
-      // No clipboard image; use current preview or clean viewport canvas
+      // No clipboard image
     }
     if (currentImage) return currentImage;
-
-    const vw = Math.max(360, window.innerWidth);
-    const vh = Math.max(640, window.innerHeight);
-    const canvas = document.createElement("canvas");
-    canvas.width = vw;
-    canvas.height = vh;
-    const ctx = canvas.getContext("2d");
-    if (ctx) {
-      const grad = ctx.createLinearGradient(0, 0, vw, vh);
-      grad.addColorStop(0, "#0f172a");
-      grad.addColorStop(1, "#1e1b4b");
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, vw, vh);
-      ctx.fillStyle = "rgba(255,255,255,0.06)";
-      for (let x = 24; x < vw; x += 24) {
-        for (let y = 24; y < vh; y += 24) {
-          ctx.fillRect(x, y, 2, 2);
-        }
-      }
-      ctx.fillStyle = "#e2e8f0";
-      ctx.font = "600 18px -apple-system, BlinkMacSystemFont, sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText("CineeCatch Mobile Screen", vw / 2, vh / 2 - 8);
-      ctx.fillStyle = "#94a3b8";
-      ctx.font = "13px -apple-system, BlinkMacSystemFont, sans-serif";
-      ctx.fillText(`${vw} × ${vh}`, vw / 2, vh / 2 + 18);
-    }
-    return canvas.toDataURL("image/png");
+    const picked = await pickLocalImageAsDataUrl();
+    return picked?.dataUrl ?? null;
   };
 
   const handleConfirmMobileCrop = async () => {
@@ -246,9 +222,9 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
 
   const handleRegionCapture = async () => {
     if (!platform.supports_screen_capture) {
-      // Mobile: NEVER open file picker menu! Directly open draggable crop-box overlay (Item #4)
       try {
-        const src = await buildMobileDirectCanvas();
+        const src = await resolveMobileCaptureSource();
+        if (!src) return;
         const defW = Math.round(window.innerWidth * 0.72);
         const defH = Math.round(window.innerHeight * 0.42);
         setMobileBox({
@@ -272,14 +248,18 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
 
   const handleFullCapture = async () => {
     if (!platform.supports_screen_capture) {
-      // Mobile: NEVER pop menu or prompt! Directly capture & preview (Item #4)
       setBusy(true);
       try {
-        const dataUrl = await buildMobileDirectCanvas();
+        const dataUrl = await resolveMobileCaptureSource();
+        if (!dataUrl) return;
         await copyImageToClipboard(dataUrl).catch(() => {});
         onImageCaptured(
           dataUrl,
           lang === "zh" ? "全屏截图" : "Full Screenshot"
+        );
+        onToast(
+          lang === "zh" ? "已载入全屏截图并写入剪贴板" : "Screenshot loaded & copied",
+          "success"
         );
       } catch (err) {
         onToast(String(err), "error");
@@ -403,7 +383,11 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
             <span>{t.capture.hideWindow}</span>
             <span
               className={`ios-toggle ${hideWindowOnCapture ? "on" : ""}`}
-              onClick={() => setHideWindowOnCapture((v) => !v)}
+              onClick={() => {
+                const next = !hideWindowOnCapture;
+                setHideWindowOnCapture(next);
+                onToggleHideMainOnCapture?.(next);
+              }}
             >
               <span className="ios-toggle-knob" />
             </span>
@@ -521,7 +505,10 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
         </div>
 
         {history.length > 0 && (
-          <div className="history-strip-block">
+          <div
+            className="history-strip-block"
+            title={`${t.capture.recent} (${history.length})`}
+          >
             <div className="strip-header-line">
               <span className="strip-title">
                 {t.capture.recent} ({history.length})

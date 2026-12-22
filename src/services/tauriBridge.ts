@@ -35,8 +35,9 @@ export function formatCineeCatchFilename(typeLabel: string, ext: string): string
   const dd = String(now.getDate()).padStart(2, "0");
   const hh = String(now.getHours()).padStart(2, "0");
   const min = String(now.getMinutes()).padStart(2, "0");
+  const ss = String(now.getSeconds()).padStart(2, "0");
   const cleanExt = ext.replace(/^\.+/, "") || "bin";
-  return `CineeCatch ${typeLabel} ${yyyy}-${mm}-${dd} ${hh}${min}.${cleanExt}`;
+  return `CineeCatch ${typeLabel} ${yyyy}-${mm}-${dd} ${hh}${min}${ss}.${cleanExt}`;
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -49,6 +50,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   board_export_pure_bg: false,
   language: "zh",
   theme: "dark",
+  ui_mode: "standard",
   saved_room_passphrase: "",
   relay_endpoint: "mqtts://broker.emqx.io:8883",
 };
@@ -372,6 +374,11 @@ export async function copyFilesToDirectory(
   return invoke<number>("copy_files_to_directory", { filePaths, destDir });
 }
 
+export async function startNativeFileDrag(filePaths: string[]): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>("start_native_file_drag", { filePaths });
+}
+
 export async function stageBrowserFilesToTemp(
   files: FileList | File[]
 ): Promise<string[]> {
@@ -469,11 +476,15 @@ export async function takePendingSharedFiles(): Promise<string[]> {
   return invoke<string[]>("take_pending_shared_files");
 }
 
-export async function pickDirectoryDialog(): Promise<string | null> {
+export async function pickDirectoryDialog(
+  defaultPath?: string
+): Promise<string | null> {
   if (!isTauriRuntime()) return null;
+  const cleanDefault = defaultPath?.trim() || undefined;
   const selected = await open({
     directory: true,
     multiple: false,
+    ...(cleanDefault ? { defaultPath: cleanDefault } : {}),
   });
   if (!selected || typeof selected !== "string") return null;
   return selected;

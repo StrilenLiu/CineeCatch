@@ -265,7 +265,7 @@ pub fn format_cineecatch_filename(kind_label: &str, ext: &str) -> String {
     format!(
         "CineeCatch {} {}.{}",
         kind_label,
-        now.format("%Y-%m-%d %H%M"),
+        now.format("%Y-%m-%d %H%M%S"),
         ext.trim_start_matches('.')
     )
 }
@@ -1594,8 +1594,15 @@ pub async fn trigger_region_capture_flow(
         }
 
         let app_for_snap = app.clone();
+        // When user selects Split (-1) or Merged (-2) multi-display mode, Region Capture spans ALL monitors
+        // so user can draw a crop box freely on ANY monitor or across monitor seams! (Item #4)
+        let effective_monitor_id = if monitor_id == Some(-1) {
+            Some(-2)
+        } else {
+            monitor_id
+        };
         let snap_res =
-            tokio::task::spawn_blocking(move || capture_monitor_snapshot(&app_for_snap, monitor_id))
+            tokio::task::spawn_blocking(move || capture_monitor_snapshot(&app_for_snap, effective_monitor_id))
                 .await
                 .map_err(|e| format!("截图线程异常: {}", e))
                 .and_then(|r| r);

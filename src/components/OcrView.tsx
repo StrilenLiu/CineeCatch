@@ -187,8 +187,8 @@ export const OcrView: React.FC<OcrViewProps> = ({
       } else {
         onToast(
           lang === "zh"
-            ? `识别完成 (${res.elapsed_ms}ms)，共 ${res.text.length} 字`
-            : `OCR completed (${res.elapsed_ms}ms), ${res.text.length} chars`,
+            ? `${res.engine} · ${res.elapsed_ms}ms · 共 ${res.text.length} 字`
+            : `${res.engine} · ${res.elapsed_ms}ms · ${res.text.length} chars`,
           "success"
         );
       }
@@ -253,11 +253,14 @@ export const OcrView: React.FC<OcrViewProps> = ({
             <ScanText size={18} className="accent-icon" /> {t.ocr.sourceTitle}
           </h3>
           <div className="action-btn-group">
-            <button className="btn btn-sm btn-outline" onClick={handlePasteImg}>
+            <button
+              className="btn btn-sm btn-outline btn-pill"
+              onClick={handlePasteImg}
+            >
               <ClipboardPaste size={14} /> {t.ocr.pasteImg}
             </button>
             <button
-              className="btn btn-sm btn-outline"
+              className="btn btn-sm btn-outline btn-pill"
               onClick={handleImportImg}
             >
               <FolderOpen size={14} /> {t.ocr.pickImg}

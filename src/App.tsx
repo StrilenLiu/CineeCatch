@@ -25,6 +25,7 @@ import {
   makeId,
   p2pSyncClipboardOnce,
   readImageFromClipboard,
+  saveAppSettings,
   subscribeTauriEvent,
   takePendingSharedFiles,
 } from "./services/tauriBridge";
@@ -299,6 +300,19 @@ export const App: React.FC = () => {
       }
     }).then((fn) => (unlistenShared = fn));
 
+    // iOS WeChat "Open With CineeCatch" foreground poll: guaranteed pickup from Documents/Inbox/!
+    const inboxPoll = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      takePendingSharedFiles()
+        .then((files) => {
+          if (files && files.length > 0) {
+            setIncomingSharedFiles((prev) => [...prev, ...files]);
+            setActiveTab("airsync");
+          }
+        })
+        .catch(() => {});
+    }, 1800);
+
     subscribeTauriEvent<CaptureCompletedEvent>("capture://completed", (ev) => {
       pushCaptureRecord(ev.image_base64, `${ev.width}×${ev.height}`);
       if (ev.action === "copy") {
@@ -337,6 +351,7 @@ export const App: React.FC = () => {
     }).then((fn) => (unlistenSettings = fn));
 
     return () => {
+      window.clearInterval(inboxPoll);
       unlistenCapture?.();
       unlistenNav?.();
       unlistenSettings?.();
@@ -427,7 +442,10 @@ export const App: React.FC = () => {
   ];
 
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      data-ui-mode={appSettings.ui_mode || "standard"}
+    >
       {/* Mobile Top Header */}
       <header className="mobile-top-header">
         <div className="brand-block">
@@ -452,7 +470,7 @@ export const App: React.FC = () => {
             <History size={15} />
           </button>
           <button
-            className="btn btn-sm btn-outline"
+            className="btn btn-sm btn-outline btn-pill"
             onClick={() => setSettingsOpen(true)}
           >
             <Settings size={14} /> {t.nav.settings}
@@ -473,6 +491,7 @@ export const App: React.FC = () => {
           {navItems.map(({ key, label, sub, Icon }) => (
             <button
               key={key}
+              title={`${label} · ${sub}`}
               className={`nav-item ${activeTab === key ? "active" : ""}`}
               onClick={() => setActiveTab(key)}
             >
@@ -514,6 +533,11 @@ export const App: React.FC = () => {
             lang={lang}
             captureShortcut={appSettings.capture_shortcut}
             hideMainDefault={appSettings.hide_main_on_capture}
+            onToggleHideMainOnCapture={(nextVal) => {
+              const updated = { ...appSettings, hide_main_on_capture: nextVal };
+              setAppSettings(updated);
+              saveAppSettings(updated).catch(() => {});
+            }}
             selectedMonitorId={selectedMonitorId}
             platform={platform}
             currentImage={currentCapture}
@@ -539,7 +563,7 @@ export const App: React.FC = () => {
           />
         )}
 
-        {/* Keep Whiteboard mounted across tab switches so drawings & undo stack are NEVER lost! (Item #1) */}
+        {/* Keep Whiteboard mounted across tab switches so drawings & undo stack are NEVER lost! */}
         <div
           style={{
             display: activeTab === "whiteboard" ? "flex" : "none",
@@ -551,6 +575,7 @@ export const App: React.FC = () => {
         >
           <WhiteboardStudioView
             lang={lang}
+            isVisible={activeTab === "whiteboard"}
             defaultBoardBg={appSettings.default_board_bg || "dots"}
             exportPureBg={Boolean(appSettings.board_export_pure_bg)}
             baseImage={whiteboardImage}

@@ -71,6 +71,7 @@ import {
   resumeActiveTransfer,
   saveImageWithDialog,
   stageBrowserFilesToTemp,
+  startNativeFileDrag,
   subscribeTauriEvent,
 } from "../services/tauriBridge";
 import { getText } from "../i18n";
@@ -326,6 +327,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const [peerPinInput, setPeerPinInput] = useState("");
   const [activeProgress, setActiveProgress] =
     useState<TransferProgressPayload | null>(null);
+  const [batchProgress, setBatchProgress] = useState<{
+    currentIndex: number;
+    totalFiles: number;
+    currentFileName: string;
+  } | null>(null);
   const [retryJob, setRetryJob] = useState<RetryJob | null>(null);
   const [lastFileBatch, setLastFileBatch] = useState<{
     filePaths: string[];
@@ -556,7 +562,18 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         setActiveProgress(prog);
         setTimeout(() => setActiveProgress(null), 900);
       } else {
-        setActiveProgress(prog);
+        setActiveProgress((prev) => {
+          // Strict monotonic guard per transfer_id so progress NEVER jumps back to 0%
+          if (
+            prev &&
+            prev.transfer_id === prog.transfer_id &&
+            prog.status === "transferring" &&
+            prog.percent < prev.percent
+          ) {
+            return { ...prog, percent: prev.percent, transferred_bytes: Math.max(prev.transferred_bytes, prog.transferred_bytes) };
+          }
+          return prog;
+        });
       }
     }).then((fn) => (unlistenProgress = fn));
 
@@ -1095,72 +1112,97 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       for (let i = 0; i < files.length; i++) {
         currentIdx = i;
         const filePath = files[i];
+        if (files.length > 1) {
+          setBatchProgress({
+            currentIndex: i,
+            totalFiles: files.length,
+            currentFileName: baseName(filePath),
+          });
+        }
 
         const targetDirToUse = activeTargetDirRef.current.trim() || null;
 
-        // Deduplicate targets by physical device (LAN first -> Cloud fallback; NEVER send the same file twice!)
-        const lanSentKeys = new Set<string>();
-        for (const peer of lanTargets) {
-          const pkey = `${peer.device_name.trim().toLowerCase()}::${peer.os
-            .trim()
-            .toLowerCase()}`;
-          try {
-            await p2pSendFile({
-              ip: peer.ip,
-              port: peer.http_port,
-              peerName: peer.device_name,
-              filePath,
-              pinCode: peerPinInput || undefined,
-              batchId,
-              targetDir: targetDirToUse,
-            });
-            lanSentKeys.add(pkey);
-            lanSentKeys.add(peer.device_id);
-            sentAny = true;
-          } catch (lanErr) {
-            // If LAN direct failed and this peer is also on Cloud, let Cloud E2EE handle it below!
-            const hasCloudFallback = cloudTargets.some(
-              (cp) =>
-                cp.device_id === peer.device_id ||
-                cp.device_name.trim().toLowerCase() ===
-                  peer.device_name.trim().toLowerCase()
-            );
-            if (!hasCloudFallback) {
-              throw lanErr;
+        // Per-file automatic 1x retry for transient relay/network hiccups so 3-photo batches never drop!
+        const sendOneFile = async () => {
+          const lanSentKeys = new Set<string>();
+          for (const peer of lanTargets) {
+            const pkey = `${peer.device_name.trim().toLowerCase()}::${peer.os
+              .trim()
+              .toLowerCase()}`;
+            try {
+              await p2pSendFile({
+                ip: peer.ip,
+                port: peer.http_port,
+                peerName: peer.device_name,
+                filePath,
+                pinCode: peerPinInput || undefined,
+                batchId,
+                targetDir: targetDirToUse,
+              });
+              lanSentKeys.add(pkey);
+              lanSentKeys.add(peer.device_id);
+              sentAny = true;
+            } catch (lanErr) {
+              const hasCloudFallback = cloudTargets.some(
+                (cp) =>
+                  cp.device_id === peer.device_id ||
+                  cp.device_name.trim().toLowerCase() ===
+                    peer.device_name.trim().toLowerCase()
+              );
+              if (!hasCloudFallback) {
+                throw lanErr;
+              }
             }
           }
-        }
 
-        if (currentCloud.connected || directTarget?.kind === "cloud") {
-          const remainingCloud = cloudTargets.filter((cp) => {
-            const cname = cp.device_name.trim().toLowerCase();
-            return (
-              !lanSentKeys.has(cp.device_id) &&
-              !lanSentKeys.has(cname) &&
-              !lanSentKeys.has(`${cname}::${((cp as { os?: string }).os || "").trim().toLowerCase()}`)
-            );
-          });
-          if (remainingCloud.length > 0) {
-            for (const cp of remainingCloud) {
+          if (currentCloud.connected || directTarget?.kind === "cloud") {
+            const remainingCloud = cloudTargets.filter((cp) => {
+              const cname = cp.device_name.trim().toLowerCase();
+              return (
+                !lanSentKeys.has(cp.device_id) &&
+                !lanSentKeys.has(cname) &&
+                !lanSentKeys.has(`${cname}::${((cp as { os?: string }).os || "").trim().toLowerCase()}`)
+              );
+            });
+            if (remainingCloud.length > 0) {
+              for (const cp of remainingCloud) {
+                await cloudSendFile({
+                  filePath,
+                  targetId: cp.device_id,
+                  targetLabel: cp.device_name,
+                  batchId,
+                  targetDir: targetDirToUse,
+                });
+                sentAny = true;
+              }
+            } else if (lanTargets.length === 0 && !directTarget) {
               await cloudSendFile({
                 filePath,
-                targetId: cp.device_id,
-                targetLabel: cp.device_name,
+                targetId: null,
+                targetLabel: lang === "zh" ? "口令房间设备" : "Room Peers",
                 batchId,
                 targetDir: targetDirToUse,
               });
               sentAny = true;
             }
-          } else if (lanTargets.length === 0 && !directTarget) {
-            await cloudSendFile({
-              filePath,
-              targetId: null,
-              targetLabel: lang === "zh" ? "口令房间设备" : "Room Peers",
-              batchId,
-              targetDir: targetDirToUse,
-            });
-            sentAny = true;
           }
+        };
+
+        try {
+          await sendOneFile();
+        } catch (firstErr) {
+          const errStr = String(firstErr);
+          if (errStr.includes("停止") || errStr.includes("cancel")) {
+            throw firstErr;
+          }
+          // Brief backoff and 1 automatic retry
+          await new Promise((r) => setTimeout(r, 400));
+          await sendOneFile();
+        }
+
+        // Gentle pacing between consecutive files so HTTPS relay / MQTT never rate-limits rapid iOS photo bursts
+        if (i + 1 < files.length) {
+          await new Promise((r) => setTimeout(r, 180));
         }
       }
 
@@ -1194,6 +1236,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       onToast(msg, "error");
     } finally {
       setSending(false);
+      setBatchProgress(null);
       setTimeout(() => setActiveProgress(null), 900);
     }
   };
@@ -1343,7 +1386,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             {totalOnlineCount})
           </h3>
           <button
-            className="btn btn-sm btn-outline btn-header-refresh"
+            className="btn btn-sm btn-outline btn-pill btn-header-refresh"
             title={t.sync.refreshBtn}
             onClick={refreshStatus}
           >
@@ -1355,7 +1398,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           <div className="empty-peers-inline" title={t.sync.noPeersHint}>
             <strong>{t.sync.noPeersTitle}</strong>
             <button
-              className="btn btn-sm btn-primary"
+              className="btn btn-sm btn-primary btn-pill"
               onClick={onOpenSettings}
             >
               <Settings size={13} /> {t.sync.openConnectSettings}
@@ -1554,6 +1597,43 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               style={{ width: `${Math.min(100, activeProgress.percent)}%` }}
             />
           </div>
+
+          {batchProgress && batchProgress.totalFiles > 1 && (
+            <div className="prog-batch-block">
+              <div className="prog-batch-info">
+                <span>
+                  {lang === "zh" ? "总进度" : "Overall"}:{" "}
+                  <strong>
+                    {batchProgress.currentIndex + 1} / {batchProgress.totalFiles}
+                  </strong>
+                </span>
+                <span>
+                  {Math.min(
+                    100,
+                    ((batchProgress.currentIndex +
+                      Math.min(100, activeProgress.percent) / 100) /
+                      batchProgress.totalFiles) *
+                      100
+                  ).toFixed(1)}
+                  %
+                </span>
+              </div>
+              <div className="prog-track prog-track-batch">
+                <div
+                  className="prog-fill prog-fill-batch"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      ((batchProgress.currentIndex +
+                        Math.min(100, activeProgress.percent) / 100) /
+                        batchProgress.totalFiles) *
+                        100
+                    )}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1740,11 +1820,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         >
           <div className="target-dir-header">
             <span className="target-dir-label">
-              <FolderOpen size={13} className="accent-icon" />{" "}
-              {t.sync.targetDirTitle}
+              <FolderOpen size={14} className="accent-icon" />{" "}
+              <strong>{t.sync.targetDirTitle}</strong>
             </span>
             <button
-              className="btn btn-sm btn-ghost target-dir-add-btn"
+              className="btn btn-sm btn-outline btn-pill target-dir-add-btn"
               onClick={() => setAddingTargetDir((v) => !v)}
             >
               <FolderPlus size={13} /> {t.sync.targetDirAdd}
@@ -1807,7 +1887,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   className="btn btn-sm btn-outline"
                   title={t.settings.browseBtn}
                   onClick={async () => {
-                    const picked = await pickDirectoryDialog();
+                    const picked = await pickDirectoryDialog(activeTargetDir || undefined);
                     if (picked) handleAddTargetDirTag(picked);
                   }}
                 >
@@ -1934,7 +2014,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             </div>
             <div className="staged-files-actions">
               <button
-                className="btn btn-primary"
+                className="btn btn-sm btn-primary btn-pill"
                 disabled={sending}
                 onClick={async () => {
                   const files = [...pendingSharedQueue];
@@ -1945,7 +2025,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 <Send size={14} /> {lang === "zh" ? "推送文件" : "Push Files"}
               </button>
               <button
-                className="btn btn-outline"
+                className="btn btn-sm btn-outline btn-pill"
                 disabled={sending}
                 onClick={() => setPendingSharedQueue([])}
               >
@@ -2004,11 +2084,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         {/* 4. Transfer History with Batch Open / Open Folder Menus & Resend (Items #1, #8 & #21) */}
         <div className="transfer-history-section">
           <div className="history-header-row">
-            <h4>
+            <h4 title={t.sync.historyHint}>
               {t.sync.historyTitle} ({history.length})
             </h4>
             {history.length > 0 && (
-              <span className="meta-tag">{t.sync.historyHint}</span>
+              <span className="meta-tag history-hint-tag">{t.sync.historyHint}</span>
             )}
           </div>
 
@@ -2038,21 +2118,18 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     className="transfer-row"
                     draggable={canDragImage || canDragFiles}
                     onDragStart={(e) => {
-                      if (canDragImage && item.image_base64) {
+                      if (canDragFiles) {
+                        e.preventDefault();
+                        startNativeFileDrag(allPaths).catch(() => {
+                          copyFilesToClipboard(allPaths).catch(() => {});
+                        });
+                      } else if (canDragImage && item.image_base64) {
                         const fname = `CineeCatch_${item.timestamp.replace(/:/g, "")}.png`;
                         e.dataTransfer.setData(
                           "DownloadURL",
                           `image/png:${fname}:${item.image_base64}`
                         );
                         e.dataTransfer.effectAllowed = "copy";
-                      } else if (canDragFiles) {
-                        // Do NOT set text/plain (prevents Windows Explorer from creating a .txt path file!)
-                        const uris = allPaths
-                          .map((fp) => `file:///${fp.replace(/\\/g, "/")}`)
-                          .join("\r\n");
-                        e.dataTransfer.setData("text/uri-list", uris);
-                        e.dataTransfer.effectAllowed = "copy";
-                        copyFilesToClipboard(allPaths).catch(() => {});
                       }
                     }}
                     onContextMenu={(e) => {
@@ -2186,7 +2263,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                         !platform.is_mobile && (
                           <>
                             <button
-                              className="btn btn-sm btn-outline"
+                              className="btn btn-sm btn-outline btn-pill"
                               onClick={(e) => {
                                 if (isMulti) {
                                   openBatchMenuAt(e, "open", allPaths);
@@ -2200,7 +2277,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                               <ExternalLink size={13} /> {t.sync.openFile}
                             </button>
                             <button
-                              className="btn btn-sm btn-ghost"
+                              className="btn btn-sm btn-ghost btn-pill"
                               onClick={(e) => {
                                 if (isMulti) {
                                   openBatchMenuAt(e, "folder", allPaths);
@@ -2215,7 +2292,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                             </button>
                             {item.direction === "outgoing" && (
                               <button
-                                className="btn btn-sm btn-ghost"
+                                className="btn btn-sm btn-ghost btn-pill"
                                 disabled={sending}
                                 title={t.sync.resendBtn}
                                 onClick={() => executeSendFilePaths(allPaths)}
@@ -2391,7 +2468,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   className="ctx-menu-item"
                   onClick={async () => {
                     setLiveClipCtxMenu(null);
-                    const dir = await pickDirectoryDialog();
+                    const dir = await pickDirectoryDialog(activeTargetDir || undefined);
                     if (!dir) return;
                     try {
                       const cnt = await copyFilesToDirectory(
@@ -2541,7 +2618,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       className="ctx-menu-item"
                       onClick={async () => {
                         setHistCtxMenu(null);
-                        const dir = await pickDirectoryDialog();
+                        const dir = await pickDirectoryDialog(activeTargetDir || undefined);
                         if (!dir) return;
                         try {
                           const count = await copyFilesToDirectory(recPaths, dir);

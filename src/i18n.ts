@@ -73,7 +73,7 @@ export const I18N = {
     ocr: {
       sourceTitle: "待识别图像",
       pasteImg: "粘贴图像",
-      pickImg: "选择图片",
+      pickImg: "选择图像",
       nativeEngine: "系统原生离线 (极速)",
       wasmEngine: "跨平台 WASM 离线",
       aiEngine: "AI 视觉大模型",

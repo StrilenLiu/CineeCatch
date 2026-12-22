@@ -2386,6 +2386,209 @@ pub fn copy_files_to_directory(file_paths: Vec<String>, dest_dir: String) -> Res
 }
 
 #[tauri::command]
+pub fn start_native_file_drag(
+    window: tauri::WebviewWindow,
+    file_paths: Vec<String>,
+) -> Result<usize, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK};
+        use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+        use windows::Win32::UI::Shell::{
+            CIDLData_CreateFromIDArray, ILCreateFromPathW, ILFree, SHDoDragDrop,
+        };
+
+        let valid_paths: Vec<PathBuf> = file_paths
+            .into_iter()
+            .map(|p| normalize_local_file_path(&p))
+            .filter(|p| p.exists())
+            .collect();
+        if valid_paths.is_empty() {
+            return Err("未找到可拖出的有效源文件（文件可能已被移动或删除）".to_string());
+        }
+        let count = valid_paths.len();
+        window
+            .run_on_main_thread(move || unsafe {
+                let mut pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(valid_paths.len());
+                for p in &valid_paths {
+                    let wide: Vec<u16> = p
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+                    if !pidl.is_null() {
+                        pidls.push(pidl as *const ITEMIDLIST);
+                    }
+                }
+                if !pidls.is_empty() {
+                    if let Ok(data_obj) =
+                        CIDLData_CreateFromIDArray(std::ptr::null(), Some(&pidls))
+                    {
+                        let _ = SHDoDragDrop(
+                            None,
+                            &data_obj,
+                            None,
+                            DROPEFFECT_COPY | DROPEFFECT_LINK,
+                        );
+                    }
+                }
+                for pidl in pidls {
+                    ILFree(Some(pidl));
+                }
+            })
+            .map_err(|e| format!("无法启动原生文件拖放: {}", e))?;
+        Ok(count)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::runtime::{AnyClass, AnyObject};
+        use objc2::{class, msg_send};
+        use std::ffi::CString;
+
+        let valid_paths: Vec<PathBuf> = file_paths
+            .into_iter()
+            .map(|p| normalize_local_file_path(&p))
+            .filter(|p| p.exists())
+            .collect();
+        if valid_paths.is_empty() {
+            return Err("未找到可拖出的有效源文件（文件可能已被移动或删除）".to_string());
+        }
+        let count = valid_paths.len();
+        let win_clone = window.clone();
+        window
+            .run_on_main_thread(move || unsafe {
+                let Ok(ns_win_ptr) = win_clone.ns_window() else {
+                    return;
+                };
+                let ns_win = ns_win_ptr as *mut AnyObject;
+                if ns_win.is_null() {
+                    return;
+                }
+                let content_view: *mut AnyObject = msg_send![ns_win, contentView];
+                if content_view.is_null() {
+                    return;
+                }
+                let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+                let current_event: *mut AnyObject = msg_send![ns_app, currentEvent];
+                if current_event.is_null() {
+                    return;
+                }
+                let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+                let items: *mut AnyObject = msg_send![class!(NSMutableArray), array];
+
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct NSPoint {
+                    x: f64,
+                    y: f64,
+                }
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct NSSize {
+                    width: f64,
+                    height: f64,
+                }
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct NSRect {
+                    origin: NSPoint,
+                    size: NSSize,
+                }
+                unsafe impl objc2::encode::Encode for NSPoint {
+                    const ENCODING: objc2::encode::Encoding =
+                        objc2::encode::Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+                }
+                unsafe impl objc2::encode::Encode for NSSize {
+                    const ENCODING: objc2::encode::Encoding =
+                        objc2::encode::Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+                }
+                unsafe impl objc2::encode::Encode for NSRect {
+                    const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Struct(
+                        "CGRect",
+                        &[NSPoint::ENCODING, NSSize::ENCODING],
+                    );
+                }
+
+                let loc: NSPoint = msg_send![current_event, locationInWindow];
+                let view_pt: NSPoint =
+                    msg_send![content_view, convertPoint: loc, fromView: std::ptr::null_mut::<AnyObject>()];
+
+                for (idx, p) in valid_paths.iter().enumerate() {
+                    let Some(s) = p.to_str() else { continue };
+                    let Ok(cstr) = CString::new(s) else { continue };
+                    let ns_str: *mut AnyObject =
+                        msg_send![class!(NSString), stringWithUTF8String: cstr.as_ptr()];
+                    let ns_url: *mut AnyObject =
+                        msg_send![class!(NSURL), fileURLWithPath: ns_str];
+                    let drag_alloc: *mut AnyObject = msg_send![class!(NSDraggingItem), alloc];
+                    let drag_item: *mut AnyObject =
+                        msg_send![drag_alloc, initWithPasteboardWriter: ns_url];
+                    let icon: *mut AnyObject = msg_send![workspace, iconForFile: ns_str];
+                    let frame = NSRect {
+                        origin: NSPoint {
+                            x: view_pt.x - 16.0 + (idx as f64) * 4.0,
+                            y: view_pt.y - 16.0 - (idx as f64) * 4.0,
+                        },
+                        size: NSSize {
+                            width: 32.0,
+                            height: 32.0,
+                        },
+                    };
+                    let _: () = msg_send![drag_item, setDraggingFrame: frame, contents: icon];
+                    let _: () = msg_send![items, addObject: drag_item];
+                }
+
+                // Register a lightweight NSDraggingSource subclass once returning NSDragOperationCopy (1)
+                let src_cls: &AnyClass = if let Some(c) = AnyClass::get(c"CineeCatchDragSource") {
+                    c
+                } else {
+                    use objc2::runtime::ClassBuilder;
+                    let mut builder = ClassBuilder::new(c"CineeCatchDragSource", class!(NSObject))
+                        .expect("register CineeCatchDragSource");
+                    extern "C" fn drag_ops(
+                        _this: &AnyObject,
+                        _cmd: objc2::runtime::Sel,
+                        _session: *mut AnyObject,
+                        _ctx: isize,
+                    ) -> usize {
+                        1 // NSDragOperationCopy
+                    }
+                    builder.add_method(
+                        objc2::sel!(draggingSession:sourceOperationMaskForDraggingContext:),
+                        drag_ops
+                            as extern "C" fn(
+                                &AnyObject,
+                                objc2::runtime::Sel,
+                                *mut AnyObject,
+                                isize,
+                            ) -> usize,
+                    );
+                    builder.register()
+                };
+                let drag_source: *mut AnyObject = msg_send![src_cls, new];
+                let _: *mut AnyObject = msg_send![
+                    content_view,
+                    beginDraggingSessionWithItems: items,
+                    event: current_event,
+                    source: drag_source
+                ];
+            })
+            .map_err(|e| format!("无法启动 macOS 原生文件拖放: {}", e))?;
+        Ok(count)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (window, file_paths);
+        Err("当前平台不支持原生拖出".to_string())
+    }
+}
+
+#[tauri::command]
 pub fn p2p_delete_history_item(
     p2p: tauri::State<'_, Arc<P2pState>>,
     id: String,

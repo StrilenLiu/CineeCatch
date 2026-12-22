@@ -24,6 +24,8 @@ pub struct AppSettings {
     pub language: String,
     /// "dark" | "light" | "system" (Default: "dark")
     pub theme: String,
+    /// "standard" | "compact" (Default: "standard", Item #20)
+    pub ui_mode: String,
     /// Saved cross-network passphrase room (auto-rejoin if non-empty)
     pub saved_room_passphrase: String,
     /// Default: "mqtts://broker.emqx.io:8883"
@@ -49,6 +51,7 @@ impl Default for AppSettings {
             board_export_pure_bg: false,
             language: "zh".to_string(),
             theme: "dark".to_string(),
+            ui_mode: "standard".to_string(),
             saved_room_passphrase: String::new(),
             relay_endpoint: "mqtts://broker.emqx.io:8883".to_string(),
             device_id: String::new(),

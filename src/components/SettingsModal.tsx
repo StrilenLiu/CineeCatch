@@ -397,7 +397,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handlePickSaveFolder = async () => {
     if (!platform.is_mobile) {
-      const d = await pickDirectoryDialog();
+      const d = await pickDirectoryDialog(saveDir || profile?.save_dir);
       if (d) setSaveDir(d);
       return;
     }
@@ -478,7 +478,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.15.0)
+            (v0.16.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -660,6 +660,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <option value="dark">{t.settings.themeDark}</option>
                   <option value="light">{t.settings.themeLight}</option>
                   <option value="system">{t.settings.themeSystem}</option>
+                </select>
+              </label>
+
+              <label>
+                <span>
+                  {form.language === "zh" ? "界面风格模式" : "Interface Mode"}
+                </span>
+                <select
+                  className="settings-select"
+                  value={form.ui_mode || "standard"}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      ui_mode: e.target.value as "standard" | "compact",
+                    })
+                  }
+                >
+                  <option value="standard">
+                    {form.language === "zh"
+                      ? "标准模式 (默认)"
+                      : "Standard Mode (Default)"}
+                  </option>
+                  <option value="compact">
+                    {form.language === "zh"
+                      ? "简洁模式 (隐藏辅助文字与冗余按钮)"
+                      : "Compact Mode (Minimal UI)"}
+                  </option>
                 </select>
               </label>
             </div>

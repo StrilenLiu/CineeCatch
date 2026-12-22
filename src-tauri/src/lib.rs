@@ -194,6 +194,7 @@ pub fn run() {
             p2p::open_file_folder,
             p2p::open_multiple_folders,
             p2p::copy_files_to_directory,
+            p2p::start_native_file_drag,
             cloud_room::cloud_get_status,
             cloud_room::cloud_join_room,
             cloud_room::cloud_leave_room,

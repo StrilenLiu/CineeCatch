@@ -4,6 +4,12 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      full_suite:
+        description: "Build full multi-platform suite (Android, Linux x64, macOS Intel-only, NSIS, AppImage)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -13,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # 1. Desktop Matrix: Windows (.msi / .exe), macOS Universal & Legacy Intel 10.15+ (.dmg), Linux (.deb / .AppImage)
+  # 1. Desktop Matrix: Slim Release (Win .msi / macOS universal.dmg / Raspberry Pi arm64.deb) + Full Suite on demand
   build-desktop:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
@@ -21,19 +27,13 @@ jobs:
       matrix:
         include:
           - platform: windows-latest
-            args: ""
+            args: "--bundles msi"
             rust_targets: ""
           - platform: macos-15
-            args: "--target universal-apple-darwin"
+            args: "--target universal-apple-darwin --bundles dmg"
             rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
-          - platform: macos-15
-            args: "--target x86_64-apple-darwin"
-            rust_targets: "x86_64-apple-darwin"
-          - platform: ubuntu-24.04
-            args: ""
-            rust_targets: ""
           - platform: ubuntu-24.04-arm
-            args: ""
+            args: "--bundles deb"
             rust_targets: ""
 
     runs-on: ${{ matrix.platform }}
@@ -124,9 +124,9 @@ jobs:
             codesign -dv --verbose=2 "$(dirname "$(dirname "$APP_BIN")")" || true
           fi
 
-  # 2. Mobile Build: Android (.apk) with Vector SVG Icon & Upload to Release
+  # 2. Mobile Build: Android (.apk) — only on full_suite dispatch (Item #10)
   build-android:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.full_suite == true
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -326,7 +326,7 @@ jobs:
               /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "$PLIST" 2>/dev/null || true
               /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :LSSupportsOpeningDocumentsInPlace" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool false" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST" 2>/dev/null || true
               /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST"

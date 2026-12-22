@@ -1272,18 +1272,34 @@ impl CloudRoomState {
         };
         let total_chunks = chunks.len() as u32;
         let started = Instant::now();
+        let high_water_pct_x100 = std::sync::atomic::AtomicU32::new(0);
+        let high_water_bytes = std::sync::atomic::AtomicU64::new(0);
 
         let emit_prog = |transferred: u64, pct: f32, speed: u64, status: &str| {
             if !is_auto_sync {
+                let (mono_bytes, mono_pct) = if status == "cancelled" || status == "error" {
+                    (transferred, pct)
+                } else {
+                    use std::sync::atomic::Ordering;
+                    let prev_b = high_water_bytes.load(Ordering::Relaxed);
+                    let nb = transferred.max(prev_b).min(total_bytes);
+                    high_water_bytes.store(nb, Ordering::Relaxed);
+
+                    let cand_x100 = (pct.clamp(0.0, 100.0) * 100.0) as u32;
+                    let prev_x100 = high_water_pct_x100.load(Ordering::Relaxed);
+                    let nx = cand_x100.max(prev_x100);
+                    high_water_pct_x100.store(nx, Ordering::Relaxed);
+                    (nb, nx as f32 / 100.0)
+                };
                 let _ = self.app_handle.emit(
                     "p2p://progress",
                     TransferProgressPayload {
                         transfer_id: transfer_id.clone(),
                         file_name: file_name.clone(),
                         direction: "outgoing".to_string(),
-                        transferred_bytes: transferred,
+                        transferred_bytes: mono_bytes,
                         total_bytes,
-                        percent: pct,
+                        percent: mono_pct,
                         speed_bps: speed,
                         status: status.to_string(),
                     },
