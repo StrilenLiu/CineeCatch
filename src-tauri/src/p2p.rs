@@ -2549,8 +2549,8 @@ pub fn start_native_file_drag(
                     use objc2::runtime::ClassBuilder;
                     let mut builder = ClassBuilder::new(c"CineeCatchDragSource", class!(NSObject))
                         .expect("register CineeCatchDragSource");
-                    extern "C" fn drag_ops(
-                        _this: &AnyObject,
+                    unsafe extern "C-unwind" fn drag_ops(
+                        _this: *mut AnyObject,
                         _cmd: objc2::runtime::Sel,
                         _session: *mut AnyObject,
                         _ctx: isize,
@@ -2560,8 +2560,8 @@ pub fn start_native_file_drag(
                     builder.add_method(
                         objc2::sel!(draggingSession:sourceOperationMaskForDraggingContext:),
                         drag_ops
-                            as extern "C" fn(
-                                &AnyObject,
+                            as unsafe extern "C-unwind" fn(
+                                *mut AnyObject,
                                 objc2::runtime::Sel,
                                 *mut AnyObject,
                                 isize,
