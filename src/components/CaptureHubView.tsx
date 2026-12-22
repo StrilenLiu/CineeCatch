@@ -418,14 +418,17 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
           </button>
 
           <button
-            className="btn btn-outline btn-lg"
+            className="btn btn-outline btn-lg compact-hide-btn"
             onClick={handlePasteFromClipboard}
           >
             <ClipboardPaste size={17} />
             <span>{t.capture.pasteBtn}</span>
           </button>
 
-          <button className="btn btn-outline btn-lg" onClick={handleImportFile}>
+          <button
+            className="btn btn-outline btn-lg compact-hide-btn"
+            onClick={handleImportFile}
+          >
             <FolderOpen size={17} />
             <span>{t.capture.importBtn}</span>
           </button>
@@ -474,12 +477,11 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
         <div
           className="preview-viewport"
           onContextMenu={(e) => {
-            if (!currentImage) return;
             e.preventDefault();
             e.stopPropagation();
             setPreviewCtxMenu({
-              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 170)),
-              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 230)),
+              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 186)),
+              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 340)),
             });
           }}
         >
@@ -611,8 +613,8 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
         </div>
       )}
 
-      {/* Preview Image Right-Click Context Menu matching all 5 buttons (Item #8) */}
-      {previewCtxMenu && currentImage && (
+      {/* Preview Right-Click Context Menu (works BOTH when empty & with image! Items #4 & #20) */}
+      {previewCtxMenu && (
         <div
           className="floating-context-menu"
           style={{ left: previewCtxMenu.x, top: previewCtxMenu.y }}
@@ -622,47 +624,89 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
             className="ctx-menu-item"
             onClick={() => {
               setPreviewCtxMenu(null);
-              handleCopyMemory();
+              handleRegionCapture();
             }}
           >
-            <ClipboardCheck size={14} /> {t.capture.copyMem}
+            <Crop size={14} /> {t.capture.regionBtn}
           </button>
           <button
             className="ctx-menu-item"
             onClick={() => {
               setPreviewCtxMenu(null);
-              handleSaveDisk();
+              handleFullCapture();
             }}
           >
-            <Download size={14} /> {t.capture.saveFile}
+            <Camera size={14} /> {t.capture.fullBtn}
           </button>
           <button
             className="ctx-menu-item"
             onClick={() => {
               setPreviewCtxMenu(null);
-              onSendToWhiteboard(currentImage);
+              handlePasteFromClipboard();
             }}
           >
-            <Palette size={14} /> {t.capture.toBoard}
+            <ClipboardPaste size={14} /> {t.capture.pasteBtn}
           </button>
           <button
             className="ctx-menu-item"
             onClick={() => {
               setPreviewCtxMenu(null);
-              onSendToOcr(currentImage);
+              handleImportFile();
             }}
           >
-            <ScanText size={14} /> {t.capture.toOcr}
+            <FolderOpen size={14} /> {t.capture.importBtn}
           </button>
-          <button
-            className="ctx-menu-item"
-            onClick={() => {
-              setPreviewCtxMenu(null);
-              onSendToAirSync(currentImage);
-            }}
-          >
-            <Send size={14} /> {t.capture.toSync}
-          </button>
+
+          {currentImage && (
+            <>
+              <div className="ctx-menu-divider" />
+              <button
+                className="ctx-menu-item"
+                onClick={() => {
+                  setPreviewCtxMenu(null);
+                  handleCopyMemory();
+                }}
+              >
+                <ClipboardCheck size={14} /> {t.capture.copyMem}
+              </button>
+              <button
+                className="ctx-menu-item"
+                onClick={() => {
+                  setPreviewCtxMenu(null);
+                  handleSaveDisk();
+                }}
+              >
+                <Download size={14} /> {t.capture.saveFile}
+              </button>
+              <button
+                className="ctx-menu-item"
+                onClick={() => {
+                  setPreviewCtxMenu(null);
+                  onSendToWhiteboard(currentImage);
+                }}
+              >
+                <Palette size={14} /> {t.capture.toBoard}
+              </button>
+              <button
+                className="ctx-menu-item"
+                onClick={() => {
+                  setPreviewCtxMenu(null);
+                  onSendToOcr(currentImage);
+                }}
+              >
+                <ScanText size={14} /> {t.capture.toOcr}
+              </button>
+              <button
+                className="ctx-menu-item"
+                onClick={() => {
+                  setPreviewCtxMenu(null);
+                  onSendToAirSync(currentImage);
+                }}
+              >
+                <Send size={14} /> {t.capture.toSync}
+              </button>
+            </>
+          )}
         </div>
       )}
 

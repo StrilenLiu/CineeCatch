@@ -478,7 +478,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.16.0)
+            (v0.17.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -1170,7 +1170,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         <div className="settings-modal-footer">
           <button className="btn btn-outline" onClick={handleCancelAndRevert}>
-            {t.settings.cancel}
+            <X size={15} /> {t.settings.cancel}
           </button>
           <button
             className="btn btn-primary"

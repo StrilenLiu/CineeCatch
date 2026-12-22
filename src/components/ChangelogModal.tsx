@@ -35,7 +35,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.16.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.17.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>底层高速抗断传输引擎重构</strong>：引入全局持久化 HTTP/2 连接池（消除多图重复 TLS 握手）、64KB 实时流式上传进度（顺滑推进永不卡死）、4 节点轮询防限流、接收端 HTTP <code>Range</code> 真断点续传下载与 4× 提速 32KB AIMD 保底通道；断点续传直接从断点百分比起跑，接收方中断新增重试横幅。
+                  </li>
+                  <li>
+                    <strong>根治 <code>Alt+S</code> 快捷键截图偶发死机</strong>：新增原子防重入锁、6 秒底层截屏超时保护并禁用隐藏窗口抢焦点，彻底杜绝快捷键连按或 WebView2 焦点死锁。
+                  </li>
+                  <li>
+                    <strong>极简模式全功能右键化 & 侧栏精修</strong>：极简模式下截图/白板/OCR 隐藏辅助按钮并全部收入空/非空完整右键菜单；左侧栏收窄、品牌字号微调、四组导航与三枚功能按钮统一对齐居中；设置窗取消与保存按钮等宽配图标。
+                  </li>
+                  <li>
+                    <strong>白板智能有效区域裁剪导出 & 宽屏 17 色自适应</strong>：无边界白板宽高双向随窗口自由缩放，导出自动按绘制有效边界裁剪并对超大尺寸安全拦截提示；桌面宽窗与手机横屏自动展开完整 17 色。
+                  </li>
+                  <li>
+                    <strong>隔空快传布局与动态流动美学升级</strong>：目标保存目录独立上移至设备与剪贴板之间；剪贴板/文本非空呈现 1px 流动彩色边框与蓝色主按钮（空态灰置禁按），待推送文件缓存框升级流动虚线边框；实时剪贴板新增「清空」胶囊按钮与右键清空；全部进度条升级流动彩色渐变，传输控制与记录小按钮全面胶囊化。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.16.0</h4>
                 <ul>
                   <li>
                     <strong>无边界无限缩放/平移专业白板（含切换保活）</strong>：白板升级为全区域自适应无边界无限画布，左键专注绘画，中键拖动平移，滚轮或左+中键同时拖拽平滑缩放，右键（手机端长按）呼出含 150% / 200% / 50% / 100% 还原的完整菜单；手机端支持双指捏合缩放与平移；切换页签绝不清空画作；桌面 10 工具紧凑居中、宽窗自动恢复完整 12 色、手机端滑杆与回退/重做/清涂鸦合并同排。
@@ -308,7 +329,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.16.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.17.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>High-Speed Anti-Drop Transfer Engine Overhaul</strong>: Added global persistent HTTP/2 connection pooling, 64KB live streaming upload progress, 4-host round-robin anti-429 rotation, receiver HTTP <code>Range</code> resumable downloads, and 4x faster 32KB AIMD fallback; breakpoint resume continues from exact saved % with receiver-side retry banner.
+                  </li>
+                  <li>
+                    <strong>Fixed <code>Alt+S</code> Global Capture Freeze</strong>: Added atomic re-entrancy guard, 6s capture timeout, and non-focused hidden overlay creation to eliminate Windows WebView2 deadlocks.
+                  </li>
+                  <li>
+                    <strong>Full Right-Click Compact Mode & Refined Sidebar</strong>: Compact mode moves secondary buttons into empty/non-empty context menus across Capture, Whiteboard, and OCR; slimmer centered sidebar with unified button alignment; equal-width Settings Cancel/Save buttons with icons.
+                  </li>
+                  <li>
+                    <strong>Whiteboard Smart Bounding-Box Export & 17-Color Wide Palette</strong>: Responsive width & height scaling, automatic content bounding-box cropping with oversize protection, and expanded 17-color palette on wide/landscape viewports.
+                  </li>
+                  <li>
+                    <strong>AirSync Layout, Flowing Borders & Clear Clipboard</strong>: Promoted Target Save Directory into its own standalone card; animated flowing borders on active clipboard, text composer, and staged files box; added "Clear" pill button for clipboard, flowing progress bars, and uniform 1px active peer borders.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.16.0</h4>
                 <ul>
                   <li>
                     <strong>Borderless Infinite Pan/Zoom Whiteboard & Guaranteed Tab Persistence</strong>: Full-area responsive infinite canvas with left-click draw, middle-drag pan, wheel or left+middle smooth zoom, right-click / mobile long-press zoom presets (150% / 200% / 50% / Reset 100%), and mobile 2-finger pinch-zoom & pan; drawings never clear across tab switches.

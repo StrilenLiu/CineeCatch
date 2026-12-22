@@ -2605,6 +2605,27 @@ pub fn p2p_clear_history(p2p: tauri::State<'_, Arc<P2pState>>) -> Vec<TransferRe
     Vec::new()
 }
 
+/// Clear both the OS clipboard and CineeCatch Live Shared Clipboard state
+#[tauri::command]
+pub fn p2p_clear_clipboard(p2p: tauri::State<'_, Arc<P2pState>>) -> LiveClipboardState {
+    *p2p.suppress_auto_sync_until.write() = Instant::now() + Duration::from_secs(2);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.clear();
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri_plugin_clipboard_manager::ClipboardExt;
+        let _ = p2p.app_handle.clipboard().write_text(String::new());
+    }
+    *p2p.last_clipboard_fingerprint.write() = String::new();
+    let empty = LiveClipboardState::default();
+    p2p.update_live_clipboard(empty.clone());
+    empty
+}
+
 /// Expand dropped files & folders into a flat list of regular file paths
 #[tauri::command]
 pub fn expand_paths_recursive(paths: Vec<String>) -> Vec<String> {

@@ -175,6 +175,7 @@ pub fn run() {
             p2p::p2p_sync_clipboard_once,
             p2p::p2p_delete_history_item,
             p2p::p2p_clear_history,
+            p2p::p2p_clear_clipboard,
             p2p::expand_paths_recursive,
             p2p::copy_files_to_clipboard,
             p2p::push_current_clipboard_all,

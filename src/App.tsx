@@ -506,13 +506,13 @@ export const App: React.FC = () => {
 
         <div className="sidebar-footer">
           <button
-            className="btn btn-ghost btn-block sidebar-util-btn"
+            className="btn btn-outline btn-block sidebar-util-btn"
             onClick={() => setGuideOpen(true)}
           >
             <BookOpen size={15} /> {t.nav.userGuide}
           </button>
           <button
-            className="btn btn-ghost btn-block sidebar-util-btn"
+            className="btn btn-outline btn-block sidebar-util-btn"
             onClick={() => setChangelogOpen(true)}
           >
             <History size={15} /> {t.nav.changelog}

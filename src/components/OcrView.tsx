@@ -105,17 +105,24 @@ export const OcrView: React.FC<OcrViewProps> = ({
   const [imgCtxMenu, setImgCtxMenu] = useState<{ x: number; y: number } | null>(
     null
   );
+  const [resultCtxMenu, setResultCtxMenu] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
 
   useEffect(() => {
-    if (!imgCtxMenu) return;
-    const close = () => setImgCtxMenu(null);
+    if (!imgCtxMenu && !resultCtxMenu) return;
+    const close = () => {
+      setImgCtxMenu(null);
+      setResultCtxMenu(null);
+    };
     window.addEventListener("click", close);
     window.addEventListener("scroll", close, true);
     return () => {
       window.removeEventListener("click", close);
       window.removeEventListener("scroll", close, true);
     };
-  }, [imgCtxMenu]);
+  }, [imgCtxMenu, resultCtxMenu]);
 
   useEffect(() => {
     const syncPrefs = () => {
@@ -252,7 +259,7 @@ export const OcrView: React.FC<OcrViewProps> = ({
           <h3>
             <ScanText size={18} className="accent-icon" /> {t.ocr.sourceTitle}
           </h3>
-          <div className="action-btn-group">
+          <div className="action-btn-group compact-hide-btn">
             <button
               className="btn btn-sm btn-outline btn-pill"
               onClick={handlePasteImg}
@@ -290,12 +297,12 @@ export const OcrView: React.FC<OcrViewProps> = ({
         <div
           className="ocr-image-box"
           onContextMenu={(e) => {
-            if (!sourceImage) return;
             e.preventDefault();
             e.stopPropagation();
+            setResultCtxMenu(null);
             setImgCtxMenu({
-              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 156)),
-              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 96)),
+              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 186)),
+              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 320)),
             });
           }}
         >
@@ -335,14 +342,14 @@ export const OcrView: React.FC<OcrViewProps> = ({
             <WrapText size={14} /> {t.ocr.mergeLines}
           </button>
           <button
-            className="btn btn-sm btn-outline"
+            className="btn btn-sm btn-outline compact-hide-btn"
             disabled={!editableText}
             onClick={() => onSendTextToAirSync(editableText)}
           >
             <Send size={14} /> {t.ocr.beamText}
           </button>
           <button
-            className="btn btn-sm btn-secondary"
+            className="btn btn-sm btn-secondary compact-hide-btn"
             disabled={!editableText}
             onClick={handleExportTxt}
           >
@@ -364,6 +371,15 @@ export const OcrView: React.FC<OcrViewProps> = ({
             title={t.ocr.placeholder}
             value={editableText}
             onChange={(e) => setEditableText(e.target.value)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setImgCtxMenu(null);
+              setResultCtxMenu({
+                x: Math.max(8, Math.min(e.clientX, window.innerWidth - 176)),
+                y: Math.max(8, Math.min(e.clientY, window.innerHeight - 200)),
+              });
+            }}
             onBlur={() => {
               if (!editableText) setEditingResult(false);
             }}
@@ -373,6 +389,15 @@ export const OcrView: React.FC<OcrViewProps> = ({
             className="ocr-result-empty-box"
             title={t.ocr.placeholder}
             onClick={() => setEditingResult(true)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setImgCtxMenu(null);
+              setResultCtxMenu({
+                x: Math.max(8, Math.min(e.clientX, window.innerWidth - 176)),
+                y: Math.max(8, Math.min(e.clientY, window.innerHeight - 200)),
+              });
+            }}
           >
             <div className="empty-placeholder">
               <FileText size={40} strokeWidth={1.4} />
@@ -381,93 +406,128 @@ export const OcrView: React.FC<OcrViewProps> = ({
           </div>
         )}
       </section>
-      {imgCtxMenu && sourceImage && (
+      {imgCtxMenu && (
         <div
           className="floating-context-menu"
           style={{
-            left: Math.max(8, Math.min(imgCtxMenu.x, window.innerWidth - 170)),
-            top: Math.max(8, Math.min(imgCtxMenu.y, window.innerHeight - 250)),
+            left: Math.max(8, Math.min(imgCtxMenu.x, window.innerWidth - 186)),
+            top: Math.max(8, Math.min(imgCtxMenu.y, window.innerHeight - 330)),
           }}
           onClick={(e) => e.stopPropagation()}
         >
           <button
             className="ctx-menu-item"
-            onClick={async () => {
+            onClick={() => {
               setImgCtxMenu(null);
-              try {
-                await copyImageToClipboard(sourceImage);
-                onToast(
-                  lang === "zh" ? "图像已复制到剪贴板" : "Image copied",
-                  "success"
-                );
-              } catch (err) {
-                onToast(String(err), "error");
-              }
+              handlePasteImg();
             }}
           >
-            <ClipboardCheck size={14} /> {t.capture.copyMem}
+            <ClipboardPaste size={14} /> {t.ocr.pasteImg}
           </button>
           <button
             className="ctx-menu-item"
-            onClick={async () => {
-              setImgCtxMenu(null);
-              try {
-                const saved = await saveImageWithDialog(
-                  sourceImage,
-                  formatCineeCatchFilename("Image", "png")
-                );
-                if (saved) {
-                  onToast(
-                    lang === "zh" ? `已保存至：${saved}` : `Saved: ${saved}`,
-                    "success"
-                  );
-                }
-              } catch (err) {
-                onToast(String(err), "error");
-              }
-            }}
-          >
-            <Download size={14} /> {t.capture.saveFile}
-          </button>
-          {onSendImageToWhiteboard && (
-            <button
-              className="ctx-menu-item"
-              onClick={() => {
-                setImgCtxMenu(null);
-                onSendImageToWhiteboard(sourceImage);
-              }}
-            >
-              <Palette size={14} /> {t.capture.toBoard}
-            </button>
-          )}
-          {onSendImageToAirSync && (
-            <button
-              className="ctx-menu-item"
-              onClick={() => {
-                setImgCtxMenu(null);
-                onSendImageToAirSync(sourceImage);
-              }}
-            >
-              <Send size={14} /> {t.capture.toSync}
-            </button>
-          )}
-          <div className="ctx-menu-divider" />
-          <button
-            className="ctx-menu-item danger"
             onClick={() => {
               setImgCtxMenu(null);
-              onSetSourceImage(null);
-              setOcrResult(null);
-              setEditableText("");
-              setEditingResult(false);
-              onToast(
-                lang === "zh" ? "已清除待识别图像" : "Cleared OCR image",
-                "info"
-              );
+              handleImportImg();
             }}
           >
-            <Trash2 size={14} /> {lang === "zh" ? "清除图像" : "Clear Image"}
+            <FolderOpen size={14} /> {t.ocr.pickImg}
           </button>
+          <button
+            className="ctx-menu-item"
+            disabled={!sourceImage || running}
+            onClick={() => {
+              setImgCtxMenu(null);
+              runOcr();
+            }}
+          >
+            <ScanText size={14} /> {t.ocr.startBtn}
+          </button>
+
+          {sourceImage && (
+            <>
+              <div className="ctx-menu-divider" />
+              <button
+                className="ctx-menu-item"
+                onClick={async () => {
+                  setImgCtxMenu(null);
+                  try {
+                    await copyImageToClipboard(sourceImage);
+                    onToast(
+                      lang === "zh" ? "图像已复制到剪贴板" : "Image copied",
+                      "success"
+                    );
+                  } catch (err) {
+                    onToast(String(err), "error");
+                  }
+                }}
+              >
+                <ClipboardCheck size={14} /> {t.capture.copyMem}
+              </button>
+              <button
+                className="ctx-menu-item"
+                onClick={async () => {
+                  setImgCtxMenu(null);
+                  try {
+                    const saved = await saveImageWithDialog(
+                      sourceImage,
+                      formatCineeCatchFilename("Image", "png")
+                    );
+                    if (saved) {
+                      onToast(
+                        lang === "zh" ? `已保存至：${saved}` : `Saved: ${saved}`,
+                        "success"
+                      );
+                    }
+                  } catch (err) {
+                    onToast(String(err), "error");
+                  }
+                }}
+              >
+                <Download size={14} /> {t.capture.saveFile}
+              </button>
+              {onSendImageToWhiteboard && (
+                <button
+                  className="ctx-menu-item"
+                  onClick={() => {
+                    setImgCtxMenu(null);
+                    onSendImageToWhiteboard(sourceImage);
+                  }}
+                >
+                  <Palette size={14} /> {t.capture.toBoard}
+                </button>
+              )}
+              {onSendImageToAirSync && (
+                <button
+                  className="ctx-menu-item"
+                  onClick={() => {
+                    setImgCtxMenu(null);
+                    onSendImageToAirSync(sourceImage);
+                  }}
+                >
+                  <Send size={14} /> {t.capture.toSync}
+                </button>
+              )}
+              <div className="ctx-menu-divider" />
+              <button
+                className="ctx-menu-item danger"
+                onClick={() => {
+                  setImgCtxMenu(null);
+                  onSetSourceImage(null);
+                  setOcrResult(null);
+                  setEditableText("");
+                  setEditingResult(false);
+                  onToast(
+                    lang === "zh" ? "已清除待识别图像" : "Cleared OCR image",
+                    "info"
+                  );
+                }}
+              >
+                <Trash2 size={14} /> {lang === "zh" ? "清除图像" : "Clear Image"}
+              </button>
+            </>
+          )}
+          <div className="ctx-menu-divider" />
           <button
             className="ctx-menu-item"
             onClick={() => {
@@ -476,6 +536,55 @@ export const OcrView: React.FC<OcrViewProps> = ({
             }}
           >
             <RefreshCw size={14} /> {lang === "zh" ? "刷新" : "Reload"}
+          </button>
+        </div>
+      )}
+
+      {resultCtxMenu && (
+        <div
+          className="floating-context-menu"
+          style={{ left: resultCtxMenu.x, top: resultCtxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="ctx-menu-item"
+            disabled={!editableText}
+            onClick={() => {
+              setResultCtxMenu(null);
+              handleMergeLines();
+            }}
+          >
+            <WrapText size={14} /> {t.ocr.mergeLines}
+          </button>
+          <button
+            className="ctx-menu-item"
+            disabled={!editableText}
+            onClick={() => {
+              setResultCtxMenu(null);
+              onSendTextToAirSync(editableText);
+            }}
+          >
+            <Send size={14} /> {t.ocr.beamText}
+          </button>
+          <button
+            className="ctx-menu-item"
+            disabled={!editableText}
+            onClick={() => {
+              setResultCtxMenu(null);
+              handleExportTxt();
+            }}
+          >
+            <Download size={14} /> {t.ocr.exportDoc}
+          </button>
+          <button
+            className="ctx-menu-item"
+            disabled={!editableText}
+            onClick={() => {
+              setResultCtxMenu(null);
+              handleCopyResult();
+            }}
+          >
+            <ClipboardCheck size={14} /> {t.ocr.copyAll}
           </button>
         </div>
       )}

@@ -622,6 +622,22 @@ export async function p2pClearHistory(): Promise<TransferRecord[]> {
   return invoke<TransferRecord[]>("p2p_clear_history");
 }
 
+export async function p2pClearClipboard(): Promise<LiveClipboardState> {
+  if (!isTauriRuntime()) {
+    return {
+      kind: "empty",
+      source_device: "",
+      sync_state: "local",
+      summary: "",
+      file_names: [],
+      file_paths: [],
+      size_bytes: 0,
+      updated_at: "",
+    };
+  }
+  return invoke<LiveClipboardState>("p2p_clear_clipboard");
+}
+
 export async function pushCurrentClipboardAll(params: {
   targetLanIds: string[];
   targetCloudIds: string[];

@@ -208,6 +208,7 @@ impl DetectedClipboard {
 pub struct CaptureState {
     pub latest_snapshot: RwLock<Option<CapturedScreenPayload>>,
     pub restore_main_on_close: RwLock<bool>,
+    pub capture_in_progress: std::sync::atomic::AtomicBool,
 }
 
 impl CaptureState {
@@ -215,6 +216,7 @@ impl CaptureState {
         Arc::new(Self {
             latest_snapshot: RwLock::new(None),
             restore_main_on_close: RwLock::new(false),
+            capture_in_progress: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -1574,6 +1576,23 @@ pub async fn trigger_region_capture_flow(
 ) -> Result<(), String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        use std::sync::atomic::Ordering;
+        // Strict re-entrancy guard: prevents Alt+S key-repeat / rapid presses from deadlocking WebView2!
+        if cap_state
+            .capture_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Ok(());
+        }
+        struct CaptureInProgressGuard(Arc<CaptureState>);
+        impl Drop for CaptureInProgressGuard {
+            fn drop(&mut self) {
+                self.0.capture_in_progress.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = CaptureInProgressGuard(cap_state.clone());
+
         if let Some(existing) = app.get_webview_window("capture-overlay") {
             let _ = existing.show();
             let _ = existing.set_focus();
@@ -1595,17 +1614,24 @@ pub async fn trigger_region_capture_flow(
 
         let app_for_snap = app.clone();
         // When user selects Split (-1) or Merged (-2) multi-display mode, Region Capture spans ALL monitors
-        // so user can draw a crop box freely on ANY monitor or across monitor seams! (Item #4)
+        // so user can draw a crop box freely on ANY monitor or across monitor seams!
         let effective_monitor_id = if monitor_id == Some(-1) {
             Some(-2)
         } else {
             monitor_id
         };
-        let snap_res =
-            tokio::task::spawn_blocking(move || capture_monitor_snapshot(&app_for_snap, effective_monitor_id))
-                .await
-                .map_err(|e| format!("截图线程异常: {}", e))
-                .and_then(|r| r);
+        let snap_res = match tokio::time::timeout(
+            Duration::from_secs(6),
+            tokio::task::spawn_blocking(move || {
+                capture_monitor_snapshot(&app_for_snap, effective_monitor_id)
+            }),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => Err(format!("截图线程异常: {}", e)),
+            Err(_) => Err("截屏超时，请重试".to_string()),
+        };
 
         let snapshot = match snap_res {
             Ok(s) => s,
@@ -1650,7 +1676,7 @@ pub async fn trigger_region_capture_flow(
         .shadow(false)
         .resizable(false)
         .visible(false)
-        .focused(true)
+        .focused(false)
         .build()
         .map_err(|e| format!("创建全屏框选窗口失败: {}", e))?;
 

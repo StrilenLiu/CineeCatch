@@ -56,6 +56,7 @@ import {
   openMultipleFiles,
   openMultipleFolders,
   openReceivedFile,
+  p2pClearClipboard,
   p2pClearHistory,
   p2pDeleteHistoryItem,
   p2pGetStatus,
@@ -327,6 +328,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const [peerPinInput, setPeerPinInput] = useState("");
   const [activeProgress, setActiveProgress] =
     useState<TransferProgressPayload | null>(null);
+  const [incomingInterrupted, setIncomingInterrupted] = useState<{
+    fileName: string;
+    percent: number;
+  } | null>(null);
+  const resumeFloorByFileRef = useRef<Map<string, number>>(new Map());
   const [batchProgress, setBatchProgress] = useState<{
     currentIndex: number;
     totalFiles: number;
@@ -557,22 +563,45 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
     subscribeTauriEvent<TransferProgressPayload>("p2p://progress", (prog) => {
       if (prog.status === "cancelled" || prog.status === "error") {
+        if (prog.direction === "incoming" && prog.status === "error") {
+          setIncomingInterrupted({
+            fileName: prog.file_name,
+            percent: Math.max(
+              prog.percent,
+              resumeFloorByFileRef.current.get(prog.file_name) || 0
+            ),
+          });
+        }
         setTimeout(() => setActiveProgress(null), 900);
       } else if (prog.status === "completed" || prog.percent >= 100) {
+        resumeFloorByFileRef.current.delete(prog.file_name);
+        setIncomingInterrupted(null);
         setActiveProgress(prog);
         setTimeout(() => setActiveProgress(null), 900);
       } else {
+        setIncomingInterrupted(null);
         setActiveProgress((prev) => {
-          // Strict monotonic guard per transfer_id so progress NEVER jumps back to 0%
-          if (
+          // Strict monotonic guard per file_name so retries & breakpoint resumes NEVER jump back to 0%!
+          const prevFloor = resumeFloorByFileRef.current.get(prog.file_name) || 0;
+          const samePrev =
             prev &&
-            prev.transfer_id === prog.transfer_id &&
-            prog.status === "transferring" &&
-            prog.percent < prev.percent
-          ) {
-            return { ...prog, percent: prev.percent, transferred_bytes: Math.max(prev.transferred_bytes, prog.transferred_bytes) };
-          }
-          return prog;
+            (prev.transfer_id === prog.transfer_id ||
+              prev.file_name === prog.file_name)
+              ? prev.percent
+              : 0;
+          const nextPct =
+            prog.status === "transferring"
+              ? Math.max(prog.percent, prevFloor, samePrev)
+              : prog.percent;
+          resumeFloorByFileRef.current.set(prog.file_name, nextPct);
+          return {
+            ...prog,
+            percent: nextPct,
+            transferred_bytes:
+              prev && prev.file_name === prog.file_name
+                ? Math.max(prev.transferred_bytes, prog.transferred_bytes)
+                : prog.transferred_bytes,
+          };
         });
       }
     }).then((fn) => (unlistenProgress = fn));
@@ -1521,7 +1550,98 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         )}
       </section>
 
-      {/* Live File Streaming Progress Bar with Pause / Resume / Stop / Retry (Item #1) */}
+      {/* STANDALONE SECTION: Target Destination Folder Tags (Moved between Peers & Live Clipboard per Item #13) */}
+      <section
+        className="glass-card target-dir-standalone-card"
+        title={t.sync.targetDirTooltip}
+      >
+        <div className="target-dir-header">
+          <span className="target-dir-label">
+            <FolderOpen size={14} className="accent-icon" />{" "}
+            <strong>{t.sync.targetDirTitle}</strong>
+          </span>
+          <button
+            className="btn btn-sm btn-outline btn-pill target-dir-add-btn"
+            onClick={() => setAddingTargetDir((v) => !v)}
+          >
+            <FolderPlus size={13} /> {t.sync.targetDirAdd}
+          </button>
+        </div>
+
+        <div className="target-dir-chips">
+          <button
+            className={`dir-tag-chip ${activeTargetDir === "" ? "active" : ""}`}
+            onClick={() => handleSelectTargetDir("")}
+          >
+            {t.sync.targetDirDefault}
+          </button>
+          {targetDirTags.map((dir) => (
+            <div
+              key={dir}
+              className={`dir-tag-chip ${activeTargetDir === dir ? "active" : ""}`}
+              title={`${dir} (${lang === "zh" ? "点选后 Ctrl+C 复制，右键可复制/删除" : "Ctrl+C to copy, right-click for menu"})`}
+              onClick={() =>
+                handleSelectTargetDir(activeTargetDir === dir ? "" : dir)
+              }
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                handleSelectTargetDir(dir);
+                setDirTagCtxMenu({
+                  x: Math.max(8, Math.min(e.clientX, window.innerWidth - 150)),
+                  y: Math.max(8, Math.min(e.clientY, window.innerHeight - 96)),
+                  dir,
+                });
+              }}
+            >
+              <span className="dir-tag-text">{dir}</span>
+              <span
+                className="dir-tag-del"
+                title={lang === "zh" ? "删除标签" : "Delete tag"}
+                onClick={(e) => handleRemoveTargetDirTag(dir, e)}
+              >
+                ×
+              </span>
+            </div>
+          ))}
+        </div>
+
+        {addingTargetDir && (
+          <div className="target-dir-creator">
+            <input
+              type="text"
+              autoFocus
+              placeholder={t.sync.targetDirPlaceholder}
+              value={newTargetDirInput}
+              onChange={(e) => setNewTargetDirInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") handleAddTargetDirTag();
+                if (e.key === "Escape") setAddingTargetDir(false);
+              }}
+            />
+            {!platform.is_mobile && (
+              <button
+                className="btn btn-sm btn-outline btn-pill"
+                title={t.settings.browseBtn}
+                onClick={async () => {
+                  const picked = await pickDirectoryDialog(activeTargetDir || undefined);
+                  if (picked) handleAddTargetDirTag(picked);
+                }}
+              >
+                <FolderOpen size={13} />
+              </button>
+            )}
+            <button
+              className="btn btn-sm btn-primary btn-pill"
+              onClick={() => handleAddTargetDirTag()}
+            >
+              +
+            </button>
+          </div>
+        )}
+      </section>
+
+      {/* Live File Streaming Progress Bar with Centered Pill Controls & Dual Bars (Items #9, #10, #11, #18) */}
       {activeProgress && (
         <div
           className={`glass-card transfer-progress-banner ${
@@ -1556,44 +1676,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 {formatBytes(activeProgress.total_bytes)} (
                 {activeProgress.percent.toFixed(1)}%)
               </span>
-              {activeProgress.direction === "outgoing" && (
-                <div className="action-btn-group">
-                  {activeProgress.status === "paused" ? (
-                    <button
-                      className="btn btn-sm btn-primary"
-                      onClick={handleResumeCurrentTransfer}
-                    >
-                      <Play size={12} /> {t.sync.resumeBtn}
-                    </button>
-                  ) : (
-                    <button
-                      className="btn btn-sm btn-outline"
-                      onClick={handlePauseCurrentTransfer}
-                    >
-                      <Pause size={12} /> {t.sync.pauseBtn}
-                    </button>
-                  )}
-                  {activeProgress.status === "stalled" && lastFileBatch && (
-                    <button
-                      className="btn btn-sm btn-secondary"
-                      onClick={handleRetryStalledTransfer}
-                    >
-                      <RotateCcw size={12} /> {t.sync.retryBtn}
-                    </button>
-                  )}
-                  <button
-                    className="btn btn-sm btn-danger-outline"
-                    onClick={handleStopCurrentTransfer}
-                  >
-                    <Square size={12} /> {t.sync.stopBtn}
-                  </button>
-                </div>
-              )}
             </div>
           </div>
+
           <div className="prog-track">
             <div
-              className="prog-fill"
+              className="prog-fill prog-fill-flowing"
               style={{ width: `${Math.min(100, activeProgress.percent)}%` }}
             />
           </div>
@@ -1620,7 +1708,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               </div>
               <div className="prog-track prog-track-batch">
                 <div
-                  className="prog-fill prog-fill-batch"
+                  className="prog-fill prog-fill-batch prog-fill-flowing"
                   style={{
                     width: `${Math.min(
                       100,
@@ -1634,6 +1722,98 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               </div>
             </div>
           )}
+
+          <div className="prog-controls-centered">
+            {activeProgress.direction === "outgoing" ? (
+              <>
+                {activeProgress.status === "paused" ? (
+                  <button
+                    className="btn btn-sm btn-primary btn-pill"
+                    onClick={handleResumeCurrentTransfer}
+                  >
+                    <Play size={12} /> {t.sync.resumeBtn}
+                  </button>
+                ) : (
+                  <button
+                    className="btn btn-sm btn-outline btn-pill"
+                    onClick={handlePauseCurrentTransfer}
+                  >
+                    <Pause size={12} /> {t.sync.pauseBtn}
+                  </button>
+                )}
+                {lastFileBatch && (
+                  <button
+                    className="btn btn-sm btn-secondary btn-pill"
+                    onClick={handleRetryStalledTransfer}
+                  >
+                    <RotateCcw size={12} /> {t.sync.retryBtn}
+                  </button>
+                )}
+                <button
+                  className="btn btn-sm btn-danger-outline btn-pill"
+                  onClick={handleStopCurrentTransfer}
+                >
+                  <Square size={12} /> {t.sync.stopBtn}
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  className="btn btn-sm btn-secondary btn-pill"
+                  onClick={refreshStatus}
+                >
+                  <RotateCcw size={12} /> {lang === "zh" ? "刷新重连" : "Reconnect"}
+                </button>
+                <button
+                  className="btn btn-sm btn-danger-outline btn-pill"
+                  onClick={handleStopCurrentTransfer}
+                >
+                  <Square size={12} /> {t.sync.stopBtn}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Receiver Interruption Retry Banner (Item #11) */}
+      {incomingInterrupted && !activeProgress && (
+        <div className="glass-card retry-banner">
+          <div className="retry-info">
+            <AlertTriangle size={15} className="warn-icon" />
+            <span>
+              <strong>
+                {lang === "zh" ? "接收中断" : "Receive Interrupted"}:
+              </strong>{" "}
+              {incomingInterrupted.fileName} (
+              {incomingInterrupted.percent.toFixed(0)}%) —{" "}
+              {lang === "zh"
+                ? "已保留断点缓存，可刷新连接或请发送方重试续传"
+                : "Breakpoint cached; refresh to resume"}
+            </span>
+          </div>
+          <div className="action-btn-group">
+            <button
+              className="btn btn-sm btn-primary btn-pill"
+              onClick={async () => {
+                await refreshStatus();
+                onToast(
+                  lang === "zh"
+                    ? "已刷新通道并就绪断点续传"
+                    : "Link refreshed & ready to resume",
+                  "info"
+                );
+              }}
+            >
+              <RotateCcw size={13} /> {t.sync.retryBtn}
+            </button>
+            <button
+              className="btn btn-sm btn-ghost btn-pill"
+              onClick={() => setIncomingInterrupted(null)}
+            >
+              <X size={14} />
+            </button>
+          </div>
         </div>
       )}
 
@@ -1666,12 +1846,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
       {/* MAIN WORKBENCH: Live Shared Clipboard + Action Buttons + Text Composer + History */}
       <section className="glass-card beam-composer-card">
-        {/* 1. Exclusive Top Zone: Live Real-Time Shared Clipboard (Right-click full actions menu per Item #6) */}
+        {/* 1. Exclusive Top Zone: Live Real-Time Shared Clipboard (Flowing border when non-empty + Clear pill btn! Items #14 & #22) */}
         <div
           data-drop-zone="live-clipboard"
           className={`live-clipboard-zone ${
-            dropHover?.kind === "live-clipboard" ? "drop-active" : ""
-          }`}
+            liveClip.kind !== "empty" ? "flowing-active-border" : ""
+          } ${dropHover?.kind === "live-clipboard" ? "drop-active" : ""}`}
           onContextMenu={(e) => {
             if (liveClip.kind === "empty") return;
             e.preventDefault();
@@ -1680,7 +1860,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             setBatchMenu(null);
             setLiveClipCtxMenu({
               x: Math.max(8, Math.min(e.clientX, window.innerWidth - 196)),
-              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 250)),
+              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 280)),
             });
           }}
           title={
@@ -1720,6 +1900,21 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 )
               )}
             </div>
+            {liveClip.kind !== "empty" && (
+              <button
+                className="btn btn-sm btn-outline btn-pill"
+                onClick={async () => {
+                  const empty = await p2pClearClipboard();
+                  setLiveClip(empty);
+                  onToast(
+                    lang === "zh" ? "已清空剪贴板" : "Clipboard cleared",
+                    "info"
+                  );
+                }}
+              >
+                <Trash2 size={12} /> {lang === "zh" ? "清空" : "Clear"}
+              </button>
+            )}
           </div>
 
           {liveClip.kind === "empty" ? (
@@ -1741,7 +1936,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   />
                   <div className="action-btn-group">
                     <button
-                      className="btn btn-sm btn-outline"
+                      className="btn btn-sm btn-outline btn-pill"
                       onClick={() =>
                         onOpenImageInWhiteboard(liveClip.image_base64!)
                       }
@@ -1749,13 +1944,13 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       <Palette size={13} /> {t.capture.toBoard}
                     </button>
                     <button
-                      className="btn btn-sm btn-outline"
+                      className="btn btn-sm btn-outline btn-pill"
                       onClick={() => onOpenImageInOcr(liveClip.image_base64!)}
                     >
                       <ScanText size={13} /> {t.capture.toOcr}
                     </button>
                     <button
-                      className="btn btn-sm btn-ghost"
+                      className="btn btn-sm btn-outline btn-pill"
                       onClick={() =>
                         saveImageWithDialog(liveClip.image_base64!)
                       }
@@ -1778,7 +1973,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   {!platform.is_mobile && liveClip.file_paths.length > 0 && (
                     <div className="action-btn-group">
                       <button
-                        className="btn btn-sm btn-outline"
+                        className="btn btn-sm btn-outline btn-pill"
                         onClick={(e) => {
                           if (liveClip.file_paths.length > 1) {
                             openBatchMenuAt(e, "open", liveClip.file_paths);
@@ -1792,7 +1987,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                         <ExternalLink size={13} /> {t.sync.openFile}
                       </button>
                       <button
-                        className="btn btn-sm btn-ghost"
+                        className="btn btn-sm btn-outline btn-pill"
                         onClick={(e) => {
                           if (liveClip.file_paths.length > 1) {
                             openBatchMenuAt(e, "folder", liveClip.file_paths);
@@ -1813,103 +2008,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           )}
         </div>
 
-        {/* Target Destination Folder Tags Box (Item #3) */}
-        <div
-          className="target-dir-tags-box"
-          title={t.sync.targetDirTooltip}
-        >
-          <div className="target-dir-header">
-            <span className="target-dir-label">
-              <FolderOpen size={14} className="accent-icon" />{" "}
-              <strong>{t.sync.targetDirTitle}</strong>
-            </span>
-            <button
-              className="btn btn-sm btn-outline btn-pill target-dir-add-btn"
-              onClick={() => setAddingTargetDir((v) => !v)}
-            >
-              <FolderPlus size={13} /> {t.sync.targetDirAdd}
-            </button>
-          </div>
-
-          <div className="target-dir-chips">
-            <button
-              className={`dir-tag-chip ${activeTargetDir === "" ? "active" : ""}`}
-              onClick={() => handleSelectTargetDir("")}
-            >
-              {t.sync.targetDirDefault}
-            </button>
-            {targetDirTags.map((dir) => (
-              <div
-                key={dir}
-                className={`dir-tag-chip ${activeTargetDir === dir ? "active" : ""}`}
-                title={`${dir} (${lang === "zh" ? "点选后 Ctrl+C 复制，右键可复制/删除" : "Ctrl+C to copy, right-click for menu"})`}
-                onClick={() =>
-                  handleSelectTargetDir(activeTargetDir === dir ? "" : dir)
-                }
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  handleSelectTargetDir(dir);
-                  setDirTagCtxMenu({
-                    x: Math.max(8, Math.min(e.clientX, window.innerWidth - 150)),
-                    y: Math.max(8, Math.min(e.clientY, window.innerHeight - 96)),
-                    dir,
-                  });
-                }}
-              >
-                <span className="dir-tag-text">{dir}</span>
-                <span
-                  className="dir-tag-del"
-                  title={lang === "zh" ? "删除标签" : "Delete tag"}
-                  onClick={(e) => handleRemoveTargetDirTag(dir, e)}
-                >
-                  ×
-                </span>
-              </div>
-            ))}
-          </div>
-
-          {addingTargetDir && (
-            <div className="target-dir-creator">
-              <input
-                type="text"
-                autoFocus
-                placeholder={t.sync.targetDirPlaceholder}
-                value={newTargetDirInput}
-                onChange={(e) => setNewTargetDirInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") handleAddTargetDirTag();
-                  if (e.key === "Escape") setAddingTargetDir(false);
-                }}
-              />
-              {!platform.is_mobile && (
-                <button
-                  className="btn btn-sm btn-outline"
-                  title={t.settings.browseBtn}
-                  onClick={async () => {
-                    const picked = await pickDirectoryDialog(activeTargetDir || undefined);
-                    if (picked) handleAddTargetDirTag(picked);
-                  }}
-                >
-                  <FolderOpen size={13} />
-                </button>
-              )}
-              <button
-                className="btn btn-sm btn-primary"
-                onClick={() => handleAddTargetDirTag()}
-              >
-                +
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* 2. Standard Full-Width Action Buttons matching OCR Start Button style (Item #2 & #8) */}
+        {/* 2. Standard Full-Width Action Buttons: Blue when clipboard non-empty, disabled gray when empty! (Item #13) */}
         <div className="quick-beam-2col">
           <button
-            className="btn btn-secondary btn-block sync-wide-std-btn"
+            className={`btn btn-block sync-wide-std-btn ${
+              liveClip.kind !== "empty" ? "btn-primary" : "btn-disabled-gray"
+            }`}
             title={t.sync.pushClipSub}
-            disabled={sending}
+            disabled={sending || liveClip.kind === "empty"}
             onClick={handleForcePushClipboard}
           >
             <ClipboardList size={16} />
@@ -1983,9 +2089,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           )}
         </div>
 
-        {/* Temporary Staged Files Cache Box (Items #14 & #15: appears after picking files or WeChat share!) */}
+        {/* Temporary Staged Files Cache Box with Flowing Dashed Border (Item #15) */}
         {pendingSharedQueue.length > 0 && (
-          <div className="staged-files-cache-box">
+          <div className="staged-files-cache-box flowing-dashed-border">
             <div className="staged-files-header">
               <span className="staged-files-title">
                 <FileUp size={14} className="accent-icon" />{" "}
@@ -2061,18 +2167,26 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </div>
         )}
 
-        {/* 3. Resizable Text Composer + Well-Proportioned Send Button (Items #9 & #20) */}
+        {/* 3. Resizable Text Composer: Flowing border & blue button when non-empty, disabled gray when empty! (Item #16) */}
         <div className="text-composer-stack">
-          <textarea
-            rows={3}
-            className="resizable-beam-textarea"
-            title={t.sync.textPlaceholder}
-            placeholder={lang === "zh" ? "暂无文字" : "No text yet"}
-            value={stagedText}
-            onChange={(e) => onSetStagedText(e.target.value)}
-          />
+          <div
+            className={`beam-textarea-wrap ${
+              stagedText.trim() ? "flowing-active-border" : ""
+            }`}
+          >
+            <textarea
+              rows={3}
+              className="resizable-beam-textarea"
+              title={t.sync.textPlaceholder}
+              placeholder={lang === "zh" ? "暂无文字" : "No text yet"}
+              value={stagedText}
+              onChange={(e) => onSetStagedText(e.target.value)}
+            />
+          </div>
           <button
-            className="btn btn-primary btn-block sync-wide-std-btn"
+            className={`btn btn-block sync-wide-std-btn ${
+              stagedText.trim() ? "btn-primary" : "btn-disabled-gray"
+            }`}
             title={t.sync.sendTextSub}
             disabled={sending || !stagedText.trim()}
             onClick={() => executeSendText(stagedText)}
@@ -2196,7 +2310,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       {(item.kind === "text" || item.kind === "html") &&
                         item.text_content && (
                           <button
-                            className="btn btn-sm btn-ghost"
+                            className="btn btn-sm btn-outline btn-pill"
                             onClick={async () => {
                               await copyTextToClipboard(item.text_content!);
                               onToast(
@@ -2214,7 +2328,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       {item.kind === "image" && item.image_base64 && (
                         <>
                           <button
-                            className="btn btn-sm btn-ghost"
+                            className="btn btn-sm btn-outline btn-pill"
                             title={t.sync.copy}
                             onClick={async () => {
                               await copyImageToClipboard(item.image_base64!);
@@ -2229,7 +2343,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                             <ClipboardCheck size={14} />
                           </button>
                           <button
-                            className="btn btn-sm btn-ghost"
+                            className="btn btn-sm btn-outline btn-pill"
                             title={t.capture.toBoard}
                             onClick={() =>
                               onOpenImageInWhiteboard(item.image_base64!)
@@ -2238,7 +2352,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                             <Palette size={14} />
                           </button>
                           <button
-                            className="btn btn-sm btn-ghost"
+                            className="btn btn-sm btn-outline btn-pill"
                             title={t.capture.toOcr}
                             onClick={() =>
                               onOpenImageInOcr(item.image_base64!)
@@ -2247,7 +2361,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                             <ScanText size={14} />
                           </button>
                           <button
-                            className="btn btn-sm btn-ghost"
+                            className="btn btn-sm btn-outline btn-pill"
                             title={t.capture.saveFile}
                             onClick={() =>
                               saveImageWithDialog(item.image_base64!)
@@ -2503,6 +2617,20 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           )}
 
           <div className="ctx-menu-divider" />
+          <button
+            className="ctx-menu-item danger"
+            onClick={async () => {
+              setLiveClipCtxMenu(null);
+              const empty = await p2pClearClipboard();
+              setLiveClip(empty);
+              onToast(
+                lang === "zh" ? "已清空剪贴板" : "Clipboard cleared",
+                "info"
+              );
+            }}
+          >
+            <Trash2 size={14} /> {lang === "zh" ? "清空剪贴板" : "Clear Clipboard"}
+          </button>
           <button
             className="ctx-menu-item"
             onClick={() => {

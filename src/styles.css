@@ -3773,3 +3773,251 @@ select.mini-select:focus {
   padding-top: 9px;
   padding-bottom: 9px;
 }
+
+/* ===== v0.17.0 Precision Polish ===== */
+
+/* Item #23: Slimmer Sidebar, slightly smaller brand title, centered unified buttons */
+@media (min-width: 769px) {
+  .app-sidebar {
+    width: 176px !important;
+    min-width: 176px !important;
+    padding: 14px 10px !important;
+  }
+  .app-sidebar .brand-block {
+    justify-content: center;
+    text-align: center;
+    padding-bottom: 8px;
+  }
+  .app-sidebar .brand-wordmark {
+    font-size: 16.5px !important;
+    justify-content: center;
+  }
+  .app-sidebar .nav-menu {
+    gap: 5px;
+  }
+  .app-sidebar .nav-item {
+    justify-content: center !important;
+    text-align: center !important;
+    min-height: 40px;
+    padding: 7px 8px !important;
+    border-radius: 10px;
+  }
+  .app-sidebar .nav-item-text {
+    align-items: center !important;
+  }
+  .app-sidebar .sidebar-footer {
+    gap: 5px !important;
+  }
+  .app-sidebar .sidebar-footer .btn {
+    min-height: 36px !important;
+    height: 36px !important;
+    justify-content: center !important;
+    border-radius: 10px !important;
+  }
+}
+
+/* Items #2, #3, #4, #20, #21, #22, #23: Compact Mode hides extra buttons & centers remaining ones */
+[data-ui-mode="compact"] .compact-hide-btn,
+[data-ui-mode="compact"] .studio-subbar {
+  display: none !important;
+}
+
+[data-ui-mode="compact"] .hero-actions-grid {
+  display: flex !important;
+  justify-content: center !important;
+  flex-wrap: wrap;
+  gap: 6px !important;
+}
+
+[data-ui-mode="compact"] .hero-actions-grid .btn {
+  min-width: 148px;
+  flex: 0 1 180px;
+}
+
+[data-ui-mode="compact"] .ocr-result-btn-row {
+  display: flex !important;
+  justify-content: center !important;
+  gap: 6px !important;
+}
+
+[data-ui-mode="compact"] .ocr-result-btn-row .btn {
+  min-width: 120px;
+  flex: 0 1 150px;
+}
+
+/* Item #5: Whiteboard shrinks & grows smoothly in BOTH width and height */
+.whiteboard-layout {
+  height: 100% !important;
+  min-height: 0 !important;
+  overflow: hidden;
+}
+
+.canvas-infinite-stage {
+  flex: 1 1 0 !important;
+  min-height: 120px !important;
+  height: 100%;
+}
+
+/* Item #6: Settings Modal Cancel & Save equal width & compact gap */
+.settings-modal-footer {
+  display: grid !important;
+  grid-template-columns: 1fr 1fr !important;
+  gap: 6px !important;
+  width: 100%;
+  max-width: 300px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.settings-modal-footer .btn {
+  width: 100% !important;
+  justify-content: center !important;
+}
+
+/* Item #9: Centered pill transfer controls */
+.prog-controls-centered {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+/* Item #10: Animated flowing colorful gradient on ALL progress bars */
+@keyframes progFlowShift {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 200% 50%;
+  }
+}
+
+.prog-fill-flowing,
+.prog-fill {
+  background: linear-gradient(
+    90deg,
+    #3b82f6 0%,
+    #6366f1 25%,
+    #a855f7 50%,
+    #38bdf8 75%,
+    #3b82f6 100%
+  ) !important;
+  background-size: 200% 100% !important;
+  animation: progFlowShift 2s linear infinite !important;
+}
+
+/* Item #12: Desktop connected peer cards centered as a group */
+@media (min-width: 769px) {
+  .peer-grid {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    justify-content: center !important;
+    gap: 8px !important;
+  }
+  .peer-grid .peer-item {
+    flex: 0 1 256px;
+    min-width: 210px;
+  }
+}
+
+/* Item #19: Exact 1.0px uniform border on active flowing peer cards (never thick on HiDPI!) */
+.peer-item.mutual-flowing {
+  border: none !important;
+  box-shadow: none !important;
+}
+
+.peer-item.mutual-flowing::before {
+  inset: 0 !important;
+  padding: 1px !important;
+}
+
+/* Item #13: Standalone Target Save Directory Card & Disabled Gray Button */
+.target-dir-standalone-card {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.btn-disabled-gray,
+.btn-disabled-gray:hover {
+  background: var(--bg-sunken) !important;
+  color: var(--text-muted) !important;
+  border: 1px solid var(--border-subtle) !important;
+  box-shadow: none !important;
+  cursor: not-allowed !important;
+  opacity: 0.65 !important;
+}
+
+/* Items #14 & #16: Flowing colorful animated border when Live Clipboard or Text Composer is non-empty */
+.flowing-active-border {
+  position: relative !important;
+  border-color: transparent !important;
+  z-index: 0;
+}
+
+.flowing-active-border::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    90deg,
+    #38bdf8,
+    #4f8cff,
+    #8b5cf6,
+    #ec4899,
+    #38bdf8
+  );
+  background-size: 240% 100%;
+  animation: progFlowShift 3.6s linear infinite;
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.beam-textarea-wrap {
+  border-radius: 10px;
+  width: 100%;
+  display: flex;
+}
+
+.beam-textarea-wrap .resizable-beam-textarea {
+  font-family: inherit !important;
+  width: 100%;
+}
+
+.beam-textarea-wrap.flowing-active-border .resizable-beam-textarea {
+  border-color: transparent !important;
+}
+
+/* Item #15: Animated colorful flowing dashed border for Staged Files Cache Box */
+@keyframes dashedBorderFlow {
+  0% {
+    border-color: #38bdf8;
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+  }
+  33% {
+    border-color: #6366f1;
+    box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.28);
+  }
+  66% {
+    border-color: #a855f7;
+    box-shadow: 0 0 0 1px rgba(168, 85, 247, 0.28);
+  }
+  100% {
+    border-color: #38bdf8;
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+  }
+}
+
+.flowing-dashed-border {
+  border: 1.5px dashed #38bdf8 !important;
+  animation: dashedBorderFlow 3s linear infinite !important;
+}

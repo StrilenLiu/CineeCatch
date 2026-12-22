@@ -61,25 +61,29 @@ interface WhiteboardStudioViewProps {
   onToast: (msg: string, kind?: "success" | "error" | "info") => void;
 }
 
-// Desktop 12-color palette with smart progressive trimming (Item #11)
-// Trimmable bridge colors in exact user priority order:
-// 1. #f59e0b (orange-yellow), 2. #10b981 (green-cyan), 3. #6366f1 (blue-purple)
-const DESKTOP_PALETTE = [
+// Rich 16-color palette: expands automatically on wide desktop & mobile landscape,
+// progressively trims bridge/extra colors ONLY when narrow (Item #17)
+const FULL_PALETTE = [
   "#ef4444", // red
+  "#f43f5e", // rose (extra)
   "#f97316", // orange
-  "#f59e0b", // orange-yellow (trim #1)
+  "#f59e0b", // amber (trim #1)
   "#eab308", // yellow
+  "#84cc16", // lime (extra)
   "#22c55e", // green
-  "#10b981", // green-cyan (trim #2)
+  "#10b981", // emerald (trim #2)
+  "#14b8a6", // teal (extra)
   "#06b6d4", // cyan
   "#3b82f6", // blue
-  "#6366f1", // blue-purple (trim #3)
+  "#6366f1", // indigo (trim #3)
   "#8b5cf6", // purple
+  "#ec4899", // pink (extra)
+  "#64748b", // slate (extra)
   "#111827", // black
   "#ffffff", // white
 ];
 
-// Mobile compact 9-color palette
+// Core 9-color mobile portrait palette
 const MOBILE_PALETTE = [
   "#ef4444",
   "#f97316",
@@ -804,16 +808,93 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   };
 
   const exportCleanComposite = (): string | null => {
+    const MAX_DIM = 8192;
+    const MAX_PIXELS = 36_000_000;
     const off = document.createElement("canvas");
     if (bgImgEl) {
-      off.width = Math.max(320, bgImgEl.naturalWidth);
-      off.height = Math.max(240, bgImgEl.naturalHeight);
+      const w = Math.max(320, bgImgEl.naturalWidth);
+      const h = Math.max(240, bgImgEl.naturalHeight);
+      if (w > MAX_DIM || h > MAX_DIM || w * h > MAX_PIXELS) {
+        onToast(
+          lang === "zh"
+            ? `导出图像尺寸过大 (${w}×${h})，超过 8192px 上限，已取消导出`
+            : `Export size too large (${w}×${h}), exceeds 8192px limit`,
+          "error"
+        );
+        return null;
+      }
+      off.width = w;
+      off.height = h;
       const ctx = off.getContext("2d");
       if (!ctx) return null;
       ctx.drawImage(bgImgEl, 0, 0, off.width, off.height);
       for (const s of shapes) {
         drawSingleShape(ctx, s, false);
       }
+      return off.toDataURL("image/png");
+    }
+
+    // Smart bounding-box crop export for infinite whiteboard (Item #5)
+    if (shapes.length > 0) {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const s of shapes) {
+        const pad = Math.max(24, s.strokeWidth * 3);
+        if (s.points && s.points.length > 0) {
+          for (const pt of s.points) {
+            if (pt.x - pad < minX) minX = pt.x - pad;
+            if (pt.y - pad < minY) minY = pt.y - pad;
+            if (pt.x + pad > maxX) maxX = pt.x + pad;
+            if (pt.y + pad > maxY) maxY = pt.y + pad;
+          }
+        }
+        if (s.start) {
+          const textW = s.tool === "text" && s.text ? Math.max(120, s.text.length * 18) : pad;
+          const textH = s.tool === "text" ? 42 : pad;
+          if (s.start.x - pad < minX) minX = s.start.x - pad;
+          if (s.start.y - pad < minY) minY = s.start.y - pad;
+          if (s.start.x + textW > maxX) maxX = s.start.x + textW;
+          if (s.start.y + textH > maxY) maxY = s.start.y + textH;
+        }
+        if (s.end) {
+          if (s.end.x - pad < minX) minX = s.end.x - pad;
+          if (s.end.y - pad < minY) minY = s.end.y - pad;
+          if (s.end.x + pad > maxX) maxX = s.end.x + pad;
+          if (s.end.y + pad > maxY) maxY = s.end.y + pad;
+        }
+      }
+      const margin = 36;
+      const cropX = Math.floor(minX - margin);
+      const cropY = Math.floor(minY - margin);
+      const cropW = Math.max(160, Math.ceil(maxX - minX + margin * 2));
+      const cropH = Math.max(120, Math.ceil(maxY - minY + margin * 2));
+      if (cropW > MAX_DIM || cropH > MAX_DIM || cropW * cropH > MAX_PIXELS) {
+        onToast(
+          lang === "zh"
+            ? `白板有效内容范围过大 (${cropW}×${cropH})，超过导出上限，请缩小绘制跨度后重试`
+            : `Drawing bounds too large (${cropW}×${cropH}), exceeds export limit`,
+          "error"
+        );
+        return null;
+      }
+      off.width = cropW;
+      off.height = cropH;
+      const ctx = off.getContext("2d");
+      if (!ctx) return null;
+      const exportBg: BoardBackground = exportPureBg
+        ? boardBg === "dark"
+          ? "dark"
+          : "white"
+        : boardBg;
+      drawBoardBackground(ctx, off.width, off.height, exportBg);
+      ctx.save();
+      ctx.translate(-cropX, -cropY);
+      for (const s of shapes) {
+        drawSingleShape(ctx, s, false);
+      }
+      ctx.restore();
       return off.toDataURL("image/png");
     }
 
@@ -827,13 +908,6 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
         : "white"
       : boardBg;
     drawBoardBackground(ctx, off.width, off.height, exportBg);
-    ctx.save();
-    ctx.translate(pan.x, pan.y);
-    ctx.scale(zoom, zoom);
-    for (const s of shapes) {
-      drawSingleShape(ctx, s, false);
-    }
-    ctx.restore();
     return off.toDataURL("image/png");
   };
 
@@ -932,15 +1006,17 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   const showColorPalette = tool !== "select" && tool !== "mosaic";
   const showStrokeSlider = tool !== "select";
 
-  // Smart adaptive palette based on actual toolbar width (Item #11):
-  // Restores all 12 colors when wide, progressively hides bridge colors only when narrow
-  const isCompactMobile = toolbarWidth < 540;
-  const visiblePalette = isCompactMobile
+  // Smart adaptive palette based on actual toolbar width (Item #17):
+  // Expands up to 17 rich colors on wide desktop or mobile landscape; trims progressively when narrow
+  const isCompactPortrait = toolbarWidth < 500;
+  const extraColors = new Set(["#f43f5e", "#84cc16", "#14b8a6", "#ec4899", "#64748b"]);
+  const visiblePalette = isCompactPortrait
     ? MOBILE_PALETTE
-    : DESKTOP_PALETTE.filter((c) => {
-        if (toolbarWidth < 760 && c === "#f59e0b") return false; // drop orange-yellow first
-        if (toolbarWidth < 700 && c === "#10b981") return false; // drop green-cyan second
-        if (toolbarWidth < 640 && c === "#6366f1") return false; // drop blue-purple third
+    : FULL_PALETTE.filter((c) => {
+        if (toolbarWidth < 900 && extraColors.has(c)) return false; // drop extra 5 colors first
+        if (toolbarWidth < 740 && c === "#f59e0b") return false; // drop orange-yellow
+        if (toolbarWidth < 680 && c === "#10b981") return false; // drop green-cyan
+        if (toolbarWidth < 620 && c === "#6366f1") return false; // drop blue-purple
         return true;
       });
 
@@ -1197,6 +1273,34 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
             }}
           >
             <Maximize2 size={14} /> {lang === "zh" ? "还原 100%" : "Reset 100%"}
+          </button>
+          <div className="ctx-menu-divider" />
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setBoardCtxMenu(null);
+              handleNewBlankBoard();
+            }}
+          >
+            <FilePlus2 size={14} /> {t.board.newBoard}
+          </button>
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setBoardCtxMenu(null);
+              handlePasteBackground();
+            }}
+          >
+            <ClipboardPaste size={14} /> {t.board.pasteBg}
+          </button>
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setBoardCtxMenu(null);
+              handleImportBackground();
+            }}
+          >
+            <FolderOpen size={14} /> {t.board.importBg}
           </button>
           <div className="ctx-menu-divider" />
           <button
