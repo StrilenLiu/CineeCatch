@@ -816,6 +816,18 @@ impl P2pState {
             }
         };
         let _ = self.app_handle.emit("p2p://transfer", &emitted);
+        // Enqueue non-blocking OS system notification for completed AirSync file transfers (Item #14)
+        let title = if direction == "incoming" {
+            "CineeCatch 妙捕 · 文件接收完成"
+        } else {
+            "CineeCatch 妙捕 · 文件发送完成"
+        };
+        let body = if direction == "incoming" {
+            format!("已收到来自「{}」的文件：{}", peer_name, emitted.summary)
+        } else {
+            format!("已发送至「{}」：{}", peer_name, emitted.summary)
+        };
+        enqueue_system_notification(title.to_string(), body);
     }
 
     fn push_history(&self, record: TransferRecord) {
@@ -1212,8 +1224,80 @@ pub async fn resolve_incoming_dest_dir(
         raw
     );
     crate::logger::log_warn("transfer", &msg);
-    let _ = app_handle.emit("p2p://notice", msg);
+    let _ = app_handle.emit("p2p://notice", msg.clone());
+    enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg);
     fallback
+}
+
+/// Non-blocking sequential OS system notification queue (Item #14):
+/// Only used for AirSync file transfer completion / target dir fallback — NEVER for instant local tasks like OCR!
+pub fn enqueue_system_notification(title: String, body: String) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        static NOTIFY_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(String, String)>> =
+            std::sync::OnceLock::new();
+        let tx = NOTIFY_TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
+            std::thread::spawn(move || {
+                while let Ok((t, b)) = rx.recv() {
+                    dispatch_os_notification(&t, &b);
+                    std::thread::sleep(Duration::from_millis(350));
+                }
+            });
+            tx
+        });
+        let _ = tx.send((title, body));
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = (title, body);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn dispatch_os_notification(title: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let esc = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('\'', "''")
+        };
+        let ps = format!(
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+             $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+             $nodes = $xml.GetElementsByTagName('text'); \
+             $nodes.Item(0).AppendChild($xml.CreateTextNode('{}')) | Out-Null; \
+             $nodes.Item(1).AppendChild($xml.CreateTextNode('{}')) | Out-Null; \
+             $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('com.strilen.cineecatch').Show($toast);",
+            esc(title),
+            esc(body)
+        );
+        let _ = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            esc(body),
+            esc(title)
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args([title, body])
+            .output();
+    }
 }
 
 fn unique_dest_path(dir: &std::path::Path, filename: &str) -> PathBuf {
@@ -2400,10 +2484,11 @@ pub fn start_native_file_drag(
             CIDLData_CreateFromIDArray, ILCreateFromPathW, ILFree, SHDoDragDrop,
         };
 
-        let valid_paths: Vec<PathBuf> = file_paths
+        let valid_paths: Vec<String> = file_paths
             .into_iter()
             .map(|p| normalize_local_file_path(&p))
             .filter(|p| p.exists())
+            .map(|p| clean_display_path(&p))
             .collect();
         if valid_paths.is_empty() {
             return Err("未找到可拖出的有效源文件（文件可能已被移动或删除）".to_string());
@@ -2413,8 +2498,7 @@ pub fn start_native_file_drag(
             .run_on_main_thread(move || unsafe {
                 let mut pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(valid_paths.len());
                 for p in &valid_paths {
-                    let wide: Vec<u16> = p
-                        .as_os_str()
+                    let wide: Vec<u16> = std::ffi::OsStr::new(p)
                         .encode_wide()
                         .chain(std::iter::once(0))
                         .collect();

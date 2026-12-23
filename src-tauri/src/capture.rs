@@ -767,7 +767,7 @@ fn collect_snap_rects(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<Sna
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumChildWindows, EnumWindows, GetClassNameW, GetTitleBarInfo, GetWindowRect,
-        GetWindowTextW, IsIconic, IsWindowVisible, TITLEBARINFO,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, TITLEBARINFO,
     };
 
     struct CollectCtx {
@@ -838,6 +838,14 @@ fn collect_snap_rects(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<Sna
             return BOOL(0);
         }
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        // CRITICAL: Skip all windows owned by our own process PID!
+        // Calling GetWindowTextW / GetTitleBarInfo / EnumChildWindows from a worker thread
+        // on our own WebView2 main window sends synchronous WM_GETTEXT to the GUI thread -> Win32 deadlock when hide_main=false!
+        let mut win_pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+        if win_pid == std::process::id() {
             return BOOL(1);
         }
         // Skip UWP/DWM cloaked (hidden virtual desktop) windows
@@ -1610,6 +1618,9 @@ pub async fn trigger_region_capture_flow(
                     tokio::time::sleep(Duration::from_millis(180)).await;
                 }
             }
+        } else {
+            // Brief yield so global Alt+S key event completes cleanly on main window before creating overlay
+            tokio::time::sleep(Duration::from_millis(60)).await;
         }
 
         let app_for_snap = app.clone();

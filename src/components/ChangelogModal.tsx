@@ -35,7 +35,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.17.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.18.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底根治「不隐藏主窗口」时按 <code>Alt+S</code> 死机</strong>：Windows 截屏枚举自动跳过本进程 PID，彻底消除后台线程向 WebView2 主窗发送同步消息引起的 Win32 死锁。
+                  </li>
+                  <li>
+                    <strong>彻底修复 Windows 收发记录单/多文件拖出桌面</strong>：弃用与 WebView2 OLE 冲突的 HTML5 <code>draggable</code>，改用指针拖动直接唤起 Windows Shell 原生 <code>SHDoDragDrop</code>（彻底告别白块与禁止符号）。
+                  </li>
+                  <li>
+                    <strong>新增跨平台 OS 系统通知队列</strong>：快传文件收发完成及目标目录无效回退至默认目录时，自动推送非阻塞系统通知；图转文字等即时任务不打扰系统通知栏。
+                  </li>
+                  <li>
+                    <strong>OCR 切页保活防重跑 & 手机端长按等同右键</strong>：保持图转文字页签常驻内存，切走再切回保留结果绝不重复耗费算力与 Token；手机端截图预览、OCR、实时剪贴板全面支持长按呼出菜单；修复手机端截图弹 3 项选择菜单与全屏截图卡死问题。
+                  </li>
+                  <li>
+                    <strong>白板全屏填满自适应、开机自动隐藏开关与视觉精修</strong>：白板自动填满主窗全部空白并随窗缩放；设置窗新增「开机自动隐藏」开关（默认关闭）；待推送文件缓存框升级真彩色 SVG 流动虚线边框；所有进度条彩色渐变流畅滚动；简洁模式手机截图双钮并排一排；收发记录标题新增图标。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.17.0</h4>
                 <ul>
                   <li>
                     <strong>底层高速抗断传输引擎重构</strong>：引入全局持久化 HTTP/2 连接池（消除多图重复 TLS 握手）、64KB 实时流式上传进度（顺滑推进永不卡死）、4 节点轮询防限流、接收端 HTTP <code>Range</code> 真断点续传下载与 4× 提速 32KB AIMD 保底通道；断点续传直接从断点百分比起跑，接收方中断新增重试横幅。
@@ -329,7 +350,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.17.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.18.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Fixed <code>Alt+S</code> Freeze When Main Window Stays Visible</strong>: Skipped our own process PID in Windows <code>EnumWindows</code> snap detection to eliminate cross-thread Win32 <code>WM_GETTEXT</code> deadlocks.
+                  </li>
+                  <li>
+                    <strong>Fixed Windows Single & Multi-File Drag-Out from History</strong>: Switched file rows from HTML5 <code>draggable</code> to native pointer-initiated Windows Shell <code>SHDoDragDrop</code> (no more WebView2 OLE drag collision).
+                  </li>
+                  <li>
+                    <strong>OS System Notification Queue</strong>: Non-blocking native notifications for completed AirSync file transfers and invalid target directory fallbacks, while keeping instant local tasks like OCR quiet.
+                  </li>
+                  <li>
+                    <strong>Persistent OCR Across Tabs & Mobile Long-Press Context Menus</strong>: Kept OCR view mounted so switching tabs never re-runs OCR or wastes tokens; added mobile long-press context menus across Capture, OCR, and AirSync; fixed mobile capture popup/hang.
+                  </li>
+                  <li>
+                    <strong>Full-Area Whiteboard, Auto-Hide Startup Toggle & Flowing Visuals</strong>: Whiteboard fills 100% of available window space; added "Auto-Hide on Startup" toggle (off by default); true multi-color marching SVG dashed border for staged files, vivid flowing progress bars, side-by-side mobile compact capture buttons, and history header icon.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.17.0</h4>
                 <ul>
                   <li>
                     <strong>High-Speed Anti-Drop Transfer Engine Overhaul</strong>: Added global persistent HTTP/2 connection pooling, 64KB live streaming upload progress, 4-host round-robin anti-429 rotation, receiver HTTP <code>Range</code> resumable downloads, and 4x faster 32KB AIMD fallback; breakpoint resume continues from exact saved % with receiver-side retry banner.

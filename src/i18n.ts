@@ -188,7 +188,7 @@ export const I18N = {
       minToTrayDesc: "隐藏窗口到托盘，保持快捷键截图与后台隔空接收",
       quitAppTitle: "直接关闭退出程序",
       quitAppDesc: "点击关闭按钮时立即退出全部进程",
-      startMinimized: "启动软件时静默最小化到系统托盘",
+      startMinimized: "开机自动隐藏（开启后启动程序自动隐藏至托盘后台运行）",
       captureSection: "截图与白板默认偏好",
       shortcutLabel: "全局框选截图快捷键",
       formatLabel: "默认图像保存格式",

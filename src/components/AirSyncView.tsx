@@ -13,6 +13,7 @@ import {
   FileUp,
   FolderOpen,
   FolderPlus,
+  History,
   Images,
   Laptop,
   Lock,
@@ -458,6 +459,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   } | null>(null);
 
   const longPressTimerRef = useRef<number | null>(null);
+  // Pointer-based native OS file drag-out (bypasses WebView2 HTML5 OLE drag collision! Item #12)
+  const nativeDragStartRef = useRef<{ x: number; y: number; paths: string[] } | null>(null);
 
   // Refs for latest state inside Tauri drag-drop listener
   const peersRef = useRef<PeerDevice[]>([]);
@@ -1863,6 +1866,25 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               y: Math.max(8, Math.min(e.clientY, window.innerHeight - 280)),
             });
           }}
+          onTouchStart={(e) => {
+            if (liveClip.kind === "empty") return;
+            const touch = e.touches[0];
+            if (!touch) return;
+            clearLongPress();
+            const cx = touch.clientX;
+            const cy = touch.clientY;
+            longPressTimerRef.current = window.setTimeout(() => {
+              setHistCtxMenu(null);
+              setBatchMenu(null);
+              setLiveClipCtxMenu({
+                x: Math.max(8, Math.min(cx, window.innerWidth - 196)),
+                y: Math.max(8, Math.min(cy, window.innerHeight - 280)),
+              });
+            }, 500);
+          }}
+          onTouchEnd={clearLongPress}
+          onTouchMove={clearLongPress}
+          onTouchCancel={clearLongPress}
           title={
             liveClip.kind !== "empty"
               ? `${liveClip.source_device ? `${liveClip.source_device} · ` : ""}${formatBytes(
@@ -2089,9 +2111,36 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           )}
         </div>
 
-        {/* Temporary Staged Files Cache Box with Flowing Dashed Border (Item #15) */}
+        {/* Temporary Staged Files Cache Box with TRUE Multi-Color Flowing Dashed SVG Border (Item #9) */}
         {pendingSharedQueue.length > 0 && (
           <div className="staged-files-cache-box flowing-dashed-border">
+            <svg
+              className="flowing-dash-svg"
+              aria-hidden="true"
+              preserveAspectRatio="none"
+            >
+              <defs>
+                <linearGradient id="ccDashGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stopColor="#38bdf8" />
+                  <stop offset="33%" stopColor="#6366f1" />
+                  <stop offset="66%" stopColor="#a855f7" />
+                  <stop offset="100%" stopColor="#ec4899" />
+                </linearGradient>
+              </defs>
+              <rect
+                x="1"
+                y="1"
+                width="calc(100% - 2px)"
+                height="calc(100% - 2px)"
+                rx="10"
+                ry="10"
+                fill="none"
+                stroke="url(#ccDashGrad)"
+                strokeWidth="1.6"
+                strokeDasharray="7 5"
+                className="flowing-dash-rect"
+              />
+            </svg>
             <div className="staged-files-header">
               <span className="staged-files-title">
                 <FileUp size={14} className="accent-icon" />{" "}
@@ -2195,11 +2244,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </button>
         </div>
 
-        {/* 4. Transfer History with Batch Open / Open Folder Menus & Resend (Items #1, #8 & #21) */}
+        {/* 4. Transfer History with Icon, Native Pointer Drag-Out & Pill Buttons (Items #7, #12) */}
         <div className="transfer-history-section">
           <div className="history-header-row">
-            <h4 title={t.sync.historyHint}>
-              {t.sync.historyTitle} ({history.length})
+            <h4 className="history-title-with-icon" title={t.sync.historyHint}>
+              <History size={15} className="accent-icon" /> {t.sync.historyTitle} ({history.length})
             </h4>
             {history.length > 0 && (
               <span className="meta-tag history-hint-tag">{t.sync.historyHint}</span>
@@ -2229,15 +2278,40 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 return (
                   <div
                     key={item.id}
-                    className="transfer-row"
-                    draggable={canDragImage || canDragFiles}
-                    onDragStart={(e) => {
-                      if (canDragFiles) {
-                        e.preventDefault();
-                        startNativeFileDrag(allPaths).catch(() => {
-                          copyFilesToClipboard(allPaths).catch(() => {});
+                    className={`transfer-row ${canDragFiles ? "native-draggable-row" : ""}`}
+                    draggable={canDragImage}
+                    onPointerDown={(e) => {
+                      if (!canDragFiles || e.button !== 0) return;
+                      if ((e.target as HTMLElement).closest("button")) return;
+                      nativeDragStartRef.current = {
+                        x: e.clientX,
+                        y: e.clientY,
+                        paths: allPaths,
+                      };
+                    }}
+                    onPointerMove={(e) => {
+                      const st = nativeDragStartRef.current;
+                      if (!st) return;
+                      if ((e.buttons & 1) === 0) {
+                        nativeDragStartRef.current = null;
+                        return;
+                      }
+                      if (Math.hypot(e.clientX - st.x, e.clientY - st.y) >= 6) {
+                        const pathsToDrag = st.paths;
+                        nativeDragStartRef.current = null;
+                        startNativeFileDrag(pathsToDrag).catch((err) => {
+                          onToast(String(err), "error");
                         });
-                      } else if (canDragImage && item.image_base64) {
+                      }
+                    }}
+                    onPointerUp={() => {
+                      nativeDragStartRef.current = null;
+                    }}
+                    onPointerCancel={() => {
+                      nativeDragStartRef.current = null;
+                    }}
+                    onDragStart={(e) => {
+                      if (canDragImage && item.image_base64) {
                         const fname = `CineeCatch_${item.timestamp.replace(/:/g, "")}.png`;
                         e.dataTransfer.setData(
                           "DownloadURL",

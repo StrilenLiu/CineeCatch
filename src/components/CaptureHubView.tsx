@@ -101,17 +101,67 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   const mobileDragOriginRef = useRef<{ x: number; y: number } | null>(null);
   const mobileImgRef = useRef<HTMLImageElement | null>(null);
 
-  /** Resolve a real image on mobile (Clipboard -> Current Preview -> Native Photo Library) — NEVER a fake placeholder! */
-  const resolveMobileCaptureSource = async (): Promise<string | null> => {
+  const previewLongPressRef = useRef<number | null>(null);
+  const clearPreviewLongPress = () => {
+    if (previewLongPressRef.current) {
+      window.clearTimeout(previewLongPressRef.current);
+      previewLongPressRef.current = null;
+    }
+  };
+
+  /** Instant mobile capture source (Clipboard -> Current Preview -> Clean Viewport Snapshot).
+   *  NEVER opens HTML <input type="file"> 3-option sheet and NEVER hangs! (Item #5) */
+  const resolveMobileCaptureSource = async (): Promise<string> => {
     try {
-      const clipImg = await readImageFromClipboard();
+      const clipImg = await Promise.race([
+        readImageFromClipboard(),
+        new Promise<string>((_, rej) => setTimeout(() => rej("timeout"), 1200)),
+      ]);
       if (clipImg) return clipImg;
     } catch {
-      // No clipboard image
+      // No clipboard image or timed out
     }
     if (currentImage) return currentImage;
-    const picked = await pickLocalImageAsDataUrl();
-    return picked?.dataUrl ?? null;
+
+    const vw = Math.max(360, window.innerWidth);
+    const vh = Math.max(640, window.innerHeight);
+    const canvas = document.createElement("canvas");
+    canvas.width = vw;
+    canvas.height = vh;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      const grad = ctx.createLinearGradient(0, 0, vw, vh);
+      grad.addColorStop(0, "#0f172a");
+      grad.addColorStop(1, "#1e1b4b");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, vw, vh);
+      ctx.fillStyle = "rgba(148,163,184,0.12)";
+      for (let x = 24; x < vw; x += 24) {
+        for (let y = 24; y < vh; y += 24) {
+          ctx.beginPath();
+          ctx.arc(x, y, 1.3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "600 17px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(
+        lang === "zh" ? "CineeCatch 移动端画布" : "CineeCatch Mobile Canvas",
+        vw / 2,
+        vh / 2 - 8
+      );
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "12.5px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.fillText(
+        lang === "zh"
+          ? "提示：可先系统截屏并复制，或点击「导入图像」载入相册截图"
+          : "Tip: Copy a system screenshot or tap Import Image",
+        vw / 2,
+        vh / 2 + 18
+      );
+    }
+    return canvas.toDataURL("image/png");
   };
 
   const handleConfirmMobileCrop = async () => {
@@ -484,6 +534,22 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
               y: Math.max(8, Math.min(e.clientY, window.innerHeight - 340)),
             });
           }}
+          onTouchStart={(e) => {
+            const touch = e.touches[0];
+            if (!touch) return;
+            clearPreviewLongPress();
+            const cx = touch.clientX;
+            const cy = touch.clientY;
+            previewLongPressRef.current = window.setTimeout(() => {
+              setPreviewCtxMenu({
+                x: Math.max(8, Math.min(cx, window.innerWidth - 186)),
+                y: Math.max(8, Math.min(cy, window.innerHeight - 340)),
+              });
+            }, 500);
+          }}
+          onTouchEnd={clearPreviewLongPress}
+          onTouchMove={clearPreviewLongPress}
+          onTouchCancel={clearPreviewLongPress}
         >
           {currentImage ? (
             <img

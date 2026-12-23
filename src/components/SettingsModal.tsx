@@ -478,7 +478,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.17.0)
+            (v0.18.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -744,16 +744,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </label>
                 </div>
 
-                <label className="checkbox-pill" style={{ marginTop: 8 }}>
-                  <input
-                    type="checkbox"
-                    checked={form.start_minimized}
-                    onChange={(e) =>
-                      setForm({ ...form, start_minimized: e.target.checked })
+                <div
+                  className="toggle-switch-row"
+                  style={{
+                    marginTop: 10,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    padding: "7px 10px",
+                    borderRadius: 9,
+                    background: "var(--bg-sunken)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <span style={{ fontSize: 12.5 }}>{t.settings.startMinimized}</span>
+                  <span
+                    className={`ios-toggle ${form.start_minimized ? "on" : ""}`}
+                    onClick={() =>
+                      setForm({ ...form, start_minimized: !form.start_minimized })
                     }
-                  />
-                  <span>{t.settings.startMinimized}</span>
-                </label>
+                  >
+                    <span className="ios-toggle-knob" />
+                  </span>
+                </div>
               </>
             )}
           </div>

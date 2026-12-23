@@ -4021,3 +4021,121 @@ select.mini-select:focus {
   border: 1.5px dashed #38bdf8 !important;
   animation: dashedBorderFlow 3s linear infinite !important;
 }
+
+/* ===== v0.18.0 Precision Polish ===== */
+
+/* Item #1: Whiteboard fills 100% of main window remaining space & resizes seamlessly */
+.app-main {
+  display: flex !important;
+  flex-direction: column !important;
+  min-height: 0 !important;
+}
+
+.whiteboard-layout {
+  flex: 1 1 auto !important;
+  display: flex !important;
+  flex-direction: column !important;
+  height: 100% !important;
+  min-height: 0 !important;
+  width: 100% !important;
+}
+
+.canvas-infinite-stage {
+  flex: 1 1 0% !important;
+  min-height: 220px !important;
+  width: 100% !important;
+  height: auto !important;
+}
+
+/* Item #7: Transfer History title with leading icon */
+.history-title-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Item #9: TRUE multi-color flowing marching dashed SVG border on Staged Files Cache Box */
+.staged-files-cache-box.flowing-dashed-border {
+  position: relative !important;
+  border: none !important;
+  box-shadow: none !important;
+  animation: none !important;
+  overflow: visible !important;
+}
+
+.flowing-dash-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2;
+  overflow: visible;
+}
+
+@keyframes dashMarchFlow {
+  0% {
+    stroke-dashoffset: 0;
+  }
+  100% {
+    stroke-dashoffset: -24;
+  }
+}
+
+.flowing-dash-rect {
+  animation: dashMarchFlow 0.85s linear infinite;
+}
+
+/* Item #10: Mobile Compact Mode keeps 2 Capture buttons side-by-side on 1 row */
+@media (max-width: 600px) {
+  [data-ui-mode="compact"] .hero-actions-grid {
+    display: grid !important;
+    grid-template-columns: 1fr 1fr !important;
+    gap: 6px !important;
+  }
+  [data-ui-mode="compact"] .hero-actions-grid .btn {
+    min-width: 0 !important;
+    width: 100% !important;
+    padding-left: 8px !important;
+    padding-right: 8px !important;
+    font-size: 12.5px !important;
+  }
+}
+
+/* Item #11: Vivid unmistakable flowing colorful gradient on ALL progress bars */
+@keyframes progFlowVivid {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 100% 50%;
+  }
+}
+
+.prog-fill,
+.prog-fill-flowing,
+.prog-fill-batch {
+  background: linear-gradient(
+    90deg,
+    #38bdf8 0%,
+    #3b82f6 18%,
+    #8b5cf6 36%,
+    #ec4899 54%,
+    #38bdf8 72%,
+    #3b82f6 90%,
+    #8b5cf6 100%
+  ) !important;
+  background-size: 300% 100% !important;
+  animation: progFlowVivid 1.4s linear infinite !important;
+}
+
+/* Item #12: Native pointer file drag-out cursor & no text-selection interference */
+.native-draggable-row {
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.native-draggable-row:active {
+  cursor: grabbing;
+}

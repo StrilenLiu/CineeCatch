@@ -109,6 +109,15 @@ export const OcrView: React.FC<OcrViewProps> = ({
     x: number;
     y: number;
   } | null>(null);
+  const lastAutoTriggerRef = React.useRef<number>(0);
+  const lastRecognizedImgRef = React.useRef<string | null>(null);
+  const longPressTimerRef = React.useRef<number | null>(null);
+  const clearLongPress = () => {
+    if (longPressTimerRef.current) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
 
   useEffect(() => {
     if (!imgCtxMenu && !resultCtxMenu) return;
@@ -149,11 +158,18 @@ export const OcrView: React.FC<OcrViewProps> = ({
   }, []);
 
   useEffect(() => {
-    if (autoRunTrigger > 0 && sourceImage) {
+    // Only auto-run OCR when autoRunTrigger genuinely increments AND image hasn't already been recognized! (Item #8)
+    if (
+      autoRunTrigger > 0 &&
+      autoRunTrigger !== lastAutoTriggerRef.current &&
+      sourceImage &&
+      sourceImage !== lastRecognizedImgRef.current
+    ) {
+      lastAutoTriggerRef.current = autoRunTrigger;
       runOcr(sourceImage);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoRunTrigger]);
+  }, [autoRunTrigger, sourceImage]);
 
   const runOcr = async (imgToProcess = sourceImage) => {
     if (!imgToProcess) {
@@ -184,6 +200,7 @@ export const OcrView: React.FC<OcrViewProps> = ({
       }
       setOcrResult(res);
       setEditableText(res.text);
+      lastRecognizedImgRef.current = imgToProcess;
       if (!res.text.trim()) {
         onToast(
           lang === "zh"
@@ -305,6 +322,23 @@ export const OcrView: React.FC<OcrViewProps> = ({
               y: Math.max(8, Math.min(e.clientY, window.innerHeight - 320)),
             });
           }}
+          onTouchStart={(e) => {
+            const touch = e.touches[0];
+            if (!touch) return;
+            clearLongPress();
+            const cx = touch.clientX;
+            const cy = touch.clientY;
+            longPressTimerRef.current = window.setTimeout(() => {
+              setResultCtxMenu(null);
+              setImgCtxMenu({
+                x: Math.max(8, Math.min(cx, window.innerWidth - 186)),
+                y: Math.max(8, Math.min(cy, window.innerHeight - 320)),
+              });
+            }, 500);
+          }}
+          onTouchEnd={clearLongPress}
+          onTouchMove={clearLongPress}
+          onTouchCancel={clearLongPress}
         >
           {sourceImage ? (
             <img src={sourceImage} alt="OCR source" />
@@ -380,6 +414,23 @@ export const OcrView: React.FC<OcrViewProps> = ({
                 y: Math.max(8, Math.min(e.clientY, window.innerHeight - 200)),
               });
             }}
+            onTouchStart={(e) => {
+              const touch = e.touches[0];
+              if (!touch) return;
+              clearLongPress();
+              const cx = touch.clientX;
+              const cy = touch.clientY;
+              longPressTimerRef.current = window.setTimeout(() => {
+                setImgCtxMenu(null);
+                setResultCtxMenu({
+                  x: Math.max(8, Math.min(cx, window.innerWidth - 176)),
+                  y: Math.max(8, Math.min(cy, window.innerHeight - 200)),
+                });
+              }, 500);
+            }}
+            onTouchEnd={clearLongPress}
+            onTouchMove={clearLongPress}
+            onTouchCancel={clearLongPress}
             onBlur={() => {
               if (!editableText) setEditingResult(false);
             }}
@@ -398,6 +449,23 @@ export const OcrView: React.FC<OcrViewProps> = ({
                 y: Math.max(8, Math.min(e.clientY, window.innerHeight - 200)),
               });
             }}
+            onTouchStart={(e) => {
+              const touch = e.touches[0];
+              if (!touch) return;
+              clearLongPress();
+              const cx = touch.clientX;
+              const cy = touch.clientY;
+              longPressTimerRef.current = window.setTimeout(() => {
+                setImgCtxMenu(null);
+                setResultCtxMenu({
+                  x: Math.max(8, Math.min(cx, window.innerWidth - 176)),
+                  y: Math.max(8, Math.min(cy, window.innerHeight - 200)),
+                });
+              }, 500);
+            }}
+            onTouchEnd={clearLongPress}
+            onTouchMove={clearLongPress}
+            onTouchCancel={clearLongPress}
           >
             <div className="empty-placeholder">
               <FileText size={40} strokeWidth={1.4} />

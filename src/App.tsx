@@ -594,7 +594,16 @@ export const App: React.FC = () => {
           />
         </div>
 
-        {activeTab === "ocr" && (
+        {/* Keep OCR mounted across tab switches so recognized text is NEVER lost & NEVER re-runs! (Item #8) */}
+        <div
+          style={{
+            display: activeTab === "ocr" ? "flex" : "none",
+            flexDirection: "column",
+            flex: 1,
+            minHeight: 0,
+            width: "100%",
+          }}
+        >
           <OcrView
             lang={lang}
             sourceImage={ocrImage ?? currentCapture}
@@ -617,7 +626,7 @@ export const App: React.FC = () => {
             }}
             onToast={showToast}
           />
-        )}
+        </div>
 
         {activeTab === "airsync" && (
           <AirSyncView
