@@ -478,7 +478,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.18.0)
+            (v0.19.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -1116,13 +1116,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         setTestingAi(true);
                         setAiTestMsg(null);
                         try {
-                          const msg = await ocrTestAiConnection({
+                          const rawMsg = await ocrTestAiConnection({
                             apiBase: aiCfg.apiBase,
                             apiKey: aiCfg.apiKey,
                             model: aiCfg.model,
                           });
-                          setAiTestMsg({ ok: true, text: msg });
-                          onToast(msg, "success");
+                          const displayMsg =
+                            form.language === "en"
+                              ? rawMsg
+                                  .replace(/连接成功！模型\s*/g, "Connected! Model ")
+                                  .replace(/\s*响应正常/g, " OK")
+                              : rawMsg;
+                          setAiTestMsg({ ok: true, text: displayMsg });
+                          onToast(displayMsg, "success");
                         } catch (err) {
                           const em = String(err);
                           setAiTestMsg({ ok: false, text: em });

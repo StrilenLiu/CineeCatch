@@ -4139,3 +4139,65 @@ select.mini-select:focus {
 .native-draggable-row:active {
   cursor: grabbing;
 }
+
+/* ===== v0.19.0 Precision Polish ===== */
+
+/* Item #4: Suppress iOS WKWebView native Share/Save/Copy long-press callout so ONLY CineeCatch custom menus appear! */
+.preview-viewport,
+.preview-viewport img,
+.ocr-image-box,
+.ocr-image-box img,
+.live-clipboard-zone,
+.live-clipboard-zone img,
+.transfer-row,
+.transfer-row img,
+.thumb-card,
+.thumb-card img,
+.dir-tag-chip,
+.whiteboard-infinite-canvas {
+  -webkit-touch-callout: none !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+
+/* Item #5: Slower, gentler 1px flowing dashed border highlighting colorful gradient rotation */
+.flowing-dash-rect {
+  animation: dashMarchFlow 3.2s linear infinite !important;
+}
+
+/* Item #6: Unmistakable constant-speed pixel-based flowing colorful gradient on ALL progress bars */
+@keyframes progFlowPx {
+  from {
+    background-position: 0px 0px;
+  }
+  to {
+    background-position: 200px 0px;
+  }
+}
+
+.prog-fill,
+.prog-fill-flowing,
+.prog-fill-batch {
+  background: repeating-linear-gradient(
+    90deg,
+    #38bdf8 0px,
+    #3b82f6 45px,
+    #8b5cf6 95px,
+    #ec4899 145px,
+    #38bdf8 200px
+  ) !important;
+  background-size: 200px 100% !important;
+  animation: progFlowPx 1.1s linear infinite !important;
+}
+
+/* Item #12: Floating context menus never clip off viewport edges */
+.floating-context-menu {
+  max-height: calc(100vh - 16px) !important;
+  overflow-y: auto !important;
+}
+
+/* Item #16: Unified desktop UI font inside Transfer History file paths (no mismatched monospace!) */
+.transfer-filepath code {
+  font-family: inherit !important;
+  font-size: 12px !important;
+}

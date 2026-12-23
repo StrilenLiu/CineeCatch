@@ -1154,6 +1154,26 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
         const targetDirToUse = activeTargetDirRef.current.trim() || null;
 
+        // Proactively warn sender if selected target directory syntax doesn't match target peer's OS (Items #10 & #13)
+        if (i === 0 && targetDirToUse) {
+          const isWinPath = /^[A-Za-z]:/.test(targetDirToUse);
+          const isUnixPath = targetDirToUse.startsWith("/") && !targetDirToUse.startsWith("//");
+          const allTargetOses = [
+            ...lanTargets.map((p) => p.os.toLowerCase()),
+            ...cloudTargets.map((cp) => ((cp as { os?: string }).os || "").toLowerCase()),
+          ];
+          const hasNonWinTarget = allTargetOses.some((os) => os && !os.includes("win"));
+          const hasWinTarget = allTargetOses.some((os) => os.includes("win"));
+          if ((isWinPath && hasNonWinTarget) || (isUnixPath && hasWinTarget)) {
+            onToast(
+              lang === "zh"
+                ? `提示：目标目录「${targetDirToUse}」与对方系统不兼容，将自动保存至对方默认目录`
+                : `Note: "${targetDirToUse}" is incompatible with target OS; saving to peer's default folder`,
+              "info"
+            );
+          }
+        }
+
         // Per-file automatic 1x retry for transient relay/network hiccups so 3-photo batches never drop!
         const sendOneFile = async () => {
           const lanSentKeys = new Set<string>();
@@ -1332,7 +1352,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     return t.sync.stateLocal;
   };
 
-  // Strictly deduplicate physical devices across LAN + Cloud (one device -> ONE card!)
+  // Strictly deduplicate physical devices across LAN + Cloud by device_id & device_name
+  // (Prevents Raspberry Pi appearing twice as "Debian GNU/Linux 13" and "Linux"! Item #14)
   const mergedPeers = useMemo(() => {
     const map = new Map<
       string,
@@ -1349,24 +1370,42 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         };
       }
     >();
+    const pickRicherOs = (a: string, b: string) => {
+      const aa = (a || "").trim();
+      const bb = (b || "").trim();
+      if (!aa) return bb;
+      if (!bb) return aa;
+      if (bb.toLowerCase() === "linux" && aa.length > bb.length) return aa;
+      if (aa.toLowerCase() === "linux" && bb.length > aa.length) return bb;
+      return bb.length > aa.length ? bb : aa;
+    };
     for (const p of peers) {
-      const key = `${p.device_name.trim().toLowerCase()}::${p.os
-        .trim()
-        .toLowerCase()}`;
-      map.set(key, {
-        key,
-        device_name: p.device_name,
-        os: p.os,
-        lanPeer: p,
-      });
-    }
-    for (const cp of cloudStatus.peers) {
-      const key = `${cp.device_name.trim().toLowerCase()}::${cp.os
-        .trim()
-        .toLowerCase()}`;
+      const key = p.device_name.trim().toLowerCase();
       const existing = map.get(key);
       if (existing) {
+        existing.lanPeer = p;
+        existing.os = pickRicherOs(existing.os, p.os);
+      } else {
+        map.set(key, {
+          key,
+          device_name: p.device_name,
+          os: p.os,
+          lanPeer: p,
+        });
+      }
+    }
+    for (const cp of cloudStatus.peers) {
+      const key = cp.device_name.trim().toLowerCase();
+      const existing =
+        map.get(key) ||
+        Array.from(map.values()).find(
+          (m) =>
+            m.lanPeer?.device_id === cp.device_id ||
+            m.cloudPeer?.device_id === cp.device_id
+        );
+      if (existing) {
         existing.cloudPeer = cp;
+        existing.os = pickRicherOs(existing.os, cp.os);
       } else {
         map.set(key, {
           key,
@@ -2120,24 +2159,33 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               preserveAspectRatio="none"
             >
               <defs>
-                <linearGradient id="ccDashGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <linearGradient id="ccDashGrad" x1="0%" y1="0%" x2="100%" y2="0%">
                   <stop offset="0%" stopColor="#38bdf8" />
-                  <stop offset="33%" stopColor="#6366f1" />
-                  <stop offset="66%" stopColor="#a855f7" />
-                  <stop offset="100%" stopColor="#ec4899" />
+                  <stop offset="25%" stopColor="#6366f1" />
+                  <stop offset="50%" stopColor="#a855f7" />
+                  <stop offset="75%" stopColor="#ec4899" />
+                  <stop offset="100%" stopColor="#38bdf8" />
+                  <animateTransform
+                    attributeName="gradientTransform"
+                    type="rotate"
+                    from="0 0.5 0.5"
+                    to="360 0.5 0.5"
+                    dur="4.5s"
+                    repeatCount="indefinite"
+                  />
                 </linearGradient>
               </defs>
               <rect
-                x="1"
-                y="1"
-                width="calc(100% - 2px)"
-                height="calc(100% - 2px)"
+                x="0.5"
+                y="0.5"
+                width="calc(100% - 1px)"
+                height="calc(100% - 1px)"
                 rx="10"
                 ry="10"
                 fill="none"
                 stroke="url(#ccDashGrad)"
-                strokeWidth="1.6"
-                strokeDasharray="7 5"
+                strokeWidth="1"
+                strokeDasharray="6 4"
                 className="flowing-dash-rect"
               />
             </svg>
@@ -2344,11 +2392,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     <div className="transfer-body">
                       <div className="transfer-head">
                         <strong>
-                          {item.direction === "incoming"
-                            ? `${t.sync.from} ${item.peer_name}`
-                            : item.direction === "pc_shared"
-                            ? t.sync.sharedQr
-                            : `${t.sync.to} ${item.peer_name}`}
+                          {(() => {
+                            const localizedPeer =
+                              lang === "en"
+                                ? item.peer_name
+                                    .replace(/\(跨网\)/g, "(Cloud)")
+                                    .replace(/跨网设备/g, "Cloud Peer")
+                                : item.peer_name;
+                            return item.direction === "incoming"
+                              ? `${t.sync.from} ${localizedPeer}`
+                              : item.direction === "pc_shared"
+                              ? t.sync.sharedQr
+                              : `${t.sync.to} ${localizedPeer}`;
+                          })()}
                         </strong>
                         <span className="meta-tag">
                           {item.timestamp} · {formatBytes(item.size_bytes)}
@@ -2465,7 +2521,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                               <ExternalLink size={13} /> {t.sync.openFile}
                             </button>
                             <button
-                              className="btn btn-sm btn-ghost btn-pill"
+                              className="btn btn-sm btn-outline btn-pill"
                               onClick={(e) => {
                                 if (isMulti) {
                                   openBatchMenuAt(e, "folder", allPaths);
@@ -2480,7 +2536,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                             </button>
                             {item.direction === "outgoing" && (
                               <button
-                                className="btn btn-sm btn-ghost btn-pill"
+                                className="btn btn-sm btn-outline btn-pill"
                                 disabled={sending}
                                 title={t.sync.resendBtn}
                                 onClick={() => executeSendFilePaths(allPaths)}
@@ -2814,30 +2870,32 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   </>
                 )}
 
-                {rec.kind === "file" && recPaths.length > 0 && !platform.is_mobile && (
+                {rec.kind === "file" && recPaths.length > 0 && (
                   <>
-                    <button
-                      className="ctx-menu-item"
-                      onClick={async () => {
-                        setHistCtxMenu(null);
-                        const dir = await pickDirectoryDialog(activeTargetDir || undefined);
-                        if (!dir) return;
-                        try {
-                          const count = await copyFilesToDirectory(recPaths, dir);
-                          onToast(
-                            lang === "zh"
-                              ? `已复制 ${count} 个文件至：${dir}`
-                              : `Copied ${count} file(s) to: ${dir}`,
-                            "success"
-                          );
-                        } catch (err) {
-                          onToast(String(err), "error");
-                        }
-                      }}
-                    >
-                      <FolderPlus size={14} />{" "}
-                      {lang === "zh" ? "保存到指定位置..." : "Save To Folder..."}
-                    </button>
+                    {!platform.is_mobile && (
+                      <button
+                        className="ctx-menu-item"
+                        onClick={async () => {
+                          setHistCtxMenu(null);
+                          const dir = await pickDirectoryDialog(activeTargetDir || undefined);
+                          if (!dir) return;
+                          try {
+                            const count = await copyFilesToDirectory(recPaths, dir);
+                            onToast(
+                              lang === "zh"
+                                ? `已复制 ${count} 个文件至：${dir}`
+                                : `Copied ${count} file(s) to: ${dir}`,
+                              "success"
+                            );
+                          } catch (err) {
+                            onToast(String(err), "error");
+                          }
+                        }}
+                      >
+                        <FolderPlus size={14} />{" "}
+                        {lang === "zh" ? "保存到指定位置..." : "Save To Folder..."}
+                      </button>
+                    )}
                     <button
                       className="ctx-menu-item"
                       onClick={() => {
@@ -2848,6 +2906,26 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       }}
                     >
                       <ExternalLink size={14} /> {t.sync.openFile}
+                    </button>
+                    <button
+                      className="ctx-menu-item"
+                      onClick={() => {
+                        setHistCtxMenu(null);
+                        openMultipleFolders(recPaths).catch((e) =>
+                          onToast(String(e), "error")
+                        );
+                      }}
+                    >
+                      <FolderOpen size={14} /> {t.sync.openFolder}
+                    </button>
+                    <button
+                      className="ctx-menu-item"
+                      onClick={() => {
+                        setHistCtxMenu(null);
+                        executeSendFilePaths(recPaths);
+                      }}
+                    >
+                      <RotateCcw size={14} /> {t.sync.resendBtn}
                     </button>
                     <button
                       className="ctx-menu-item"

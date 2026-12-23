@@ -35,7 +35,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.18.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.19.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>主线程创建截图叠加窗，根治不隐藏主窗按 <code>Alt+S</code> 死机</strong>：将 <code>WebviewWindowBuilder::build()</code> 调度至 Win32 STA 主线程执行，彻底消除 Tauri v2 WebView2 跨线程创建死锁。
+                  </li>
+                  <li>
+                    <strong>官方 <code>SHCreateShellItemArrayFromIDLists</code> 彻底修复 Windows 单/多文件拖出</strong>：替换不兼容绝对路径的 <code>CIDLData_CreateFromIDArray</code>，使用官方 <code>IShellItemArray::BindToHandler(BHID_DataObject)</code> 构建原生 Explorer 拖拽对象，单文件与多文件均可直接拖出桌面。
+                  </li>
+                  <li>
+                    <strong>修复传输暂停自动继续、跨平台路径校验与发送方回退提醒</strong>：HTTPS 中继循环真正挂起响应暂停/继续；Linux/macOS 自动拦截 Windows 盘符路径并回退默认目录（不再建出 <code>C:\...</code> 文件夹），发送方与接收方同步气球提醒；Windows 系统通知中心采用已注册 AUMID 稳定弹出系统通知。
+                  </li>
+                  <li>
+                    <strong>屏蔽 iOS 长按系统菜单 & 手机收发记录完整操作菜单</strong>：全局禁用 <code>-webkit-touch-callout</code> 消除系统 Share/Copy 弹窗，手机端长按文件记录直接提供打开、打开目录、重传一次等完整选项。
+                  </li>
+                  <li>
+                    <strong>树莓派双设备名去重、英文翻译补全、白板密集网格与视觉细节</strong>：按设备名与 ID 合并局域网/跨网设备彻底消除树莓派重复项；补齐英文模式下 <code>(Cloud)</code> 与 AI 测试提示；收发记录统一界面字体并将「打开目录/重传一次」改为有外框胶囊小按钮；白板 100% 网格密度加倍、右键菜单智能防裁切；待推送缓存框改用更慢更细的 1px 彩色渐变流动虚线，所有进度条升级像素级恒速流动彩色渐变。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.18.0</h4>
                 <ul>
                   <li>
                     <strong>彻底根治「不隐藏主窗口」时按 <code>Alt+S</code> 死机</strong>：Windows 截屏枚举自动跳过本进程 PID，彻底消除后台线程向 WebView2 主窗发送同步消息引起的 Win32 死锁。
@@ -350,7 +371,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.18.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.19.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Main-Thread Overlay Creation Fixes <code>Alt+S</code> Freeze</strong>: Dispatched <code>WebviewWindowBuilder::build()</code> onto the main GUI thread to eliminate Tauri v2 Windows WebView2 deadlocks when keeping the main window visible.
+                  </li>
+                  <li>
+                    <strong>Official Win32 <code>SHCreateShellItemArrayFromIDLists</code> Drag-Out</strong>: Fixed single & multi-file drag-out on Windows using <code>IShellItemArray::BindToHandler(BHID_DataObject)</code>.
+                  </li>
+                  <li>
+                    <strong>True Transfer Pause, Cross-Platform Path Guard & Windows Notification Center</strong>: Fixed pause auto-resuming during HTTPS relay; prevented Linux/macOS from creating literal <code>C:\...</code> folders with sender+receiver notices; fixed Windows Notification Center Toast AUMID.
+                  </li>
+                  <li>
+                    <strong>Suppressed iOS Native Long-Press Callout & Full Mobile History Menu</strong>: Disabled <code>-webkit-touch-callout</code> so only CineeCatch custom menus appear; added Open / Open Folder / Resend to mobile history long-press menu.
+                  </li>
+                  <li>
+                    <strong>Raspberry Pi Deduplication, Complete English i18n, Dense Grid & Polish</strong>: Merged duplicate LAN/Cloud peers by device name/ID; localized Cloud peer labels and AI test output; unified Transfer History font and outlined pill buttons; doubled 100% whiteboard grid density, clamped context menus, refined 1px slow-flowing colorful dashed border and pixel-speed flowing progress bars.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.18.0</h4>
                 <ul>
                   <li>
                     <strong>Fixed <code>Alt+S</code> Freeze When Main Window Stays Visible</strong>: Skipped our own process PID in Windows <code>EnumWindows</code> snap detection to eliminate cross-thread Win32 <code>WM_GETTEXT</code> deadlocks.

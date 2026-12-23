@@ -112,7 +112,7 @@ function drawInfiniteBackground(
   if (bg === "dark") {
     ctx.fillStyle = "#131722";
     ctx.fillRect(0, 0, width, height);
-    const step = 28 * zoom;
+    const step = 14 * zoom;
     if (step >= 6) {
       ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
       ctx.lineWidth = 1;
@@ -133,7 +133,7 @@ function drawInfiniteBackground(
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, width, height);
     if (bg === "grid") {
-      const step = 28 * zoom;
+      const step = 14 * zoom;
       if (step >= 6) {
         ctx.strokeStyle = "#eef1f6";
         ctx.lineWidth = 1;
@@ -151,7 +151,7 @@ function drawInfiniteBackground(
         ctx.stroke();
       }
     } else if (bg === "dots") {
-      const step = 24 * zoom;
+      const step = 12 * zoom;
       if (step >= 8) {
         ctx.fillStyle = "#cbd5e1";
         const r = Math.max(0.9, Math.min(2.2, 1.3 * Math.sqrt(zoom)));
@@ -511,8 +511,8 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
         setDraftShape(null);
         setDragMoveLast(null);
         setBoardCtxMenu({
-          x: Math.max(8, Math.min(sx, window.innerWidth - 190)),
-          y: Math.max(8, Math.min(sy, window.innerHeight - 360)),
+          x: Math.max(8, Math.min(sx, window.innerWidth - 200)),
+          y: Math.max(8, Math.min(sy, window.innerHeight - 430)),
         });
       }, 550);
     }
@@ -1179,8 +1179,8 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
           e.preventDefault();
           e.stopPropagation();
           setBoardCtxMenu({
-            x: Math.max(8, Math.min(e.clientX, window.innerWidth - 190)),
-            y: Math.max(8, Math.min(e.clientY, window.innerHeight - 360)),
+            x: Math.max(8, Math.min(e.clientX, window.innerWidth - 200)),
+            y: Math.max(8, Math.min(e.clientY, window.innerHeight - 430)),
           });
         }}
       >

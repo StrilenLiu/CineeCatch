@@ -1451,12 +1451,32 @@ impl CloudRoomState {
                             let mut idle_ticks = 0u32;
 
                             while idle_ticks < 24 {
-                                if *ctrl_rx.borrow() == TransferControl::Stopped {
-                                    self.active_controls.write().remove(&transfer_id);
-                                    self.ack_waiters.write().remove(&transfer_id);
-                                    self.relay_waiters.write().remove(&transfer_id);
-                                    emit_prog(0, 0.0, 0, "cancelled");
-                                    return Err("传输已停止".to_string());
+                                loop {
+                                    let ctrl_now = *ctrl_rx.borrow();
+                                    match ctrl_now {
+                                        TransferControl::Running => break,
+                                        TransferControl::Stopped => {
+                                            self.active_controls.write().remove(&transfer_id);
+                                            self.ack_waiters.write().remove(&transfer_id);
+                                            self.relay_waiters.write().remove(&transfer_id);
+                                            emit_prog(0, 0.0, 0, "cancelled");
+                                            return Err("传输已停止".to_string());
+                                        }
+                                        TransferControl::Paused => {
+                                            emit_prog(
+                                                high_water_bytes.load(std::sync::atomic::Ordering::Relaxed),
+                                                high_water_pct_x100.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0,
+                                                0,
+                                                "paused",
+                                            );
+                                            if ctrl_rx.changed().await.is_err() {
+                                                self.active_controls.write().remove(&transfer_id);
+                                                self.ack_waiters.write().remove(&transfer_id);
+                                                self.relay_waiters.write().remove(&transfer_id);
+                                                return Err("传输已停止".to_string());
+                                            }
+                                        }
+                                    }
                                 }
                                 tokio::select! {
                                     _ = ctrl_rx.changed() => continue,

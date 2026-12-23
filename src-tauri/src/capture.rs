@@ -1671,85 +1671,97 @@ pub async fn trigger_region_capture_flow(
         *cap_state.latest_snapshot.write() = Some(snapshot);
         *cap_state.restore_main_on_close.write() = restore_main;
 
-        // Borderless floating monitor-sized window (NO native fullscreen Space switch on macOS,
-        // ZERO DWM/AppKit zoom animation, exact 1:1 pixel alignment!)
-        let overlay = tauri::WebviewWindowBuilder::new(
-            &app,
-            "capture-overlay",
-            tauri::WebviewUrl::App("index.html?window=capture".into()),
-        )
-        .title("CineeCatch Capture")
-        .decorations(false)
-        .position(logical_x, logical_y)
-        .inner_size(logical_w, logical_h)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .shadow(false)
-        .resizable(false)
-        .visible(false)
-        .focused(false)
-        .build()
-        .map_err(|e| format!("创建全屏框选窗口失败: {}", e))?;
+        // CRITICAL (Tauri v2 Windows WebView2 deadlock fix):
+        // Building a WebviewWindow from a Tokio worker thread while `main` is visible & focused
+        // deadlocks Win32 STA COM! Always execute WebviewWindowBuilder::build() on the main GUI thread!
+        let app_for_build = app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        app.run_on_main_thread(move || {
+            let res = (|| -> Result<(), String> {
+                let overlay = tauri::WebviewWindowBuilder::new(
+                    &app_for_build,
+                    "capture-overlay",
+                    tauri::WebviewUrl::App("index.html?window=capture".into()),
+                )
+                .title("CineeCatch Capture")
+                .decorations(false)
+                .position(logical_x, logical_y)
+                .inner_size(logical_w, logical_h)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .shadow(false)
+                .resizable(false)
+                .visible(false)
+                .focused(false)
+                .build()
+                .map_err(|e| format!("创建全屏框选窗口失败: {}", e))?;
 
-        // Lock exact physical monitor geometry so there is ZERO scale/zoom mismatch on HiDPI!
-        let _ = overlay.set_position(tauri::PhysicalPosition::new(mon_x, mon_y));
-        let _ = overlay.set_size(tauri::PhysicalSize::new(phys_w, phys_h));
+                let _ = overlay.set_position(tauri::PhysicalPosition::new(mon_x, mon_y));
+                let _ = overlay.set_size(tauri::PhysicalSize::new(phys_w, phys_h));
 
-        // Disable Windows DWM open/zoom transition animation so capture feels 100% seamless!
-        #[cfg(target_os = "windows")]
-        {
-            if let Ok(hwnd) = overlay.hwnd() {
-                #[link(name = "dwmapi")]
-                extern "system" {
-                    fn DwmSetWindowAttribute(
-                        hwnd: *mut std::ffi::c_void,
-                        dw_attribute: u32,
-                        pv_attribute: *const std::ffi::c_void,
-                        cb_attribute: u32,
-                    ) -> i32;
+                #[cfg(target_os = "windows")]
+                {
+                    if let Ok(hwnd) = overlay.hwnd() {
+                        #[link(name = "dwmapi")]
+                        extern "system" {
+                            fn DwmSetWindowAttribute(
+                                hwnd: *mut std::ffi::c_void,
+                                dw_attribute: u32,
+                                pv_attribute: *const std::ffi::c_void,
+                                cb_attribute: u32,
+                            ) -> i32;
+                        }
+                        let disable: i32 = 1;
+                        unsafe {
+                            let _ = DwmSetWindowAttribute(
+                                hwnd.0 as *mut std::ffi::c_void,
+                                3,
+                                &disable as *const i32 as *const std::ffi::c_void,
+                                std::mem::size_of::<i32>() as u32,
+                            );
+                        }
+                    }
                 }
-                let disable: i32 = 1; // TRUE -> DWMWA_TRANSITIONS_FORCEDISABLED = 3
-                unsafe {
-                    let _ = DwmSetWindowAttribute(
-                        hwnd.0 as *mut std::ffi::c_void,
-                        3,
-                        &disable as *const i32 as *const std::ffi::c_void,
-                        std::mem::size_of::<i32>() as u32,
-                    );
-                }
-            }
-        }
 
-        // On macOS: join all Spaces + FullScreenAuxiliary + disable window animation + shield level
-        // so entering capture NEVER jumps to another virtual Space and NEVER zooms!
-        #[cfg(target_os = "macos")]
-        {
-            if let Ok(ns_win) = overlay.ns_window() {
-                use std::ffi::{c_char, c_void};
-                extern "C" {
-                    fn sel_registerName(str: *const c_char) -> *mut c_void;
-                    fn objc_msgSend(receiver: *mut c_void, sel: *mut c_void, ...);
-                }
-                unsafe {
-                    let sel_behavior =
-                        sel_registerName(b"setCollectionBehavior:\0".as_ptr() as *const c_char);
-                    let msg_u64: unsafe extern "C" fn(*mut c_void, *mut c_void, u64) =
-                        std::mem::transmute(objc_msgSend as *const c_void);
-                    // NSWindowCollectionBehaviorCanJoinAllSpaces (1<<0) | Stationary (1<<4) | FullScreenAuxiliary (1<<8)
-                    msg_u64(ns_win, sel_behavior, (1 << 0) | (1 << 4) | (1 << 8));
+                #[cfg(target_os = "macos")]
+                {
+                    if let Ok(ns_win) = overlay.ns_window() {
+                        use std::ffi::{c_char, c_void};
+                        extern "C" {
+                            fn sel_registerName(str: *const c_char) -> *mut c_void;
+                            fn objc_msgSend(receiver: *mut c_void, sel: *mut c_void, ...);
+                        }
+                        unsafe {
+                            let sel_behavior = sel_registerName(
+                                b"setCollectionBehavior:\0".as_ptr() as *const c_char,
+                            );
+                            let msg_u64: unsafe extern "C" fn(*mut c_void, *mut c_void, u64) =
+                                std::mem::transmute(objc_msgSend as *const c_void);
+                            msg_u64(ns_win, sel_behavior, (1 << 0) | (1 << 4) | (1 << 8));
 
-                    let sel_anim =
-                        sel_registerName(b"setAnimationBehavior:\0".as_ptr() as *const c_char);
-                    let msg_i64: unsafe extern "C" fn(*mut c_void, *mut c_void, i64) =
-                        std::mem::transmute(objc_msgSend as *const c_void);
-                    // NSWindowAnimationBehaviorNone = 2
-                    msg_i64(ns_win, sel_anim, 2);
+                            let sel_anim = sel_registerName(
+                                b"setAnimationBehavior:\0".as_ptr() as *const c_char,
+                            );
+                            let msg_i64: unsafe extern "C" fn(*mut c_void, *mut c_void, i64) =
+                                std::mem::transmute(objc_msgSend as *const c_void);
+                            msg_i64(ns_win, sel_anim, 2);
 
-                    let sel_level = sel_registerName(b"setLevel:\0".as_ptr() as *const c_char);
-                    // Above menu bar & dock (NSScreenSaverWindowLevel = 1000)
-                    msg_i64(ns_win, sel_level, 1000);
+                            let sel_level =
+                                sel_registerName(b"setLevel:\0".as_ptr() as *const c_char);
+                            msg_i64(ns_win, sel_level, 1000);
+                        }
+                    }
                 }
-            }
+                Ok(())
+            })();
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("无法调度主线程创建截图窗口: {}", e))?;
+
+        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => return Err(e),
+            _ => return Err("创建截图叠加窗口超时".to_string()),
         }
 
         // Fallback safety show in case frontend paint signal is delayed > 900ms

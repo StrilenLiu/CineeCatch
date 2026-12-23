@@ -12,7 +12,7 @@ export function drawBoardBackground(
     ctx.fillRect(0, 0, width, height);
     ctx.strokeStyle = "rgba(255, 255, 255, 0.05)";
     ctx.lineWidth = 1;
-    const step = 28;
+    const step = 14;
     for (let x = step; x < width; x += step) {
       ctx.beginPath();
       ctx.moveTo(x, 0);
@@ -31,7 +31,7 @@ export function drawBoardBackground(
     if (bg === "grid") {
       ctx.strokeStyle = "#eef1f6";
       ctx.lineWidth = 1;
-      const step = 28;
+      const step = 14;
       for (let x = step; x < width; x += step) {
         ctx.beginPath();
         ctx.moveTo(x, 0);
@@ -46,7 +46,7 @@ export function drawBoardBackground(
       }
     } else if (bg === "dots") {
       ctx.fillStyle = "#d5dce6";
-      const step = 24;
+      const step = 12;
       for (let x = step; x < width; x += step) {
         for (let y = step; y < height; y += step) {
           ctx.beginPath();

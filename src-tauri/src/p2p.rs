@@ -1198,8 +1198,46 @@ pub async fn resolve_incoming_dest_dir(
         return fallback;
     };
 
+    // Cross-platform path validation & separator normalization (Item #13):
+    // Prevent Linux/macOS from creating a literal folder named "C:\StrilenLiu\Temporary"!
+    let bytes = raw.as_bytes();
+    let is_windows_drive_path = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':';
+    let is_unix_root_path = raw.starts_with('/') && !raw.starts_with("//");
+
+    #[cfg(not(target_os = "windows"))]
+    if is_windows_drive_path {
+        let msg = format!(
+            "目标目录「{}」为 Windows 路径，已自动保存至默认目录",
+            raw
+        );
+        crate::logger::log_warn("transfer", &msg);
+        let _ = app_handle.emit("p2p://notice", msg.clone());
+        enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg);
+        return fallback;
+    }
+
+    #[cfg(target_os = "windows")]
+    if is_unix_root_path {
+        let msg = format!(
+            "目标目录「{}」为 Unix 路径，已自动保存至默认目录",
+            raw
+        );
+        crate::logger::log_warn("transfer", &msg);
+        let _ = app_handle.emit("p2p://notice", msg.clone());
+        enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg);
+        return fallback;
+    }
+
+    let normalized_raw = if cfg!(target_os = "windows") {
+        raw.replace('/', "\\")
+    } else {
+        raw.replace('\\', "/")
+    };
+
     let candidate = {
-        let p = PathBuf::from(raw);
+        let p = PathBuf::from(&normalized_raw);
         if p.is_absolute() {
             p
         } else {
@@ -1271,7 +1309,7 @@ fn dispatch_os_notification(title: &str, body: &str) {
              $nodes.Item(0).AppendChild($xml.CreateTextNode('{}')) | Out-Null; \
              $nodes.Item(1).AppendChild($xml.CreateTextNode('{}')) | Out-Null; \
              $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('com.strilen.cineecatch').Show($toast);",
+             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast);",
             esc(title),
             esc(body)
         );
@@ -2478,10 +2516,12 @@ pub fn start_native_file_drag(
     {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
+        use windows::Win32::System::Com::IDataObject;
         use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK};
         use windows::Win32::UI::Shell::Common::ITEMIDLIST;
         use windows::Win32::UI::Shell::{
-            CIDLData_CreateFromIDArray, ILCreateFromPathW, ILFree, SHDoDragDrop,
+            BHID_DataObject, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists,
+            SHDoDragDrop,
         };
 
         let valid_paths: Vec<String> = file_paths
@@ -2508,15 +2548,19 @@ pub fn start_native_file_drag(
                     }
                 }
                 if !pidls.is_empty() {
-                    if let Ok(data_obj) =
-                        CIDLData_CreateFromIDArray(std::ptr::null(), Some(&pidls))
-                    {
-                        let _ = SHDoDragDrop(
-                            None,
-                            &data_obj,
-                            None,
-                            DROPEFFECT_COPY | DROPEFFECT_LINK,
-                        );
+                    // Official Win32 Shell API for 1 or N full file PIDLs across ANY folders:
+                    // SHCreateShellItemArrayFromIDLists -> BindToHandler(BHID_DataObject) -> SHDoDragDrop!
+                    if let Ok(item_array) = SHCreateShellItemArrayFromIDLists(&pidls) {
+                        if let Ok(data_obj) =
+                            item_array.BindToHandler::<_, IDataObject>(None, &BHID_DataObject)
+                        {
+                            let _ = SHDoDragDrop(
+                                None,
+                                &data_obj,
+                                None,
+                                DROPEFFECT_COPY | DROPEFFECT_LINK,
+                            );
+                        }
                     }
                 }
                 for pidl in pidls {
