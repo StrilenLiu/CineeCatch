@@ -784,6 +784,15 @@ export async function cloudSendFile(params: {
   });
 }
 
+export async function takePendingShortcutAction(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string | null>("take_pending_shortcut_action");
+  } catch {
+    return null;
+  }
+}
+
 export async function subscribeTauriEvent<T>(
   eventName: string,
   handler: (payload: T) => void

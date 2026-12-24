@@ -29,6 +29,7 @@ import {
   startRegionCapture,
   subscribeTauriEvent,
   takePendingSharedFiles,
+  takePendingShortcutAction,
 } from "./services/tauriBridge";
 import { getText } from "./i18n";
 import { CaptureOverlayWindow } from "./components/CaptureOverlayWindow";
@@ -109,6 +110,10 @@ export const App: React.FC = () => {
   const [stagedP2pImage, setStagedP2pImage] = useState<string | null>(null);
   const [stagedP2pText, setStagedP2pText] = useState("");
   const [incomingSharedFiles, setIncomingSharedFiles] = useState<string[]>([]);
+  const [shortcutCaptureReq, setShortcutCaptureReq] = useState<{
+    mode: "clip" | "full";
+    seq: number;
+  } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [globalCtxMenu, setGlobalCtxMenu] = useState<{
     x: number;
@@ -118,10 +123,10 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.15.0"
+  // Keep OS window title strictly "CineeCatch v0.21.0"
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.15.0";
+      document.title = "CineeCatch v0.21.0";
     }
   }, [isCaptureOverlay, lang]);
 
@@ -279,11 +284,26 @@ export const App: React.FC = () => {
     let unlistenNav: (() => void) | null = null;
     let unlistenSettings: (() => void) | null = null;
     let unlistenShared: (() => void) | null = null;
+    let unlistenShortcutUrl: (() => void) | null = null;
     let unlistenNotice: (() => void) | null = null;
 
     subscribeTauriEvent<string>("p2p://notice", (msg) => {
       if (msg) showToast(msg, "info");
     }).then((fn) => (unlistenNotice = fn));
+
+    // iOS Shortcuts URL scheme linkage: cineecatch://capture-clip | cineecatch://capture-full (Item #1)
+    const triggerShortcutAction = (raw: string | null | undefined) => {
+      if (!raw) return;
+      const mode: "clip" | "full" = raw === "full" ? "full" : "clip";
+      setActiveTab("capture");
+      setShortcutCaptureReq({ mode, seq: Date.now() });
+    };
+    takePendingShortcutAction()
+      .then((act) => triggerShortcutAction(act))
+      .catch(() => {});
+    subscribeTauriEvent<string>("app://shortcut-capture", (act) => {
+      triggerShortcutAction(act);
+    }).then((fn) => (unlistenShortcutUrl = fn));
 
     // Drain any files passed via "Open With CineeCatch" before UI mounted
     takePendingSharedFiles()
@@ -367,6 +387,7 @@ export const App: React.FC = () => {
       unlistenNav?.();
       unlistenSettings?.();
       unlistenShared?.();
+      unlistenShortcutUrl?.();
       unlistenNotice?.();
     };
   }, [isCaptureOverlay, pushCaptureRecord, showToast]);
@@ -551,6 +572,7 @@ export const App: React.FC = () => {
             }}
             selectedMonitorId={selectedMonitorId}
             platform={platform}
+            shortcutCaptureReq={shortcutCaptureReq}
             currentImage={currentCapture}
             history={captureHistory}
             onImageCaptured={pushCaptureRecord}

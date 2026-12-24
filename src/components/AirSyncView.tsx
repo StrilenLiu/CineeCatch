@@ -132,13 +132,20 @@ function baseName(p: string): string {
   return p.split(/[\\/]/).pop() || p;
 }
 
-function hitTestDropElement(x: number, y: number): Element | null {
+function hitTestDropElement(x: number, y: number, os: string): Element | null {
   const dpr = window.devicePixelRatio || 1;
-  const candidates: Array<[number, number]> = [
-    [x / dpr, y / dpr],
-    [x, y],
-  ];
-  // Expanded hit-test (Item #4): check exact point first, then generous 18px halo around peer cards & button areas!
+  // On macOS & Linux, Tauri v2 onDragDropEvent already delivers logical CSS coordinates (x, y);
+  // dividing by dpr FIRST on macOS Retina (dpr=2) shifted hits onto the wrong peer card! (Item #14)
+  const candidates: Array<[number, number]> =
+    os === "macos" || os === "linux"
+      ? [
+          [x, y],
+          [x / dpr, y / dpr],
+        ]
+      : [
+          [x / dpr, y / dpr],
+          [x, y],
+        ];
   for (const [cx, cy] of candidates) {
     if (
       cx < 0 ||
@@ -159,7 +166,7 @@ function hitTestDropElement(x: number, y: number): Element | null {
     );
     for (const z of Array.from(zones)) {
       const r = z.getBoundingClientRect();
-      const pad = z.hasAttribute("data-drop-peer-id") ? 14 : 8;
+      const pad = z.hasAttribute("data-drop-peer-id") ? 10 : 6;
       if (
         cx >= r.left - pad &&
         cx <= r.right + pad &&
@@ -646,7 +653,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           return;
         }
         if (payload.type === "over" || payload.type === "enter") {
-          const hit = hitTestDropElement(payload.position.x, payload.position.y);
+          const hit = hitTestDropElement(payload.position.x, payload.position.y, platform.os);
           if (!hit) {
             setDropHover(null);
             return;
@@ -669,7 +676,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           const droppedPaths = payload.paths || [];
           if (droppedPaths.length === 0) return;
 
-          const hit = hitTestDropElement(payload.position.x, payload.position.y);
+          const hit = hitTestDropElement(payload.position.x, payload.position.y, platform.os);
           const peerId = hit?.getAttribute("data-drop-peer-id");
           const peerKind = hit?.getAttribute("data-drop-peer-kind");
           const zone = hit?.getAttribute("data-drop-zone");
@@ -1674,7 +1681,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             />
             {!platform.is_mobile && (
               <button
-                className="btn btn-sm btn-outline btn-pill"
+                className="btn btn-sm btn-outline btn-pill target-dir-action-btn"
                 title={t.settings.browseBtn}
                 onClick={async () => {
                   const picked = await pickDirectoryDialog(activeTargetDir || undefined);
@@ -1685,7 +1692,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               </button>
             )}
             <button
-              className="btn btn-sm btn-primary btn-pill"
+              className="btn btn-sm btn-primary btn-pill target-dir-action-btn"
               onClick={() => handleAddTargetDirTag()}
             >
               +
@@ -1694,10 +1701,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         )}
       </section>
 
-      {/* Live File Streaming Progress Bar with Centered Pill Controls & Dual Bars (Items #9, #10, #11, #18) */}
+      {/* Live File Streaming Progress Bar with Flowing Border, Centered Pill Controls & Dual Bars (Items #7, #9) */}
       {activeProgress && (
         <div
-          className={`glass-card transfer-progress-banner ${
+          className={`glass-card transfer-progress-banner flowing-active-border ${
             activeProgress.status === "stalled" ? "stalled" : ""
           }`}
         >
@@ -1813,7 +1820,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <>
                 <button
                   className="btn btn-sm btn-secondary btn-pill"
-                  onClick={refreshStatus}
+                  onClick={async () => {
+                    await refreshStatus();
+                    onToast(
+                      lang === "zh"
+                        ? "已刷新连接通道，等待断点续传"
+                        : "Link refreshed for resumable receive",
+                      "info"
+                    );
+                  }}
                 >
                   <RotateCcw size={12} /> {lang === "zh" ? "刷新重连" : "Reconnect"}
                 </button>
@@ -2216,8 +2231,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 fill="none"
                 stroke="url(#ccDashGrad)"
                 strokeWidth="1"
-                strokeDasharray="6 4"
-                pathLength="200"
+                strokeDasharray="5 4"
                 className="flowing-dash-rect"
               />
             </svg>

@@ -24,7 +24,7 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <History size={18} className="accent-icon" />{" "}
-            {lang === "zh" ? "版本更新" : "Change Log"}
+            {lang === "zh" ? "更新日志" : "Change Log"}
           </h3>
           <button className="btn btn-sm btn-ghost" onClick={onClose}>
             <X size={17} />
@@ -35,7 +35,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.20.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.21.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>杜绝批量丢文件假成功、大文件真断点续传与进度条精准同步</strong>：接收端严格在文件写入磁盘并 SHA-256 校验通过后才发送 <code>complete: true</code> 确认；跨网中继新增发送端 30 分钟 URL 缓存与接收端磁盘 <code>.relay_part</code> 持久化 + 14 秒防卡顿看门狗，点击重试直接从断点续传不再回 0%；接收端「停止」与「刷新重连」按钮即刻生效，且局域网直连后台预探测升级为 1.2s 并发探测。
+                  </li>
+                  <li>
+                    <strong>目标目录无效时发送端与接收端双端同步气球提醒</strong>：无论是局域网 HTTP 还是跨网中继/MQTT，当接收端目标路径无法创建并回退至默认目录时，回退原因自动随确认回传，发送端与接收端同时弹出气球提示。
+                  </li>
+                  <li>
+                    <strong>告别 PowerShell 标题，升级原生 Windows 系统通知</strong>：Windows 平台改用原生 Win32 <code>Shell_NotifyIconW</code> (<code>NIF_INFO</code>) 携带 CineeCatch 自身图标与标题推送至系统通知中心；Linux 补充 <code>-a CineeCatch</code>。
+                  </li>
+                  <li>
+                    <strong>彻底根治截屏蓝屏/深色空白卡顿 & iOS 快捷指令 <code>cineecatch://</code> 一键截屏联动</strong>：截屏遮罩层将 4K/Retina 冻屏底图独立为 GPU 缓存静态 <code>&lt;img&gt;</code>，避免每次鼠标移动重分配 60MB 画布显存导致蓝屏无响应；iOS 注册 <code>cineecatch://capture-clip</code> 与 <code>cineecatch://capture-full</code> URL Scheme，配合系统「快捷指令 + 轻点背面」一键截屏并跳入裁剪/预览。
+                  </li>
+                  <li>
+                    <strong>macOS 拖拽设备精准命中、滑杆零残影与界面细节全面精修</strong>：修复 macOS Retina 拖拽文件命中偏移至左侧设备的坐标缩放 bug；自定义绘制 <code>stroke-slider</code> 彻底消除 macOS WKWebView 拖动白色残影；左侧栏中英文图标与标题严格左对齐、左下角更名为「更新日志」；目标目录改为「新建目录标签」且浏览/加号钮等宽；进度条卡片新增彩色流动外框，待推送缓存框改为细腻 <code>5 4</code> 短虚线零跳动循环。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.20.0</h4>
                 <ul>
                   <li>
                     <strong>终结不隐藏主窗按 <code>Alt+S</code> 死机</strong>：全局快捷键改为按键释放（<code>Released</code>）触发，主窗可见且不隐藏时复用与点击「区域截图」按钮完全一致的前端调用链路，彻底避开 Windows <code>Alt</code> 模态菜单循环死锁。
@@ -392,7 +413,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.20.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.21.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Zero Dropped-File False Positives, True Disk Resume & Locked-Step Progress</strong>: Receiver now emits <code>complete: true</code> ONLY after atomic disk rename & SHA-256 verification; added 30-min sender relay URL cache + receiver disk <code>.relay_part</code> Range resume + 14s stall watchdog so retries continue from exact breakpoint; wired receiver-side Stop & Reconnect buttons and proactive 1.2s LAN probing.
+                  </li>
+                  <li>
+                    <strong>Sender + Receiver Target Directory Fallback Toasts</strong>: Propagated receiver fallback notices back over LAN HTTP JSON, RelayProgress, and ChunkStatus so both devices receive clear balloon warnings whenever a target folder cannot be created.
+                  </li>
+                  <li>
+                    <strong>Authentic Native Windows Notifications (No PowerShell Branding)</strong>: Replaced PowerShell toast scripting with native Win32 <code>Shell_NotifyIconW</code> (<code>NIF_INFO</code>) carrying CineeCatch&apos;s own executable icon and title.
+                  </li>
+                  <li>
+                    <strong>Fixed Capture Overlay Blue-Screen Stall & Added iOS Shortcuts URL Scheme</strong>: Decoupled the frozen 4K/Retina desktop screenshot into a GPU-cached static <code>&lt;img&gt;</code> layer beneath the lightweight annotation canvas; registered <code>cineecatch://capture-clip</code> & <code>cineecatch://capture-full</code> for 1-tap iOS Shortcuts Back-Tap capture.
+                  </li>
+                  <li>
+                    <strong>macOS Drop Hit-Test Fix, Ghost-Free Slider & UI Polish</strong>: Fixed Retina logical coordinate hit-testing when dragging files onto peer cards; custom-styled range slider eliminates macOS WKWebView drag ghosting; left-aligned sidebar icons/labels across languages; equal-width target directory buttons; flowing border on progress banner; crisp seamless small-dash border on staged files box.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.20.0</h4>
                 <ul>
                   <li>
                     <strong>Final Fix for <code>Alt+S</code> Freeze When Main Window Stays Visible</strong>: Triggered global shortcut on key release and routed visible non-hide captures through the exact same frontend invoke path as the Capture button, bypassing Windows's modal <code>Alt</code> menu loop.

@@ -1181,15 +1181,15 @@ pub fn unique_dest_path_pub(dir: &std::path::Path, filename: &str) -> PathBuf {
     unique_dest_path(dir, filename)
 }
 
-/// Resolve an incoming transfer's destination directory:
+/// Resolve an incoming transfer's destination directory, returning `(resolved_path, fallback_notice)`:
 /// - If `target_dir` is specified, try to use/create it and verify writability.
 /// - On ANY error (invalid path, missing drive, permission denied, etc.), emit a friendly
-///   `p2p://notice` toast and gracefully fall back to the default save directory!
-pub async fn resolve_incoming_dest_dir(
+///   `p2p://notice` toast on the receiver AND return `Some(msg)` so the sender can also pop a toast!
+pub async fn resolve_incoming_dest_dir_with_notice(
     app_handle: &AppHandle,
     default_save_dir: &str,
     target_dir: Option<&str>,
-) -> PathBuf {
+) -> (PathBuf, Option<String>) {
     let mut fallback = PathBuf::from(default_save_dir);
     if tokio::fs::create_dir_all(&fallback).await.is_err() {
         fallback = resolve_default_save_dir(app_handle);
@@ -1197,7 +1197,7 @@ pub async fn resolve_incoming_dest_dir(
     }
 
     let Some(raw) = target_dir.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
-        return fallback;
+        return (fallback, None);
     };
 
     // Cross-platform path validation & separator normalization (Item #13):
@@ -1217,13 +1217,13 @@ pub async fn resolve_incoming_dest_dir(
         crate::logger::log_warn("transfer", &msg);
         let _ = app_handle.emit("p2p://notice", msg.clone());
         let notify_enabled = app_handle
-        .try_state::<Arc<SettingsState>>()
-        .map(|s| s.get().enable_system_notifications)
-        .unwrap_or(true);
-    if notify_enabled {
-        enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg);
-    }
-        return fallback;
+            .try_state::<Arc<SettingsState>>()
+            .map(|s| s.get().enable_system_notifications)
+            .unwrap_or(true);
+        if notify_enabled {
+            enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg.clone());
+        }
+        return (fallback, Some(msg));
     }
 
     #[cfg(target_os = "windows")]
@@ -1235,13 +1235,13 @@ pub async fn resolve_incoming_dest_dir(
         crate::logger::log_warn("transfer", &msg);
         let _ = app_handle.emit("p2p://notice", msg.clone());
         let notify_enabled = app_handle
-        .try_state::<Arc<SettingsState>>()
-        .map(|s| s.get().enable_system_notifications)
-        .unwrap_or(true);
-    if notify_enabled {
-        enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg);
-    }
-        return fallback;
+            .try_state::<Arc<SettingsState>>()
+            .map(|s| s.get().enable_system_notifications)
+            .unwrap_or(true);
+        if notify_enabled {
+            enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg.clone());
+        }
+        return (fallback, Some(msg));
     }
 
     let normalized_raw = if cfg!(target_os = "windows") {
@@ -1267,7 +1267,7 @@ pub async fn resolve_incoming_dest_dir(
                 "transfer",
                 format!("Using target destination folder: {}", candidate.display()),
             );
-            return candidate;
+            return (candidate, None);
         }
     }
 
@@ -1282,9 +1282,19 @@ pub async fn resolve_incoming_dest_dir(
         .map(|s| s.get().enable_system_notifications)
         .unwrap_or(true);
     if notify_enabled {
-        enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg);
+        enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg.clone());
     }
-    fallback
+    (fallback, Some(msg))
+}
+
+pub async fn resolve_incoming_dest_dir(
+    app_handle: &AppHandle,
+    default_save_dir: &str,
+    target_dir: Option<&str>,
+) -> PathBuf {
+    resolve_incoming_dest_dir_with_notice(app_handle, default_save_dir, target_dir)
+        .await
+        .0
 }
 
 /// Non-blocking sequential OS system notification queue (Item #14):
@@ -1314,29 +1324,102 @@ pub fn enqueue_system_notification(title: String, body: String) {
 fn dispatch_os_notification(title: &str, body: &str) {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let esc = |s: &str| {
-            s.replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('\'', "''")
+        // Authentic native Windows Action Center notification via Win32 Shell_NotifyIconW (NIF_INFO)
+        // Branded directly with CineeCatch's own executable icon & title — ZERO PowerShell!
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Shell::{
+            ExtractIconW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO,
+            NIIF_LARGE_ICON, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
         };
-        let ps = format!(
-            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
-             $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
-             $nodes = $xml.GetElementsByTagName('text'); \
-             $nodes.Item(0).AppendChild($xml.CreateTextNode('{}')) | Out-Null; \
-             $nodes.Item(1).AppendChild($xml.CreateTextNode('{}')) | Out-Null; \
-             $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast);",
-            esc(title),
-            esc(body)
-        );
-        let _ = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyIcon, DestroyWindow, LoadIconW, HICON, HWND_MESSAGE,
+            IDI_APPLICATION, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+
+        fn copy_utf16_fixed<const N: usize>(src: &str, dst: &mut [u16; N]) {
+            let mut idx = 0usize;
+            for ch in src.encode_utf16() {
+                if idx + 1 >= N {
+                    break;
+                }
+                dst[idx] = ch;
+                idx += 1;
+            }
+            dst[idx] = 0;
+        }
+
+        unsafe {
+            let class_name: Vec<u16> = std::ffi::OsStr::new("STATIC")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let win_name: Vec<u16> = std::ffi::OsStr::new("CineeCatchNotifyHost")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(win_name.as_ptr()),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+            .unwrap_or(HWND::default());
+
+            if hwnd.0.is_null() {
+                return;
+            }
+
+            let mut extracted_icon: Option<HICON> = None;
+            let icon = if let Ok(exe_path) = std::env::current_exe() {
+                let exe_wide: Vec<u16> = exe_path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let h = ExtractIconW(None, PCWSTR(exe_wide.as_ptr()), 0);
+                if !h.0.is_null() && (h.0 as isize) > 1 {
+                    extracted_icon = Some(h);
+                    h
+                } else {
+                    LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+                }
+            } else {
+                LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+            };
+
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 0xC1EE,
+                uFlags: NIF_ICON | NIF_TIP | NIF_INFO,
+                hIcon: icon,
+                dwInfoFlags: NIIF_INFO | NIIF_LARGE_ICON,
+                ..Default::default()
+            };
+            copy_utf16_fixed("CineeCatch 妙捕", &mut nid.szTip);
+            copy_utf16_fixed(title, &mut nid.szInfoTitle);
+            copy_utf16_fixed(body, &mut nid.szInfo);
+
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            // Allow Windows Shell to dispatch the toast to Action Center before removing temp icon
+            std::thread::sleep(Duration::from_millis(2500));
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            if let Some(h) = extracted_icon {
+                let _ = DestroyIcon(h);
+            }
+            let _ = DestroyWindow(hwnd);
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -1353,7 +1436,7 @@ fn dispatch_os_notification(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("notify-send")
-            .args([title, body])
+            .args(["-a", "CineeCatch", title, body])
             .output();
     }
 }
@@ -1442,9 +1525,12 @@ async fn handle_file_upload(
         .and_then(|s| urlencoding::decode(s).ok().map(|d| d.into_owned()))
         .filter(|s| !s.trim().is_empty());
 
-    let save_dir =
-        resolve_incoming_dest_dir(&state.app_handle, &save_dir_str, target_dir_hdr.as_deref())
-            .await;
+    let (save_dir, fallback_notice) = resolve_incoming_dest_dir_with_notice(
+        &state.app_handle,
+        &save_dir_str,
+        target_dir_hdr.as_deref(),
+    )
+    .await;
 
     let dest_path = unique_dest_path(&save_dir, &safe_name);
     let part_path = save_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
@@ -1625,7 +1711,8 @@ async fn handle_file_upload(
     Ok(Json(serde_json::json!({
         "ok": true,
         "saved_path": saved_str,
-        "bytes": written
+        "bytes": written,
+        "notice": fallback_notice
     })))
 }
 
@@ -2324,9 +2411,10 @@ pub async fn send_file_to_peer_inner(
                 let elapsed = started.elapsed().as_secs_f64().max(0.05);
                 let speed_bps = (sent_bytes as f64 / elapsed) as u64;
                 let percent = if total_bytes > 0 {
-                    (sent_bytes as f32 / total_bytes as f32 * 100.0).min(100.0)
+                    // Cap at 96% until receiver finishes disk flush & SHA-256 verification and returns 200 OK
+                    (sent_bytes as f32 / total_bytes as f32 * 96.0).min(96.0)
                 } else {
-                    100.0
+                    96.0
                 };
                 let _ = app_handle.emit(
                     "p2p://progress",
@@ -2415,6 +2503,16 @@ pub async fn send_file_to_peer_inner(
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         return Err(format!("对方拒绝接收文件 ({}): {}", status, text));
+    }
+
+    // Surface receiver target-dir fallback notice on the SENDER as well (Item #16)!
+    if let Ok(v) = resp.json::<serde_json::Value>().await {
+        if let Some(notice) = v.get("notice").and_then(|n| n.as_str()) {
+            if !notice.trim().is_empty() {
+                let sender_msg = format!("{}：{}", peer_name, notice);
+                let _ = p2p.app_handle.emit("p2p://notice", sender_msg);
+            }
+        }
     }
 
     if !is_auto_sync {

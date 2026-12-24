@@ -4258,3 +4258,120 @@ select.mini-select:focus {
 .flowing-dash-rect {
   animation: dashMarchSeamless 2.8s linear infinite !important;
 }
+
+/* ===== v0.21.0 Precision Polish ===== */
+
+/* Item #13: GPU-cached static screenshot layer beneath lightweight transparent overlay canvas (zero blue-screen freeze!) */
+.overlay-bg-img {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  object-fit: fill;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  z-index: 0;
+}
+
+.overlay-canvas {
+  z-index: 1;
+  background: transparent !important;
+}
+
+/* Item #6: Desktop sidebar icons & titles strictly left-aligned on the exact same vertical axis (both zh & en!) */
+@media (min-width: 769px) {
+  .app-sidebar .nav-item {
+    justify-content: flex-start !important;
+    text-align: left !important;
+    padding: 7px 12px 7px 20px !important;
+    gap: 10px !important;
+  }
+  .app-sidebar .nav-item svg {
+    flex-shrink: 0;
+  }
+  .app-sidebar .nav-item-text {
+    align-items: flex-start !important;
+    text-align: left !important;
+  }
+  .app-sidebar .sidebar-footer .btn {
+    justify-content: flex-start !important;
+    text-align: left !important;
+    padding: 0 12px 0 20px !important;
+    gap: 10px !important;
+  }
+  .app-sidebar .sidebar-footer .btn svg {
+    flex-shrink: 0;
+  }
+}
+
+/* Item #8: Equal-width folder browse & '+' buttons in Target Save Folder creator */
+.target-dir-action-btn {
+  width: 34px !important;
+  min-width: 34px !important;
+  flex: 0 0 34px !important;
+  padding: 0 !important;
+  justify-content: center !important;
+}
+
+/* Item #2: Crisp small dashes (strokeDasharray="5 4" -> period 9px) with exact 2x loop (-18px) for ZERO jump! */
+@keyframes dashMarchSmallCrisp {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: -18;
+  }
+}
+
+.flowing-dash-rect {
+  animation: dashMarchSmallCrisp 2.4s linear infinite !important;
+}
+
+/* Item #15: Custom-painted range slider to eliminate macOS WKWebView vertical ghosting artifacts */
+.stroke-slider {
+  -webkit-appearance: none !important;
+  appearance: none !important;
+  background: transparent !important;
+  height: 18px !important;
+  cursor: pointer;
+  transform: translateZ(0);
+}
+
+.stroke-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.36);
+}
+
+.stroke-slider::-webkit-slider-thumb {
+  -webkit-appearance: none !important;
+  appearance: none !important;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid #4f8cff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.38);
+  margin-top: -5px;
+  transition: transform 0.1s ease;
+}
+
+.stroke-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
+}
+
+.stroke-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.36);
+}
+
+.stroke-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid #4f8cff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.38);
+}

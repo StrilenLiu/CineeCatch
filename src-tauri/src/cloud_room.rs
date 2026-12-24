@@ -7,7 +7,7 @@ use crate::{
     logger::{log_error, log_info, log_warn},
     p2p::{
         clean_display_path, list_all_lan_ipv4s, normalize_local_file_path,
-        resolve_default_save_dir, resolve_incoming_dest_dir, sanitize_filename_pub,
+        resolve_default_save_dir, resolve_incoming_dest_dir_with_notice, sanitize_filename_pub,
         send_file_to_peer_inner, unique_dest_path_pub, P2pState, TransferControl,
         TransferProgressPayload, TransferRecord,
     },
@@ -160,6 +160,8 @@ enum RoomEnvelope {
         missing_chunks: Vec<u32>,
         #[serde(default)]
         have_chunks: Vec<u32>,
+        #[serde(default)]
+        notice: Option<String>,
     },
     #[serde(rename = "chunk_cancel")]
     ChunkCancel {
@@ -193,6 +195,8 @@ enum RoomEnvelope {
         done: bool,
         #[serde(default)]
         error: Option<String>,
+        #[serde(default)]
+        notice: Option<String>,
     },
 }
 
@@ -202,6 +206,7 @@ struct RelayProgressSignal {
     total_bytes: u64,
     done: bool,
     error: Option<String>,
+    notice: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +214,7 @@ struct ChunkStatusSignal {
     complete: bool,
     missing_chunks: Vec<u32>,
     have_chunks: Vec<u32>,
+    notice: Option<String>,
 }
 
 struct IncomingAssembly {
@@ -247,6 +253,7 @@ pub struct CloudRoomState {
     ack_waiters: RwLock<HashMap<String, mpsc::UnboundedSender<ChunkStatusSignal>>>,
     relay_waiters: RwLock<HashMap<String, mpsc::UnboundedSender<RelayProgressSignal>>>,
     in_flight_relays: RwLock<HashSet<String>>,
+    relay_url_cache: RwLock<HashMap<String, (String, Instant)>>,
     lan_route_cache: RwLock<HashMap<String, (String, u16, Instant)>>,
     cancelled_ids: RwLock<Vec<String>>,
     app_handle: AppHandle,
@@ -703,6 +710,7 @@ impl CloudRoomState {
             ack_waiters: RwLock::new(HashMap::new()),
             relay_waiters: RwLock::new(HashMap::new()),
             in_flight_relays: RwLock::new(HashSet::new()),
+            relay_url_cache: RwLock::new(HashMap::new()),
             lan_route_cache: RwLock::new(HashMap::new()),
             cancelled_ids: RwLock::new(Vec::new()),
             app_handle,
@@ -1235,7 +1243,7 @@ impl CloudRoomState {
                 if let Some((ips, port, name)) = advertised {
                     if let Ok(probe_client) = reqwest::Client::builder()
                         .no_proxy()
-                        .timeout(Duration::from_millis(450))
+                        .timeout(Duration::from_millis(1200))
                         .build()
                     {
                         let probes = ips.into_iter().map(|ip| {
@@ -1420,13 +1428,35 @@ impl CloudRoomState {
 
         emit_prog(0, 2.0, 0, "transferring");
 
-        let has_online_peers = !self.peers.read().is_empty();
+        let has_online_peers = !self.peers.read().is_empty() || target_id.is_some();
 
-        // FAST CROSS-NETWORK LANE (v0.17.0 Pooled Streaming Relay):
-        // Encrypt payload locally with AES-256-GCM, stream over pooled HTTP/2 with real-time 64KB upload progress
-        // (smooth 0->50%->100% lockstep with receiver's HTTP Range-resumable download)!
+        // FAST CROSS-NETWORK LANE (v0.21.0 Resumable Pooled Streaming Relay):
+        // Check relay_url_cache first: if retrying a previously uploaded file within 30 min,
+        // SKIP the 0->50% upload completely and resume receiver download from its disk `.relay_part`!
         if has_online_peers && total_bytes > 16 * 1024 {
-            if let Ok(enc_blob) = encrypt_raw_bytes(MAGIC_RELAY_BLOB, &cipher_key, &raw_bytes) {
+            let cached_url = self
+                .relay_url_cache
+                .read()
+                .get(&transfer_id)
+                .and_then(|(u, ts)| {
+                    if ts.elapsed() < Duration::from_secs(1800) {
+                        Some(u.clone())
+                    } else {
+                        None
+                    }
+                });
+
+            let upload_res: Result<String, String> = if let Some(url) = cached_url {
+                log_info(
+                    "transfer",
+                    format!(
+                        "Breakpoint resume hit: reusing cached E2EE relay URL for '{}' (skipping upload!)",
+                        file_name
+                    ),
+                );
+                emit_prog(total_bytes / 2, 50.0, 0, "transferring");
+                Ok(url)
+            } else if let Ok(enc_blob) = encrypt_raw_bytes(MAGIC_RELAY_BLOB, &cipher_key, &raw_bytes) {
                 let prog_app = self.app_handle.clone();
                 let prog_tid = transfer_id.clone();
                 let prog_fname = file_name.clone();
@@ -1463,180 +1493,210 @@ impl CloudRoomState {
                         },
                     );
                 });
-                match upload_encrypted_blob_https(enc_blob, ctrl_rx.clone(), upload_cb).await {
-                    Ok(download_url) => {
-                        let up_elapsed = started.elapsed().as_secs_f64().max(0.05);
-                        let up_speed = (total_bytes as f64 / up_elapsed) as u64;
-                        emit_prog(total_bytes / 2, 50.0, up_speed, "transferring");
-                        log_info(
-                            "transfer",
-                            format!(
-                                "E2EE HTTPS relay uploaded '{}' ({} bytes) in {:.2}s, notifying receiver",
-                                file_name, total_bytes, up_elapsed
-                            ),
-                        );
+                let res = upload_encrypted_blob_https(enc_blob, ctrl_rx.clone(), upload_cb).await;
+                if let Ok(ref u) = res {
+                    self.relay_url_cache
+                        .write()
+                        .insert(transfer_id.clone(), (u.clone(), Instant::now()));
+                }
+                res
+            } else {
+                Err("encrypt failed".to_string())
+            };
 
-                        let (rtx, mut rrx) = mpsc::unbounded_channel::<RelayProgressSignal>();
-                        self.relay_waiters
-                            .write()
-                            .insert(transfer_id.clone(), rtx);
+            match upload_res {
+                Ok(download_url) => {
+                    let up_elapsed = started.elapsed().as_secs_f64().max(0.05);
+                    let up_speed = (total_bytes as f64 / up_elapsed) as u64;
+                    emit_prog(total_bytes / 2, 50.0, up_speed, "transferring");
+                    log_info(
+                        "transfer",
+                        format!(
+                            "E2EE HTTPS relay ready for '{}' ({} bytes) in {:.2}s, notifying receiver",
+                            file_name, total_bytes, up_elapsed
+                        ),
+                    );
 
-                        let offer = RoomEnvelope::RelayFileOffer {
-                            transfer_id: transfer_id.clone(),
-                            target_id: target_id.clone(),
-                            sender_id: my_id.clone(),
-                            sender_name: my_name.clone(),
-                            kind: kind.to_string(),
-                            file_name: file_name.clone(),
-                            total_bytes,
-                            sha256: payload_sha256.clone(),
-                            download_url,
-                            is_auto_sync,
-                            batch_id: batch_id.clone(),
-                            target_dir: target_dir.clone(),
-                        };
-                        if let Ok(offer_pkt) = encrypt_envelope(&cipher_key, &offer) {
-                            let _ = client
-                                .publish(&topic, QoS::AtMostOnce, false, offer_pkt.clone())
-                                .await;
+                    let (rtx, mut rrx) = mpsc::unbounded_channel::<RelayProgressSignal>();
+                    self.relay_waiters
+                        .write()
+                        .insert(transfer_id.clone(), rtx);
 
-                            let mut relay_done = false;
-                            let mut relay_err: Option<String> = None;
-                            let mut idle_ticks = 0u32;
+                    let offer = RoomEnvelope::RelayFileOffer {
+                        transfer_id: transfer_id.clone(),
+                        target_id: target_id.clone(),
+                        sender_id: my_id.clone(),
+                        sender_name: my_name.clone(),
+                        kind: kind.to_string(),
+                        file_name: file_name.clone(),
+                        total_bytes,
+                        sha256: payload_sha256.clone(),
+                        download_url,
+                        is_auto_sync,
+                        batch_id: batch_id.clone(),
+                        target_dir: target_dir.clone(),
+                    };
+                    if let Ok(offer_pkt) = encrypt_envelope(&cipher_key, &offer) {
+                        let _ = client
+                            .publish(&topic, QoS::AtMostOnce, false, offer_pkt.clone())
+                            .await;
 
-                            while idle_ticks < 24 {
-                                loop {
-                                    let ctrl_now = *ctrl_rx.borrow();
-                                    match ctrl_now {
-                                        TransferControl::Running => break,
-                                        TransferControl::Stopped => {
+                        let mut relay_done = false;
+                        let mut relay_err: Option<String> = None;
+                        let mut relay_notice: Option<String> = None;
+                        let mut idle_ticks = 0u32;
+
+                        while idle_ticks < 24 {
+                            loop {
+                                let ctrl_now = *ctrl_rx.borrow();
+                                match ctrl_now {
+                                    TransferControl::Running => break,
+                                    TransferControl::Stopped => {
+                                        self.active_controls.write().remove(&transfer_id);
+                                        self.ack_waiters.write().remove(&transfer_id);
+                                        self.relay_waiters.write().remove(&transfer_id);
+                                        emit_prog(0, 0.0, 0, "cancelled");
+                                        return Err("传输已停止".to_string());
+                                    }
+                                    TransferControl::Paused => {
+                                        emit_prog(
+                                            high_water_bytes.load(std::sync::atomic::Ordering::Relaxed),
+                                            high_water_pct_x100.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0,
+                                            0,
+                                            "paused",
+                                        );
+                                        if ctrl_rx.changed().await.is_err() {
                                             self.active_controls.write().remove(&transfer_id);
                                             self.ack_waiters.write().remove(&transfer_id);
                                             self.relay_waiters.write().remove(&transfer_id);
-                                            emit_prog(0, 0.0, 0, "cancelled");
                                             return Err("传输已停止".to_string());
                                         }
-                                        TransferControl::Paused => {
-                                            emit_prog(
-                                                high_water_bytes.load(std::sync::atomic::Ordering::Relaxed),
-                                                high_water_pct_x100.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0,
-                                                0,
-                                                "paused",
-                                            );
-                                            if ctrl_rx.changed().await.is_err() {
-                                                self.active_controls.write().remove(&transfer_id);
-                                                self.ack_waiters.write().remove(&transfer_id);
-                                                self.relay_waiters.write().remove(&transfer_id);
-                                                return Err("传输已停止".to_string());
-                                            }
-                                        }
-                                    }
-                                }
-                                tokio::select! {
-                                    _ = ctrl_rx.changed() => continue,
-                                    sig = tokio::time::timeout(Duration::from_millis(2500), rrx.recv()) => {
-                                        match sig {
-                                            Ok(Some(rp)) => {
-                                                idle_ticks = 0;
-                                                if let Some(err) = rp.error {
-                                                    relay_err = Some(err);
-                                                    break;
-                                                }
-                                                let elapsed = started.elapsed().as_secs_f64().max(0.05);
-                                                if rp.done {
-                                                    relay_done = true;
-                                                    emit_prog(total_bytes, 100.0, (total_bytes as f64 / elapsed) as u64, "completed");
-                                                    break;
-                                                } else {
-                                                    let dl_frac = if rp.total_bytes > 0 {
-                                                        (rp.received_bytes as f32 / rp.total_bytes as f32).clamp(0.0, 1.0)
-                                                    } else {
-                                                        0.5
-                                                    };
-                                                    let synced_pct = 50.0 + dl_frac * 49.0;
-                                                    let synced_bytes = (total_bytes / 2) + (rp.received_bytes / 2);
-                                                    emit_prog(synced_bytes.min(total_bytes), synced_pct, (synced_bytes as f64 / elapsed) as u64, "transferring");
-                                                }
-                                            }
-                                            _ => {
-                                                idle_ticks += 1;
-                                                if idle_ticks <= 2 {
-                                                    // Re-send offer in case MQTT packet dropped
-                                                    let _ = client.publish(&topic, QoS::AtMostOnce, false, offer_pkt.clone()).await;
-                                                }
-                                            }
-                                        }
                                     }
                                 }
                             }
-
-                            self.relay_waiters.write().remove(&transfer_id);
-
-                            if relay_done {
-                                self.active_controls.write().remove(&transfer_id);
-                                self.ack_waiters.write().remove(&transfer_id);
-                                log_info(
-                                    "transfer",
-                                    format!(
-                                        "E2EE HTTPS relay transfer '{}' synced & verified 100% in {:.2}s",
-                                        file_name,
-                                        started.elapsed().as_secs_f64()
-                                    ),
-                                );
-                                if !is_auto_sync {
-                                    if kind == "file" {
-                                        self.p2p_state.push_or_merge_file_history(
-                                            batch_id,
-                                            "outgoing",
-                                            &format!("{} (跨网)", target_label),
-                                            &file_name,
-                                            local_file_path.unwrap_or_default(),
-                                            total_bytes,
-                                        );
-                                    } else {
-                                        self.p2p_state.push_history_pub(TransferRecord {
-                                            id: transfer_id,
-                                            timestamp: Local::now().format("%H:%M:%S").to_string(),
-                                            direction: "outgoing".to_string(),
-                                            peer_name: format!("{} (跨网)", target_label),
-                                            kind: kind.to_string(),
-                                            summary: "Image".to_string(),
-                                            text_content: None,
-                                            image_base64: image_preview_data_url,
-                                            file_path: None,
-                                            file_paths: Vec::new(),
-                                            batch_id: None,
-                                            size_bytes: total_bytes,
-                                        });
+                            tokio::select! {
+                                _ = ctrl_rx.changed() => continue,
+                                sig = tokio::time::timeout(Duration::from_millis(2500), rrx.recv()) => {
+                                    match sig {
+                                        Ok(Some(rp)) => {
+                                            idle_ticks = 0;
+                                            if let Some(n) = rp.notice {
+                                                relay_notice = Some(n);
+                                            }
+                                            if let Some(err) = rp.error {
+                                                relay_err = Some(err);
+                                                break;
+                                            }
+                                            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                                            if rp.done {
+                                                relay_done = true;
+                                                emit_prog(total_bytes, 100.0, (total_bytes as f64 / elapsed) as u64, "completed");
+                                                break;
+                                            } else {
+                                                let dl_frac = if rp.total_bytes > 0 {
+                                                    (rp.received_bytes as f32 / rp.total_bytes as f32).clamp(0.0, 1.0)
+                                                } else {
+                                                    0.5
+                                                };
+                                                let synced_pct = 50.0 + dl_frac * 49.0;
+                                                let synced_bytes = (total_bytes / 2) + (rp.received_bytes / 2);
+                                                emit_prog(synced_bytes.min(total_bytes), synced_pct, (synced_bytes as f64 / elapsed) as u64, "transferring");
+                                            }
+                                        }
+                                        _ => {
+                                            idle_ticks += 1;
+                                            if idle_ticks <= 2 {
+                                                let _ = client.publish(&topic, QoS::AtMostOnce, false, offer_pkt.clone()).await;
+                                            }
+                                        }
                                     }
                                 }
-                                return Ok(());
-                            } else {
-                                log_warn(
-                                    "transfer",
-                                    format!(
-                                        "HTTPS relay receiver fallback ({:?}), switching to 16KB AIMD MQTT piece-bitmap",
-                                        relay_err
-                                    ),
-                                );
                             }
                         }
-                    }
-                    Err(e) => {
-                        if *ctrl_rx.borrow() == TransferControl::Stopped || e.contains("传输已停止") {
+
+                        self.relay_waiters.write().remove(&transfer_id);
+
+                        if relay_done {
+                            self.relay_url_cache.write().remove(&transfer_id);
                             self.active_controls.write().remove(&transfer_id);
                             self.ack_waiters.write().remove(&transfer_id);
-                            emit_prog(0, 0.0, 0, "cancelled");
-                            return Err("传输已停止".to_string());
+                            if let Some(n) = relay_notice {
+                                let sender_msg = format!("{}：{}", target_label, n);
+                                let _ = self.app_handle.emit("p2p://notice", sender_msg);
+                            }
+                            log_info(
+                                "transfer",
+                                format!(
+                                    "E2EE HTTPS relay transfer '{}' synced & verified 100% in {:.2}s",
+                                    file_name,
+                                    started.elapsed().as_secs_f64()
+                                ),
+                            );
+                            if !is_auto_sync {
+                                if kind == "file" {
+                                    self.p2p_state.push_or_merge_file_history(
+                                        batch_id,
+                                        "outgoing",
+                                        &format!("{} (跨网)", target_label),
+                                        &file_name,
+                                        local_file_path.unwrap_or_default(),
+                                        total_bytes,
+                                    );
+                                } else {
+                                    self.p2p_state.push_history_pub(TransferRecord {
+                                        id: transfer_id,
+                                        timestamp: Local::now().format("%H:%M:%S").to_string(),
+                                        direction: "outgoing".to_string(),
+                                        peer_name: format!("{} (跨网)", target_label),
+                                        kind: kind.to_string(),
+                                        summary: "Image".to_string(),
+                                        text_content: None,
+                                        image_base64: image_preview_data_url,
+                                        file_path: None,
+                                        file_paths: Vec::new(),
+                                        batch_id: None,
+                                        size_bytes: total_bytes,
+                                    });
+                                }
+                            }
+                            return Ok(());
+                        } else {
+                            if let Some(ref err_s) = relay_err {
+                                if err_s.contains("停止") {
+                                    self.active_controls.write().remove(&transfer_id);
+                                    self.ack_waiters.write().remove(&transfer_id);
+                                    emit_prog(0, 0.0, 0, "cancelled");
+                                    return Err(err_s.clone());
+                                }
+                            }
+                            // If cached URL expired/failed on receiver, evict it so next retry uploads fresh
+                            if relay_err.as_deref().map(|e| e.contains("404") || e.contains("410") || e.contains("decrypt")).unwrap_or(false) {
+                                self.relay_url_cache.write().remove(&transfer_id);
+                            }
+                            log_warn(
+                                "transfer",
+                                format!(
+                                    "HTTPS relay receiver fallback ({:?}), switching to 32KB AIMD MQTT piece-bitmap",
+                                    relay_err
+                                ),
+                            );
                         }
-                        log_warn(
-                            "transfer",
-                            format!(
-                                "HTTPS relay upload unavailable ({}), falling back to 32KB AIMD MQTT",
-                                e
-                            ),
-                        );
                     }
+                }
+                Err(e) => {
+                    if *ctrl_rx.borrow() == TransferControl::Stopped || e.contains("传输已停止") {
+                        self.active_controls.write().remove(&transfer_id);
+                        self.ack_waiters.write().remove(&transfer_id);
+                        emit_prog(0, 0.0, 0, "cancelled");
+                        return Err("传输已停止".to_string());
+                    }
+                    log_warn(
+                        "transfer",
+                        format!(
+                            "HTTPS relay upload unavailable ({}), falling back to 32KB AIMD MQTT",
+                            e
+                        ),
+                    );
                 }
             }
         }
@@ -1702,6 +1762,7 @@ impl CloudRoomState {
         let mut window_size: usize = INIT_WINDOW_CHUNKS;
         let mut pace_ms: u64 = 18;
         let mut win_start: usize = 0;
+        let mut final_receiver_notice: Option<String> = None;
 
         while win_start < chunks.len() {
             let win_end = (win_start + window_size).min(chunks.len());
@@ -1837,6 +1898,9 @@ impl CloudRoomState {
                         msg = tokio::time::timeout(Duration::from_millis(2800), ack_rx.recv()) => {
                             match msg {
                                 Ok(Some(sig)) if sig.complete => {
+                                    if let Some(n) = sig.notice {
+                                        final_receiver_notice = Some(n);
+                                    }
                                     for i in win_start..win_end {
                                         already_acked.insert(i as u32);
                                     }
@@ -1940,6 +2004,11 @@ impl CloudRoomState {
         self.active_controls.write().remove(&transfer_id);
         self.ack_waiters.write().remove(&transfer_id);
 
+        if let Some(n) = final_receiver_notice {
+            let sender_msg = format!("{}：{}", target_label, n);
+            let _ = self.app_handle.emit("p2p://notice", sender_msg);
+        }
+
         if !is_auto_sync {
             let elapsed = started.elapsed().as_secs_f64().max(0.05);
             emit_prog(
@@ -2005,6 +2074,7 @@ async fn try_finalize_assembly_if_complete(
                     complete: false,
                     missing_chunks: missing.into_iter().take(64).collect(),
                     have_chunks: Vec::new(),
+                    notice: None,
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &nack) {
                     let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
@@ -2040,6 +2110,7 @@ async fn try_finalize_assembly_if_complete(
                 complete: false,
                 missing_chunks: all_missing,
                 have_chunks: Vec::new(),
+                notice: None,
             };
             if let Ok(pkt) = encrypt_envelope(cipher_key, &nack) {
                 let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
@@ -2048,42 +2119,12 @@ async fn try_finalize_assembly_if_complete(
         }
     }
 
-    // Clean up disk breakpoint cache once SHA-256 verified!
-    cleanup_resume_pieces_on_disk(state, transfer_id);
-
-    let ack = RoomEnvelope::ChunkStatus {
-        transfer_id: transfer_id.to_string(),
-        target_sender_id: asm.sender_id.clone(),
-        complete: true,
-        missing_chunks: Vec::new(),
-        have_chunks: Vec::new(),
-    };
-    if let Ok(pkt) = encrypt_envelope(cipher_key, &ack) {
-        let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
-    }
-
     let (auto_apply, save_dir) = {
         let p = state.p2p_state.profile.read();
         (p.auto_apply_clipboard, p.save_dir.clone())
     };
     let now_str = Local::now().format("%H:%M:%S").to_string();
-
-    if !asm.is_auto_sync {
-        let elapsed = asm.started_at.elapsed().as_secs_f64().max(0.05);
-        let _ = state.app_handle.emit(
-            "p2p://progress",
-            TransferProgressPayload {
-                transfer_id: transfer_id.to_string(),
-                file_name: asm.file_name.clone(),
-                direction: "incoming".to_string(),
-                transferred_bytes: full_data.len() as u64,
-                total_bytes: full_data.len() as u64,
-                percent: 100.0,
-                speed_bps: (full_data.len() as f64 / elapsed) as u64,
-                status: "completed".to_string(),
-            },
-        );
-    }
+    let mut fallback_notice: Option<String> = None;
 
     if asm.kind == "image" {
         let b64 = BASE64.encode(&full_data);
@@ -2128,60 +2169,102 @@ async fn try_finalize_assembly_if_complete(
             });
         }
     } else {
-        let dir = resolve_incoming_dest_dir(
+        let (dir, dir_notice) = resolve_incoming_dest_dir_with_notice(
             &state.app_handle,
             &save_dir,
             asm.target_dir.as_deref(),
         )
         .await;
+        fallback_notice = dir_notice;
         let safe_name = sanitize_filename_pub(&asm.file_name);
         let dest = unique_dest_path_pub(&dir, &safe_name);
         let part_path = dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
 
-        if tokio::fs::write(&part_path, &full_data).await.is_ok()
-            && tokio::fs::rename(&part_path, &dest).await.is_ok()
-        {
-            let saved_str = clean_display_path(&dest);
-
-            if asm.is_auto_sync {
-                if auto_apply {
-                    state
-                        .p2p_state
-                        .suppress_outbound_sync(Duration::from_millis(3000));
-                    let _ = write_files_clipboard_internal(
-                        &state.app_handle,
-                        std::slice::from_ref(&dest),
-                    );
-                    state
-                        .p2p_state
-                        .suppress_outbound_sync(Duration::from_millis(3000));
-                }
-                state.p2p_state.update_live_clipboard(LiveClipboardState {
-                    kind: "files".to_string(),
-                    source_device: format!("{} (跨网)", asm.sender_name),
-                    sync_state: "received".to_string(),
-                    summary: safe_name.clone(),
-                    text_preview: None,
-                    html_content: None,
-                    image_base64: None,
-                    file_names: vec![safe_name],
-                    file_paths: vec![saved_str],
-                    size_bytes: full_data.len() as u64,
-                    updated_at: now_str,
-                });
-            } else {
-                state.p2p_state.push_or_merge_file_history(
-                    asm.batch_id,
-                    "incoming",
-                    &format!("{} (跨网)", asm.sender_name),
-                    &safe_name,
-                    saved_str,
-                    full_data.len() as u64,
-                );
-            }
-        } else {
+        let write_ok = tokio::fs::write(&part_path, &full_data).await.is_ok()
+            && tokio::fs::rename(&part_path, &dest).await.is_ok();
+        if !write_ok {
             let _ = tokio::fs::remove_file(&part_path).await;
+            log_error(
+                "transfer",
+                format!(
+                    "Failed to write verified file '{}' to '{}' — refusing to ACK!",
+                    safe_name,
+                    dest.display()
+                ),
+            );
+            return;
         }
+
+        let saved_str = clean_display_path(&dest);
+
+        if asm.is_auto_sync {
+            if auto_apply {
+                state
+                    .p2p_state
+                    .suppress_outbound_sync(Duration::from_millis(3000));
+                let _ = write_files_clipboard_internal(
+                    &state.app_handle,
+                    std::slice::from_ref(&dest),
+                );
+                state
+                    .p2p_state
+                    .suppress_outbound_sync(Duration::from_millis(3000));
+            }
+            state.p2p_state.update_live_clipboard(LiveClipboardState {
+                kind: "files".to_string(),
+                source_device: format!("{} (跨网)", asm.sender_name),
+                sync_state: "received".to_string(),
+                summary: safe_name.clone(),
+                text_preview: None,
+                html_content: None,
+                image_base64: None,
+                file_names: vec![safe_name],
+                file_paths: vec![saved_str],
+                size_bytes: full_data.len() as u64,
+                updated_at: now_str,
+            });
+        } else {
+            state.p2p_state.push_or_merge_file_history(
+                asm.batch_id,
+                "incoming",
+                &format!("{} (跨网)", asm.sender_name),
+                &safe_name,
+                saved_str,
+                full_data.len() as u64,
+            );
+        }
+    }
+
+    // ONLY clean up resume cache & send `complete: true` ACK AFTER file is safely written & renamed on disk! (Item #11)
+    cleanup_resume_pieces_on_disk(state, transfer_id);
+
+    let ack = RoomEnvelope::ChunkStatus {
+        transfer_id: transfer_id.to_string(),
+        target_sender_id: asm.sender_id.clone(),
+        complete: true,
+        missing_chunks: Vec::new(),
+        have_chunks: Vec::new(),
+        notice: fallback_notice,
+    };
+    if let Ok(pkt) = encrypt_envelope(cipher_key, &ack) {
+        let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
+    }
+
+    if !asm.is_auto_sync {
+        let elapsed = asm.started_at.elapsed().as_secs_f64().max(0.05);
+        let _ = state.app_handle.emit(
+            "p2p://progress",
+            TransferProgressPayload {
+                transfer_id: transfer_id.to_string(),
+                file_name: asm.file_name.clone(),
+                direction: "incoming".to_string(),
+                transferred_bytes: full_data.len() as u64,
+                total_bytes: full_data.len() as u64,
+                percent: 100.0,
+                speed_bps: (full_data.len() as f64 / elapsed) as u64,
+                status: "completed".to_string(),
+            },
+        );
     }
 }
 
@@ -2319,11 +2402,11 @@ async fn handle_decrypted_envelope(
                 peers.insert(
                     sender_id.clone(),
                     CloudPeerEntry {
-                        device_id: sender_id,
-                        device_name: sender_name,
+                        device_id: sender_id.clone(),
+                        device_name: sender_name.clone(),
                         os,
-                        local_ip,
-                        local_ips,
+                        local_ip: local_ip.clone(),
+                        local_ips: local_ips.clone(),
                         http_port,
                         last_seen: Instant::now(),
                         blocked_peers: incoming_blocked,
@@ -2331,6 +2414,54 @@ async fn handle_decrypted_envelope(
                 );
                 !existed || blocked_changed
             };
+
+            // Proactively warm direct LAN HTTP route in background so same-network transfers always run at full LAN speed!
+            if let Some(port) = http_port {
+                let already_warm = state
+                    .lan_route_cache
+                    .read()
+                    .get(&sender_id)
+                    .map(|(_, _, ts)| ts.elapsed() < Duration::from_secs(180))
+                    .unwrap_or(false);
+                if !already_warm {
+                    let mut probe_ips = local_ips;
+                    if let Some(single) = local_ip {
+                        if !probe_ips.contains(&single) {
+                            probe_ips.insert(0, single);
+                        }
+                    }
+                    if !probe_ips.is_empty() {
+                        let st_probe = state.clone();
+                        let pid = sender_id.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Ok(c) = reqwest::Client::builder()
+                                .no_proxy()
+                                .timeout(Duration::from_millis(1200))
+                                .build()
+                            {
+                                let futs = probe_ips.into_iter().map(|ip| {
+                                    let cc = c.clone();
+                                    async move {
+                                        let url = format!("http://{}:{}/api/v1/info", ip, port);
+                                        match cc.get(&url).send().await {
+                                            Ok(r) if r.status().is_success() => Some(ip),
+                                            _ => None,
+                                        }
+                                    }
+                                });
+                                if let Some(good_ip) =
+                                    futures_util::future::join_all(futs).await.into_iter().flatten().next()
+                                {
+                                    st_probe
+                                        .lan_route_cache
+                                        .write()
+                                        .insert(pid, (good_ip, port, Instant::now()));
+                                }
+                            }
+                        });
+                    }
+                }
+            }
 
             if reply_needed {
                 let (my_ip, my_port) = {
@@ -2499,6 +2630,7 @@ async fn handle_decrypted_envelope(
                     complete: existing_chunks.len() == total_chunks as usize,
                     missing_chunks: Vec::new(),
                     have_chunks: existing_chunks,
+                    notice: None,
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &resume_ack) {
                     let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
@@ -2565,6 +2697,7 @@ async fn handle_decrypted_envelope(
                     complete: missing.is_empty(),
                     missing_chunks: missing,
                     have_chunks: Vec::new(),
+                    notice: None,
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &resp) {
                     let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
@@ -2578,6 +2711,9 @@ async fn handle_decrypted_envelope(
         } => {
             if sender_id == my_id {
                 return;
+            }
+            if let Some(tx) = state.active_controls.write().remove(&transfer_id) {
+                let _ = tx.send(TransferControl::Stopped);
             }
             if let Some(asm) = assemblies.remove(&transfer_id) {
                 let _ = state.app_handle.emit(
@@ -2634,6 +2770,7 @@ async fn handle_decrypted_envelope(
             complete,
             missing_chunks,
             have_chunks,
+            notice,
         } => {
             if target_sender_id != my_id {
                 return;
@@ -2643,6 +2780,7 @@ async fn handle_decrypted_envelope(
                     complete,
                     missing_chunks,
                     have_chunks,
+                    notice,
                 });
             }
         }
@@ -2654,6 +2792,7 @@ async fn handle_decrypted_envelope(
             total_bytes,
             done,
             error,
+            notice,
         } => {
             if target_sender_id != my_id {
                 return;
@@ -2664,6 +2803,7 @@ async fn handle_decrypted_envelope(
                     total_bytes,
                     done,
                     error,
+                    notice,
                 });
             }
         }
@@ -2699,17 +2839,27 @@ async fn handle_decrypted_envelope(
                 inflight.insert(transfer_id.clone());
             }
 
+            // Clear any stale cancel entry for this transfer_id so fresh retries start cleanly
+            state.cancelled_ids.write().retain(|id| id != &transfer_id);
+
+            let (ctrl_tx, mut ctrl_rx) = watch::channel(TransferControl::Running);
+            state
+                .active_controls
+                .write()
+                .insert(transfer_id.clone(), ctrl_tx);
+
             let dl_state = state.clone();
             let dl_client = client.clone();
             let dl_topic = topic.to_string();
             let dl_key = *cipher_key;
 
             tauri::async_runtime::spawn(async move {
-                // RAII guard ensures transfer_id is ALWAYS removed from in_flight_relays on finish or error!
+                // RAII guard ensures transfer_id is ALWAYS removed from in_flight_relays & active_controls!
                 struct InFlightGuard(Arc<CloudRoomState>, String);
                 impl Drop for InFlightGuard {
                     fn drop(&mut self) {
                         self.0.in_flight_relays.write().remove(&self.1);
+                        self.0.active_controls.write().remove(&self.1);
                     }
                 }
                 let _guard = InFlightGuard(dl_state.clone(), transfer_id.clone());
@@ -2717,8 +2867,9 @@ async fn handle_decrypted_envelope(
                 use futures_util::StreamExt;
                 let started = Instant::now();
                 let mut last_sync = Instant::now();
+                let mut last_disk_flush = Instant::now();
 
-                let send_rp = |rec: u64, done: bool, err: Option<String>| {
+                let send_rp = |rec: u64, done: bool, err: Option<String>, notice: Option<String>| {
                     let env = RoomEnvelope::RelayProgress {
                         transfer_id: transfer_id.clone(),
                         target_sender_id: sender_id.clone(),
@@ -2726,6 +2877,7 @@ async fn handle_decrypted_envelope(
                         total_bytes,
                         done,
                         error: err,
+                        notice,
                     };
                     let c = dl_client.clone();
                     let t = dl_topic.clone();
@@ -2755,16 +2907,38 @@ async fn handle_decrypted_envelope(
                     }
                 };
 
-                emit_in(total_bytes / 2, 50.0, 0, "transferring");
-                send_rp(0, false, None).await;
+                // Load any previously downloaded encrypted bytes from disk `.relay_part` for true breakpoint resume! (Item #10)
+                let relay_part_dir = resume_cache_dir(&dl_state);
+                let _ = std::fs::create_dir_all(&relay_part_dir);
+                let relay_part_path = relay_part_dir.join(format!("{}.relay_part", transfer_id));
+                let mut enc_buf: Vec<u8> = tokio::fs::read(&relay_part_path)
+                    .await
+                    .unwrap_or_else(|_| Vec::with_capacity(total_bytes as usize + 64));
 
-                // Pooled HTTPS client + 4-attempt HTTP Range Breakpoint-Resumable Download!
+                let init_rec = (enc_buf.len() as u64).min(total_bytes);
+                let init_frac = if total_bytes > 0 {
+                    (init_rec as f32 / total_bytes as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                emit_in(init_rec.max(total_bytes / 2), 50.0 + init_frac * 49.0, 0, "transferring");
+                send_rp(init_rec, false, None, None).await;
+
+                // Pooled HTTPS client + 5-attempt HTTP Range Breakpoint-Resumable Download with 14s stall watchdog & instant receiver Stop!
                 let http = shared_relay_http_client();
-                let mut enc_buf = Vec::with_capacity(total_bytes as usize + 64);
                 let mut download_ok = false;
                 let mut last_dl_err = String::new();
 
-                for attempt in 0..4 {
+                for attempt in 0..5 {
+                    if *ctrl_rx.borrow() == TransferControl::Stopped
+                        || dl_state.cancelled_ids.read().contains(&transfer_id)
+                    {
+                        let _ = tokio::fs::write(&relay_part_path, &enc_buf).await;
+                        emit_in(enc_buf.len() as u64, 0.0, 0, "cancelled");
+                        send_rp(enc_buf.len() as u64, false, Some("对方已停止接收".to_string()), None).await;
+                        return;
+                    }
+
                     let mut req = http.get(&download_url);
                     let resume_offset = enc_buf.len() as u64;
                     if resume_offset > 0 {
@@ -2777,26 +2951,57 @@ async fn handle_decrypted_envelope(
                             }
                             let mut stream = resp.bytes_stream();
                             let mut stream_broken = false;
-                            while let Some(chunk_res) = stream.next().await {
-                                match chunk_res {
-                                    Ok(b) => {
+                            loop {
+                                if *ctrl_rx.borrow() == TransferControl::Stopped
+                                    || dl_state.cancelled_ids.read().contains(&transfer_id)
+                                {
+                                    let _ = tokio::fs::write(&relay_part_path, &enc_buf).await;
+                                    emit_in(enc_buf.len() as u64, 0.0, 0, "cancelled");
+                                    send_rp(enc_buf.len() as u64, false, Some("对方已停止接收".to_string()), None).await;
+                                    return;
+                                }
+                                let next_item = tokio::select! {
+                                    _ = ctrl_rx.changed() => {
+                                        continue;
+                                    }
+                                    res = tokio::time::timeout(Duration::from_secs(14), stream.next()) => {
+                                        res
+                                    }
+                                };
+                                match next_item {
+                                    Ok(Some(Ok(b))) => {
                                         enc_buf.extend_from_slice(&b);
                                         let rec = (enc_buf.len() as u64).min(total_bytes);
+                                        if last_disk_flush.elapsed() >= Duration::from_secs(2) {
+                                            last_disk_flush = Instant::now();
+                                            let _ = tokio::fs::write(&relay_part_path, &enc_buf).await;
+                                        }
                                         if last_sync.elapsed() >= Duration::from_millis(150) {
                                             last_sync = Instant::now();
                                             let elapsed = started.elapsed().as_secs_f64().max(0.05);
-                                            let spd = (rec as f64 / elapsed) as u64;
+                                            let spd = (rec.saturating_sub(init_rec) as f64 / elapsed) as u64;
                                             let frac = if total_bytes > 0 {
                                                 (rec as f32 / total_bytes as f32).clamp(0.0, 1.0)
                                             } else {
                                                 0.5
                                             };
                                             emit_in(rec, 50.0 + frac * 49.0, spd, "transferring");
-                                            send_rp(rec, false, None).await;
+                                            send_rp(rec, false, None, None).await;
                                         }
                                     }
-                                    Err(e) => {
+                                    Ok(Some(Err(e))) => {
+                                        let _ = tokio::fs::write(&relay_part_path, &enc_buf).await;
                                         last_dl_err = format!("Relay stream error (attempt {}): {}", attempt + 1, e);
+                                        log_warn("transfer", &last_dl_err);
+                                        stream_broken = true;
+                                        break;
+                                    }
+                                    Ok(None) => {
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        let _ = tokio::fs::write(&relay_part_path, &enc_buf).await;
+                                        last_dl_err = format!("Relay download stalled >14s at {} bytes (attempt {}), resuming via Range", enc_buf.len(), attempt + 1);
                                         log_warn("transfer", &last_dl_err);
                                         stream_broken = true;
                                         break;
@@ -2811,6 +3016,11 @@ async fn handle_decrypted_envelope(
                         Ok(r) => {
                             last_dl_err = format!("Relay HTTP {} (attempt {})", r.status(), attempt + 1);
                             log_warn("transfer", &last_dl_err);
+                            if r.status().as_u16() == 416 && !enc_buf.is_empty() {
+                                // Range Not Satisfiable usually means we already have 100% on disk!
+                                download_ok = true;
+                                break;
+                            }
                         }
                         Err(e) => {
                             last_dl_err = format!("Relay download failed (attempt {}): {}", attempt + 1, e);
@@ -2821,29 +3031,35 @@ async fn handle_decrypted_envelope(
                 }
 
                 if !download_ok {
+                    let _ = tokio::fs::write(&relay_part_path, &enc_buf).await;
                     emit_in(enc_buf.len() as u64, 50.0, 0, "error");
-                    send_rp(enc_buf.len() as u64, false, Some(last_dl_err)).await;
+                    send_rp(enc_buf.len() as u64, false, Some(last_dl_err), None).await;
                     return;
                 }
 
                 let full_data = match decrypt_raw_bytes(&dl_key, &enc_buf) {
                     Ok((MAGIC_RELAY_BLOB, plain)) => plain,
                     _ => {
-                        send_rp(0, false, Some("AES-256-GCM decrypt failed".to_string())).await;
+                        let _ = tokio::fs::remove_file(&relay_part_path).await;
+                        send_rp(0, false, Some("AES-256-GCM decrypt failed".to_string()), None).await;
                         return;
                     }
                 };
 
                 if !sha256.is_empty() && !sha256_hex(&full_data).eq_ignore_ascii_case(&sha256) {
-                    send_rp(0, false, Some("SHA-256 mismatch".to_string())).await;
+                    let _ = tokio::fs::remove_file(&relay_part_path).await;
+                    send_rp(0, false, Some("SHA-256 mismatch".to_string()), None).await;
                     return;
                 }
+
+                let _ = tokio::fs::remove_file(&relay_part_path).await;
 
                 let (auto_apply, save_dir) = {
                     let p = dl_state.p2p_state.profile.read();
                     (p.auto_apply_clipboard, p.save_dir.clone())
                 };
                 let now_str = Local::now().format("%H:%M:%S").to_string();
+                let mut fallback_notice: Option<String> = None;
 
                 if kind == "image" {
                     let data_url = format!("data:image/png;base64,{}", BASE64.encode(&full_data));
@@ -2886,12 +3102,13 @@ async fn handle_decrypted_envelope(
                         });
                     }
                 } else {
-                    let dir = resolve_incoming_dest_dir(
+                    let (dir, dir_notice) = resolve_incoming_dest_dir_with_notice(
                         &dl_state.app_handle,
                         &save_dir,
                         target_dir.as_deref(),
                     )
                     .await;
+                    fallback_notice = dir_notice;
                     let safe_name = sanitize_filename_pub(&file_name);
                     let dest = unique_dest_path_pub(&dir, &safe_name);
                     let part_path =
@@ -2938,7 +3155,7 @@ async fn handle_decrypted_envelope(
                         }
                     } else {
                         let _ = tokio::fs::remove_file(&part_path).await;
-                        send_rp(0, false, Some("Write file failed".to_string())).await;
+                        send_rp(0, false, Some("Write file failed".to_string()), None).await;
                         return;
                     }
                 }
@@ -2950,7 +3167,7 @@ async fn handle_decrypted_envelope(
                     (full_data.len() as f64 / elapsed) as u64,
                     "completed",
                 );
-                send_rp(full_data.len() as u64, true, None).await;
+                send_rp(full_data.len() as u64, true, None, fallback_notice).await;
                 log_info(
                     "transfer",
                     format!(

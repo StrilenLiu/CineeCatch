@@ -13,7 +13,7 @@ export const I18N = {
       airsyncSub: "实时共享剪贴板",
       quickShot: "快速截图",
       userGuide: "使用说明",
-      changelog: "版本更新",
+      changelog: "更新日志",
       settings: "软件设置",
     },
     common: {
@@ -132,7 +132,7 @@ export const I18N = {
       sendFileSub: "点击选择或直接拖拽文件/文件夹至此发送至已勾选设备",
       targetDirTitle: "目标保存目录",
       targetDirDefault: "默认目录",
-      targetDirAdd: "新建目录",
+      targetDirAdd: "新建目录标签",
       targetDirPlaceholder: "输入目标设备路径或子目录（如 D:\\Work\\Shots 或 Photos）",
       targetDirTooltip: "选择接收设备保存路径；不存在则自动创建，无权限或出错时自动回退默认目录并提示",
       dropPeerHint: "松开即可直接发送至此设备",

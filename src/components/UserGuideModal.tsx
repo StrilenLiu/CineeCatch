@@ -86,6 +86,13 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
                     <br />② 电脑端复制内容想在手机上粘贴时，请<strong>保持手机 CineeCatch 处于前台打开状态</strong>（或切回一下 CineeCatch 前台），即可自动写入手机剪贴板供任意 App 粘贴。
                   </li>
                   <li>
+                    <strong>iOS 快捷指令一键截图联动（推荐）</strong>：由于 iOS 系统沙箱禁止 App 直接截取其他应用画面，您可在系统自带「快捷指令 (Shortcuts)」App 中新建一个 3 步指令：
+                    <br />① 添加操作「<strong>截屏 (Take Screenshot)</strong>」
+                    <br />② 添加操作「<strong>拷贝到剪贴板 (Copy to Clipboard)</strong>」
+                    <br />③ 添加操作「<strong>打开 URL (Open URLs)</strong>」并填入 <code>cineecatch://capture-clip</code>（框选裁剪）或 <code>cineecatch://capture-full</code>（直接载入全屏）
+                    <br />随后在系统「设置 → 辅助功能 → 触控 → 轻点背面 → 轻点两下」绑定该快捷指令，即可在任意 App 界面轻拍手机背面，一键截屏并自动跳入 CineeCatch 裁剪、标注、OCR 或快传！
+                  </li>
+                  <li>
                     <strong>移动端接收文件保存位置</strong>：默认保存在应用沙箱的{" "}
                     <code>CineeCatch</code> 子目录（可在软件设置中自定义子目录名）；iOS 用户可直接打开系统自带
                     <strong>「文件 (Files) App → 我的 iPhone → CineeCatch」</strong>查看、预览或分享所有接收到的文件。
@@ -140,7 +147,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. 软件与作者信息</h4>
                 <p>
-                  <strong>软件名称</strong>：CineeCatch（妙捕） v0.4.0 · 开源协议：GPL-3.0
+                  <strong>软件名称</strong>：CineeCatch 妙捕 v0.21.0 · 开源协议：GPL-3.0
                   License
                 </p>
                 <p>
@@ -234,6 +241,13 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
                     receiving clipboard items from your PC.
                   </li>
                   <li>
+                    <strong>iOS Shortcuts 1-Tap Screenshot Linkage (Recommended)</strong>: Because iOS sandboxing blocks third-party apps from capturing other apps&apos; screens directly, create a 3-step Apple Shortcut:
+                    <br />1) <strong>Take Screenshot</strong>
+                    <br />2) <strong>Copy to Clipboard</strong>
+                    <br />3) <strong>Open URLs</strong> → <code>cineecatch://capture-clip</code> (crop box) or <code>cineecatch://capture-full</code> (fullscreen preview)
+                    <br />Bind this Shortcut to <em>Settings → Accessibility → Touch → Back Tap</em> to capture any screen and jump straight into CineeCatch!
+                  </li>
+                  <li>
                     <strong>Mobile Received Files Folder</strong>: Defaults to
                     the <code>CineeCatch</code> subfolder (customizable in
                     Settings) inside the app&apos;s Documents container—viewable
@@ -294,7 +308,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. Credits & Author</h4>
                 <p>
-                  <strong>Application</strong>: CineeCatch v0.4.0 · License:
+                  <strong>Application</strong>: CineeCatch v0.21.0 · License:
                   GPL-3.0
                 </p>
                 <p>

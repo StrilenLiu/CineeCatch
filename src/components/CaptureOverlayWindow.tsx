@@ -163,27 +163,57 @@ export const CaptureOverlayWindow: React.FC = () => {
   const revealedRef = useRef(false);
 
   useEffect(() => {
-    getLatestCaptureSnapshot().then((snap) => {
-      if (!snap) {
+    let cancelled = false;
+    // Safety watchdog: never hang forever on a blank navy backdrop if snapshot IPC stalls
+    const safetyTimer = window.setTimeout(() => {
+      if (!cancelled && !revealedRef.current) {
         finishRegionCapture("cancel");
-        return;
       }
-      setSnapshot(snap);
-      const img = new Image();
-      img.onload = () => {
-        // Prepare offscreen 1:1 pixel sampler for instant HEX/RGB color & loupe magnification
-        const sampler = document.createElement("canvas");
-        sampler.width = img.naturalWidth;
-        sampler.height = img.naturalHeight;
-        const sctx = sampler.getContext("2d", { willReadFrequently: true });
-        if (sctx) {
-          sctx.drawImage(img, 0, 0);
-          pixelSamplerRef.current = sctx;
+    }, 5000);
+
+    getLatestCaptureSnapshot()
+      .then((snap) => {
+        if (cancelled) return;
+        if (!snap || !snap.image_base64) {
+          finishRegionCapture("cancel");
+          return;
         }
-        setImgEl(img);
-      };
-      img.src = snap.image_base64;
-    });
+        setSnapshot(snap);
+        const img = new Image();
+        img.decoding = "sync";
+        img.onload = () => {
+          if (cancelled) return;
+          window.clearTimeout(safetyTimer);
+          // Prepare offscreen 1:1 pixel sampler for instant HEX/RGB color & loupe magnification
+          const sampler = document.createElement("canvas");
+          sampler.width = img.naturalWidth;
+          sampler.height = img.naturalHeight;
+          const sctx = sampler.getContext("2d", { willReadFrequently: true });
+          if (sctx) {
+            sctx.drawImage(img, 0, 0);
+            pixelSamplerRef.current = sctx;
+          }
+          setImgEl(img);
+        };
+        img.onerror = () => {
+          if (!cancelled) {
+            window.clearTimeout(safetyTimer);
+            finishRegionCapture("cancel");
+          }
+        };
+        img.src = snap.image_base64;
+      })
+      .catch(() => {
+        if (!cancelled) {
+          window.clearTimeout(safetyTimer);
+          finishRegionCapture("cancel");
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(safetyTimer);
+    };
   }, []);
 
   // Keep canvas locked to exact viewport dimensions when HiDPI physical size settles
@@ -312,7 +342,23 @@ export const CaptureOverlayWindow: React.FC = () => {
     };
   };
 
-  // Render full-screen canvas with frozen desktop + smart snap OR editable 8-handle crop + annotations
+  // Resize backing canvas ONLY when viewport size / DPR changes — NEVER reallocate 4K/5K GPU buffer on every pointermove! (Item #13)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const dpr = window.devicePixelRatio || 1;
+    const targetW = Math.round(vw * dpr);
+    const targetH = Math.round(vh * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+  }, [viewportTick, imgEl]);
+
+  // Render ONLY translucent dim mask + crop handles + annotations on the lightweight transparent overlay canvas
+  // (The frozen desktop image sits in a GPU-cached <img> layer underneath -> zero flicker, zero blue-screen freeze!)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !imgEl) return;
@@ -320,16 +366,18 @@ export const CaptureOverlayWindow: React.FC = () => {
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.round(vw * dpr);
-    canvas.height = Math.round(vh * dpr);
+    const targetW = Math.round(vw * dpr);
+    const targetH = Math.round(vh * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
     void viewportTick;
 
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    ctx.scale(dpr, dpr);
-
-    // 1. Frozen desktop image
-    ctx.drawImage(imgEl, 0, 0, vw, vh);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, vw, vh);
 
     const activeBox = crop && crop.w >= 2 && crop.h >= 2 ? crop : hoverSnap;
 
@@ -853,6 +901,14 @@ export const CaptureOverlayWindow: React.FC = () => {
 
   return (
     <div className="overlay-root" onContextMenu={(e) => e.preventDefault()}>
+      {snapshot?.image_base64 && (
+        <img
+          src={snapshot.image_base64}
+          alt=""
+          draggable={false}
+          className="overlay-bg-img"
+        />
+      )}
       <canvas
         ref={canvasRef}
         className="overlay-canvas"

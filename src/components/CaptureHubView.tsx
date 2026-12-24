@@ -38,6 +38,7 @@ interface CaptureHubViewProps {
   onToggleHideMainOnCapture?: (next: boolean) => void;
   selectedMonitorId?: number | null;
   platform: PlatformInfo;
+  shortcutCaptureReq?: { mode: "clip" | "full"; seq: number } | null;
   currentImage: string | null;
   history: CaptureHistoryItem[];
   onImageCaptured: (dataUrl: string, label: string) => void;
@@ -57,6 +58,7 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   onToggleHideMainOnCapture,
   selectedMonitorId,
   platform,
+  shortcutCaptureReq,
   currentImage,
   history,
   onImageCaptured,
@@ -267,6 +269,74 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
       longPressTimerRef.current = null;
     }
   };
+
+  // Auto-handle iOS Shortcuts URL scheme (cineecatch://capture-clip | cineecatch://capture-full) (Item #1)
+  useEffect(() => {
+    if (!shortcutCaptureReq) return;
+    let cancelled = false;
+    (async () => {
+      // Wait briefly for iOS Shortcuts to finish writing screenshot to UIPasteboard
+      await new Promise((r) => setTimeout(r, 180));
+      if (cancelled) return;
+      try {
+        const clipImg = await Promise.race([
+          readImageFromClipboard(),
+          new Promise<string>((_, rej) => setTimeout(() => rej("timeout"), 1800)),
+        ]);
+        if (cancelled) return;
+        if (!clipImg) {
+          onToast(
+            lang === "zh"
+              ? "未检测到剪贴板截图，请确认快捷指令包含「截屏 -> 拷贝到剪贴板」"
+              : "No screenshot in clipboard — ensure Shortcut runs Screenshot -> Copy",
+            "info"
+          );
+          return;
+        }
+        if (shortcutCaptureReq.mode === "full") {
+          onImageCaptured(
+            clipImg,
+            lang === "zh" ? "快捷指令全屏截图" : "Shortcut Fullscreen"
+          );
+          onToast(
+            lang === "zh"
+              ? "已通过快捷指令自动载入全屏截图"
+              : "Loaded fullscreen screenshot via iOS Shortcuts",
+            "success"
+          );
+        } else {
+          const defW = Math.round(window.innerWidth * 0.76);
+          const defH = Math.round(window.innerHeight * 0.44);
+          setMobileBox({
+            x: Math.round((window.innerWidth - defW) / 2),
+            y: Math.round((window.innerHeight - defH) / 2),
+            w: defW,
+            h: defH,
+          });
+          setMobileCropSrc(clipImg);
+          onToast(
+            lang === "zh"
+              ? "已通过快捷指令载入系统截图，请框选区域"
+              : "Loaded screenshot via Shortcut — drag to crop",
+            "success"
+          );
+        }
+      } catch {
+        if (!cancelled) {
+          onToast(
+            lang === "zh"
+              ? "读取剪贴板截图超时，请重试或点击「粘贴剪贴板图像」"
+              : "Timed out reading clipboard screenshot",
+            "info"
+          );
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shortcutCaptureReq?.seq]);
 
   const activeMonitor = selectedMonitorId ?? selectedMonitor;
 

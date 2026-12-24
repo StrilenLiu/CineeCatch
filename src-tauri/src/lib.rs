@@ -14,6 +14,7 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager};
 
 pub struct PendingSharedFiles(pub RwLock<Vec<String>>);
+pub struct PendingShortcutAction(pub RwLock<Option<String>>);
 
 pub mod intake {
     use super::PendingSharedFiles;
@@ -25,6 +26,13 @@ pub mod intake {
 
     /// Drain pending shared files AND actively scan iOS `Documents/Inbox/` where WeChat / iOS Share
     /// places "Open With CineeCatch" files (guaranteed pickup even if `RunEvent::Opened` was missed!).
+    #[tauri::command]
+    pub fn take_pending_shortcut_action(
+        state: tauri::State<'_, Arc<super::PendingShortcutAction>>,
+    ) -> Option<String> {
+        state.0.write().take()
+    }
+
     #[tauri::command]
     pub fn take_pending_shared_files(
         app_handle: tauri::AppHandle,
@@ -78,6 +86,7 @@ pub mod intake {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let pending_files = Arc::new(PendingSharedFiles(RwLock::new(Vec::new())));
+    let pending_shortcut = Arc::new(PendingShortcutAction(RwLock::new(None)));
 
     // Capture any file paths passed via CLI / "Open With" on Windows/Linux
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -119,6 +128,7 @@ pub fn run() {
         });
 
     let pending_for_setup = pending_files.clone();
+    let pending_shortcut_for_setup = pending_shortcut.clone();
     let app = builder
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -129,6 +139,7 @@ pub fn run() {
                 CloudRoomState::new(handle.clone(), p2p_state.clone(), settings_state.clone());
 
             app.manage(pending_for_setup.clone());
+            app.manage(pending_shortcut_for_setup.clone());
             app.manage(settings_state.clone());
             app.manage(cap_state.clone());
             app.manage(p2p_state.clone());
@@ -152,6 +163,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             intake::take_pending_shared_files,
+            intake::take_pending_shortcut_action,
             capture::get_platform_info,
             capture::list_monitors,
             capture::capture_fullscreen,
@@ -217,6 +229,23 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&stage_dir);
 
             for url in urls {
+                // Handle iOS Shortcuts custom URL scheme: cineecatch://capture-clip | cineecatch://capture-full (Item #1)
+                if url.scheme().eq_ignore_ascii_case("cineecatch") {
+                    let host = url.host_str().unwrap_or("").to_lowercase();
+                    let path_seg = url.path().trim_matches('/').to_lowercase();
+                    let action = if host.contains("full") || path_seg.contains("full") {
+                        "full"
+                    } else {
+                        "clip"
+                    };
+                    logger::log_info("intake", format!("Received cineecatch:// shortcut action: {}", action));
+                    if let Some(pending) = app_handle.try_state::<Arc<PendingShortcutAction>>() {
+                        *pending.0.write() = Some(action.to_string());
+                    }
+                    let _ = app_handle.emit("app://shortcut-capture", action.to_string());
+                    continue;
+                }
+
                 let raw_path = url.to_file_path().ok().or_else(|| {
                     let decoded = urlencoding::decode(url.path()).ok()?.into_owned();
                     let p = std::path::PathBuf::from(decoded);
