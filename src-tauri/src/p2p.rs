@@ -816,18 +816,20 @@ impl P2pState {
             }
         };
         let _ = self.app_handle.emit("p2p://transfer", &emitted);
-        // Enqueue non-blocking OS system notification for completed AirSync file transfers (Item #14)
-        let title = if direction == "incoming" {
-            "CineeCatch 妙捕 · 文件接收完成"
-        } else {
-            "CineeCatch 妙捕 · 文件发送完成"
-        };
-        let body = if direction == "incoming" {
-            format!("已收到来自「{}」的文件：{}", peer_name, emitted.summary)
-        } else {
-            format!("已发送至「{}」：{}", peer_name, emitted.summary)
-        };
-        enqueue_system_notification(title.to_string(), body);
+        // Enqueue non-blocking OS system notification if enabled in Settings (Item #14)
+        if self.settings_state.get().enable_system_notifications {
+            let title = if direction == "incoming" {
+                "CineeCatch 妙捕 · 文件接收完成"
+            } else {
+                "CineeCatch 妙捕 · 文件发送完成"
+            };
+            let body = if direction == "incoming" {
+                format!("已收到来自「{}」的文件：{}", peer_name, emitted.summary)
+            } else {
+                format!("已发送至「{}」：{}", peer_name, emitted.summary)
+            };
+            enqueue_system_notification(title.to_string(), body);
+        }
     }
 
     fn push_history(&self, record: TransferRecord) {
@@ -1214,7 +1216,13 @@ pub async fn resolve_incoming_dest_dir(
         );
         crate::logger::log_warn("transfer", &msg);
         let _ = app_handle.emit("p2p://notice", msg.clone());
+        let notify_enabled = app_handle
+        .try_state::<Arc<SettingsState>>()
+        .map(|s| s.get().enable_system_notifications)
+        .unwrap_or(true);
+    if notify_enabled {
         enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg);
+    }
         return fallback;
     }
 
@@ -1226,7 +1234,13 @@ pub async fn resolve_incoming_dest_dir(
         );
         crate::logger::log_warn("transfer", &msg);
         let _ = app_handle.emit("p2p://notice", msg.clone());
+        let notify_enabled = app_handle
+        .try_state::<Arc<SettingsState>>()
+        .map(|s| s.get().enable_system_notifications)
+        .unwrap_or(true);
+    if notify_enabled {
         enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg);
+    }
         return fallback;
     }
 
@@ -1263,7 +1277,13 @@ pub async fn resolve_incoming_dest_dir(
     );
     crate::logger::log_warn("transfer", &msg);
     let _ = app_handle.emit("p2p://notice", msg.clone());
-    enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg);
+    let notify_enabled = app_handle
+        .try_state::<Arc<SettingsState>>()
+        .map(|s| s.get().enable_system_notifications)
+        .unwrap_or(true);
+    if notify_enabled {
+        enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg);
+    }
     fallback
 }
 

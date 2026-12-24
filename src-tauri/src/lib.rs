@@ -11,9 +11,7 @@ use p2p::{spawn_p2p_services, P2pState};
 use parking_lot::RwLock;
 use settings::SettingsState;
 use std::sync::Arc;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-use tauri::Emitter;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 pub struct PendingSharedFiles(pub RwLock<Vec<String>>);
 
@@ -285,16 +283,26 @@ pub fn register_desktop_capture_shortcut(
     app_handle
         .global_shortcut()
         .on_shortcut(shortcut, move |h, _sc, event| {
-            if event.state() == ShortcutState::Pressed {
+            // Fire on Released so Alt key is already up (prevents Windows WM_SYSKEYDOWN modal menu loop deadlock!)
+            if event.state() == ShortcutState::Released {
                 let handle = h.clone();
                 let cs = cap_state.clone();
                 let hide = handle
                     .try_state::<Arc<SettingsState>>()
                     .map(|s| s.get().hide_main_on_capture)
                     .unwrap_or(true);
-                tauri::async_runtime::spawn(async move {
-                    let _ = capture::trigger_region_capture_flow(handle, cs, None, hide).await;
-                });
+                let main_visible = handle
+                    .get_webview_window("main")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+                if !hide && main_visible {
+                    // Route through the exact same frontend invoke path as clicking the "Region Shot" button!
+                    let _ = handle.emit("shortcut://region-capture", true);
+                } else {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = capture::trigger_region_capture_flow(handle, cs, None, hide).await;
+                    });
+                }
             }
         })
         .map_err(|e| format!("注册快捷键失败: {}", e))

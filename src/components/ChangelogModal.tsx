@@ -35,7 +35,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.19.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.20.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>终结不隐藏主窗按 <code>Alt+S</code> 死机</strong>：全局快捷键改为按键释放（<code>Released</code>）触发，主窗可见且不隐藏时复用与点击「区域截图」按钮完全一致的前端调用链路，彻底避开 Windows <code>Alt</code> 模态菜单循环死锁。
+                  </li>
+                  <li>
+                    <strong>传输暂停/停止 64KB 流式即时生效</strong>：将 <code>TransferControl</code> 接入 HTTPS 64KB 分块上传流，点击暂停立刻挂起传输、点击停止立即中断网络流。
+                  </li>
+                  <li>
+                    <strong>设置窗新增「系统通知推送」开关 & 实时剪贴板新增「复制」胶囊钮</strong>：用户可在设置中自由关闭/开启 OS 系统通知队列；实时共享剪贴板非空时顶部并排提供「复制」「清空」小胶囊按钮。
+                  </li>
+                  <li>
+                    <strong>白板轻淡微点、定宽长滑杆 & 右键菜单真实尺寸智能贴边</strong>：白板点阵改为 0.85px 柔和淡点不干扰涂鸦；桌面画笔滑杆加长至 118px 且圆点定宽 16px 槽位绝不撑宽外框；白板与收发记录右键/长按菜单通过 <code>useLayoutEffect</code> 实测宽高防裁切。
+                  </li>
+                  <li>
+                    <strong>无缝彩色流动虚线、单循环流动进度条 & 手机菜单去重</strong>：待推送文件缓存框采用 <code>pathLength=200</code> + 镜像渐变消除跳动与左上角接缝；进度条升级清爽单循环蓝紫流动渐变；修复手机长按记录重复「打开目录」并完善移动端提示。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.19.0</h4>
                 <ul>
                   <li>
                     <strong>主线程创建截图叠加窗，根治不隐藏主窗按 <code>Alt+S</code> 死机</strong>：将 <code>WebviewWindowBuilder::build()</code> 调度至 Win32 STA 主线程执行，彻底消除 Tauri v2 WebView2 跨线程创建死锁。
@@ -371,7 +392,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.19.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.20.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Final Fix for <code>Alt+S</code> Freeze When Main Window Stays Visible</strong>: Triggered global shortcut on key release and routed visible non-hide captures through the exact same frontend invoke path as the Capture button, bypassing Windows's modal <code>Alt</code> menu loop.
+                  </li>
+                  <li>
+                    <strong>Instant Stream Pause & Stop</strong>: Wired <code>TransferControl</code> directly into the 64KB HTTPS streaming uploader so Pause and Stop respond immediately mid-upload.
+                  </li>
+                  <li>
+                    <strong>System Notification Toggle & Live Clipboard Copy Pill</strong>: Added a Settings toggle to enable/disable OS notifications and added a capsule "Copy" button alongside "Clear" on the Live Shared Clipboard.
+                  </li>
+                  <li>
+                    <strong>Subtle Whiteboard Micro-Dots, Fixed-Width Brush Slider & Measured Menu Clamping</strong>: Lighter 0.85px whiteboard dots, longer 118px desktop slider with fixed 16px preview slot, and <code>useLayoutEffect</code> bounding-box clamping on Whiteboard & History menus.
+                  </li>
+                  <li>
+                    <strong>Seamless Dashed Border, Single-Loop Flowing Progress & Mobile Menu Dedup</strong>: Eliminated top-left seam & dash jump on Staged Files box, simplified progress bars to a clean single blue-purple loop, and removed duplicate Open Folder entry in mobile history menu.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.19.0</h4>
                 <ul>
                   <li>
                     <strong>Main-Thread Overlay Creation Fixes <code>Alt+S</code> Freeze</strong>: Dispatched <code>WebviewWindowBuilder::build()</code> onto the main GUI thread to eliminate Tauri v2 Windows WebView2 deadlocks when keeping the main window visible.

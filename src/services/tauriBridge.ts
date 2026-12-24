@@ -43,6 +43,7 @@ export function formatCineeCatchFilename(typeLabel: string, ext: string): string
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   close_action: "minimize_to_tray",
   start_minimized: false,
+  enable_system_notifications: true,
   capture_shortcut: "Alt+S",
   hide_main_on_capture: true,
   default_image_format: "png",

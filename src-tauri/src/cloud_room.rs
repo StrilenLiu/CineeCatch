@@ -269,24 +269,54 @@ fn shared_relay_http_client() -> &'static reqwest::Client {
     })
 }
 
-/// Build a true 64KB-chunked streaming multipart Part that reports real-time upload byte progress!
+/// Build a true 64KB-chunked streaming multipart Part that reports real-time upload progress
+/// AND honors Pause / Resume / Stop immediately on every 64KB slice! (Item #4)
 fn make_streaming_upload_part(
     enc_blob: Arc<Vec<u8>>,
-    on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ctrl_rx: watch::Receiver<TransferControl>,
+    on_progress: Arc<dyn Fn(u64, u64, &str) + Send + Sync>,
 ) -> Result<reqwest::multipart::Part, String> {
     const SLICE: usize = 64 * 1024;
     let total = enc_blob.len() as u64;
-    let stream = futures_util::stream::unfold(0usize, move |offset| {
+    let stream = futures_util::stream::unfold((0usize, ctrl_rx), move |(offset, mut rx)| {
         let data = enc_blob.clone();
         let cb = on_progress.clone();
         async move {
             if offset >= data.len() {
                 return None;
             }
+            // Honor Pause / Stop immediately before streaming each 64KB chunk!
+            loop {
+                let state_now = *rx.borrow();
+                match state_now {
+                    TransferControl::Running => break,
+                    TransferControl::Stopped => {
+                        return Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "传输已停止",
+                            )),
+                            (data.len(), rx),
+                        ));
+                    }
+                    TransferControl::Paused => {
+                        cb(offset as u64, total, "paused");
+                        if rx.changed().await.is_err() {
+                            return Some((
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::Interrupted,
+                                    "传输已停止",
+                                )),
+                                (data.len(), rx),
+                            ));
+                        }
+                    }
+                }
+            }
             let end = (offset + SLICE).min(data.len());
             let chunk = bytes::Bytes::copy_from_slice(&data[offset..end]);
-            cb(end as u64, total);
-            Some((Ok::<bytes::Bytes, std::io::Error>(chunk), end))
+            cb(end as u64, total, "transferring");
+            Some((Ok::<bytes::Bytes, std::io::Error>(chunk), (end, rx)))
         }
     });
     let body = reqwest::Body::wrap_stream(stream);
@@ -298,11 +328,12 @@ fn make_streaming_upload_part(
 
 /// Upload AES-256-GCM encrypted opaque ciphertext blob over pooled HTTPS TCP with:
 /// - Round-robin multi-host rotation (prevents HTTP 429 on rapid multi-photo batches!)
-/// - Real-time 64KB streaming upload progress callback (smooth 0% -> 50% bar, never frozen!)
+/// - Real-time 64KB streaming upload progress + instant Pause/Stop support
 /// - 4 verified hosts failover: tmpfiles.org / litterbox.catbox.moe / temp.sh / 0x0.st
 async fn upload_encrypted_blob_https(
     enc_blob: Vec<u8>,
-    on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ctrl_rx: watch::Receiver<TransferControl>,
+    on_progress: Arc<dyn Fn(u64, u64, &str) + Send + Sync>,
 ) -> Result<String, String> {
     static HOST_ROTATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let client = shared_relay_http_client();
@@ -312,9 +343,12 @@ async fn upload_encrypted_blob_https(
     let mut errors = Vec::new();
 
     for host_idx in order {
+        if *ctrl_rx.borrow() == TransferControl::Stopped {
+            return Err("传输已停止".to_string());
+        }
         match host_idx {
             0 => {
-                let part = make_streaming_upload_part(blob_arc.clone(), on_progress.clone())?;
+                let part = make_streaming_upload_part(blob_arc.clone(), ctrl_rx.clone(), on_progress.clone())?;
                 let form = reqwest::multipart::Form::new().part("file", part);
                 match client
                     .post("https://tmpfiles.org/api/v1/upload")
@@ -338,11 +372,16 @@ async fn upload_encrypted_blob_https(
                         errors.push("tmpfiles: bad JSON".to_string());
                     }
                     Ok(resp) => errors.push(format!("tmpfiles: HTTP {}", resp.status())),
-                    Err(e) => errors.push(format!("tmpfiles: {}", e)),
+                    Err(e) => {
+                        if *ctrl_rx.borrow() == TransferControl::Stopped {
+                            return Err("传输已停止".to_string());
+                        }
+                        errors.push(format!("tmpfiles: {}", e));
+                    }
                 }
             }
             1 => {
-                let part = make_streaming_upload_part(blob_arc.clone(), on_progress.clone())?;
+                let part = make_streaming_upload_part(blob_arc.clone(), ctrl_rx.clone(), on_progress.clone())?;
                 let form = reqwest::multipart::Form::new()
                     .text("reqtype", "fileupload")
                     .text("time", "1h")
@@ -363,11 +402,16 @@ async fn upload_encrypted_blob_https(
                         errors.push("litterbox: invalid URL".to_string());
                     }
                     Ok(resp) => errors.push(format!("litterbox: HTTP {}", resp.status())),
-                    Err(e) => errors.push(format!("litterbox: {}", e)),
+                    Err(e) => {
+                        if *ctrl_rx.borrow() == TransferControl::Stopped {
+                            return Err("传输已停止".to_string());
+                        }
+                        errors.push(format!("litterbox: {}", e));
+                    }
                 }
             }
             2 => {
-                let part = make_streaming_upload_part(blob_arc.clone(), on_progress.clone())?;
+                let part = make_streaming_upload_part(blob_arc.clone(), ctrl_rx.clone(), on_progress.clone())?;
                 let form = reqwest::multipart::Form::new().part("file", part);
                 match client
                     .post("https://temp.sh/upload")
@@ -385,11 +429,16 @@ async fn upload_encrypted_blob_https(
                         errors.push("temp.sh: invalid URL".to_string());
                     }
                     Ok(resp) => errors.push(format!("temp.sh: HTTP {}", resp.status())),
-                    Err(e) => errors.push(format!("temp.sh: {}", e)),
+                    Err(e) => {
+                        if *ctrl_rx.borrow() == TransferControl::Stopped {
+                            return Err("传输已停止".to_string());
+                        }
+                        errors.push(format!("temp.sh: {}", e));
+                    }
                 }
             }
             _ => {
-                let part = make_streaming_upload_part(blob_arc.clone(), on_progress.clone())?;
+                let part = make_streaming_upload_part(blob_arc.clone(), ctrl_rx.clone(), on_progress.clone())?;
                 let form = reqwest::multipart::Form::new().part("file", part);
                 match client
                     .post("https://0x0.st")
@@ -407,7 +456,12 @@ async fn upload_encrypted_blob_https(
                         errors.push("0x0.st: invalid URL".to_string());
                     }
                     Ok(resp) => errors.push(format!("0x0.st: HTTP {}", resp.status())),
-                    Err(e) => errors.push(format!("0x0.st: {}", e)),
+                    Err(e) => {
+                        if *ctrl_rx.borrow() == TransferControl::Stopped {
+                            return Err("传输已停止".to_string());
+                        }
+                        errors.push(format!("0x0.st: {}", e));
+                    }
                 }
             }
         }
@@ -1377,12 +1431,12 @@ impl CloudRoomState {
                 let prog_tid = transfer_id.clone();
                 let prog_fname = file_name.clone();
                 let prog_last = Arc::new(parking_lot::Mutex::new(Instant::now() - Duration::from_secs(1)));
-                let upload_cb: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |sent_enc, total_enc| {
+                let upload_cb: Arc<dyn Fn(u64, u64, &str) + Send + Sync> = Arc::new(move |sent_enc, total_enc, status_str| {
                     if is_auto_sync {
                         return;
                     }
                     let mut guard = prog_last.lock();
-                    if guard.elapsed() < Duration::from_millis(120) && sent_enc < total_enc {
+                    if status_str == "transferring" && guard.elapsed() < Duration::from_millis(120) && sent_enc < total_enc {
                         return;
                     }
                     *guard = Instant::now();
@@ -1394,7 +1448,7 @@ impl CloudRoomState {
                     let pct = (frac * 49.0).clamp(1.0, 49.0);
                     let elapsed = started.elapsed().as_secs_f64().max(0.05);
                     let approx_bytes = ((total_bytes as f64) * (frac as f64) * 0.5) as u64;
-                    let spd = (sent_enc as f64 / elapsed) as u64;
+                    let spd = if status_str == "paused" { 0 } else { (sent_enc as f64 / elapsed) as u64 };
                     let _ = prog_app.emit(
                         "p2p://progress",
                         TransferProgressPayload {
@@ -1405,11 +1459,11 @@ impl CloudRoomState {
                             total_bytes,
                             percent: pct,
                             speed_bps: spd,
-                            status: "transferring".to_string(),
+                            status: status_str.to_string(),
                         },
                     );
                 });
-                match upload_encrypted_blob_https(enc_blob, upload_cb).await {
+                match upload_encrypted_blob_https(enc_blob, ctrl_rx.clone(), upload_cb).await {
                     Ok(download_url) => {
                         let up_elapsed = started.elapsed().as_secs_f64().max(0.05);
                         let up_speed = (total_bytes as f64 / up_elapsed) as u64;
@@ -1569,10 +1623,16 @@ impl CloudRoomState {
                         }
                     }
                     Err(e) => {
+                        if *ctrl_rx.borrow() == TransferControl::Stopped || e.contains("传输已停止") {
+                            self.active_controls.write().remove(&transfer_id);
+                            self.ack_waiters.write().remove(&transfer_id);
+                            emit_prog(0, 0.0, 0, "cancelled");
+                            return Err("传输已停止".to_string());
+                        }
                         log_warn(
                             "transfer",
                             format!(
-                                "HTTPS relay upload unavailable ({}), falling back to 16KB AIMD MQTT",
+                                "HTTPS relay upload unavailable ({}), falling back to 32KB AIMD MQTT",
                                 e
                             ),
                         );

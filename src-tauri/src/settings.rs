@@ -10,6 +10,8 @@ pub struct AppSettings {
     pub close_action: String,
     /// Default: false
     pub start_minimized: bool,
+    /// Enable OS system notification queue for AirSync completion / fallback notices (Default: true, Item #14)
+    pub enable_system_notifications: bool,
     /// Default: "Alt+S"
     pub capture_shortcut: String,
     /// Default: true
@@ -44,6 +46,7 @@ impl Default for AppSettings {
         Self {
             close_action: "minimize_to_tray".to_string(),
             start_minimized: false,
+            enable_system_notifications: true,
             capture_shortcut: "Alt+S".to_string(),
             hide_main_on_capture: true,
             default_image_format: "png".to_string(),

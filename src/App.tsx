@@ -26,6 +26,7 @@ import {
   p2pSyncClipboardOnce,
   readImageFromClipboard,
   saveAppSettings,
+  startRegionCapture,
   subscribeTauriEvent,
   takePendingSharedFiles,
 } from "./services/tauriBridge";
@@ -274,6 +275,7 @@ export const App: React.FC = () => {
     });
 
     let unlistenCapture: (() => void) | null = null;
+    let unlistenShortcutCapture: (() => void) | null = null;
     let unlistenNav: (() => void) | null = null;
     let unlistenSettings: (() => void) | null = null;
     let unlistenShared: (() => void) | null = null;
@@ -350,9 +352,18 @@ export const App: React.FC = () => {
       setSettingsOpen(true);
     }).then((fn) => (unlistenSettings = fn));
 
+    // When main window is visible & hide_main_on_capture=false, Alt+S routes through
+    // the EXACT same frontend startRegionCapture() invoke path as clicking the button! (Item #1)
+    subscribeTauriEvent<boolean>("shortcut://region-capture", () => {
+      startRegionCapture(selectedMonitorId, false).catch((err) => {
+        showToast(String(err), "error");
+      });
+    }).then((fn) => (unlistenShortcutCapture = fn));
+
     return () => {
       window.clearInterval(inboxPoll);
       unlistenCapture?.();
+      unlistenShortcutCapture?.();
       unlistenNav?.();
       unlistenSettings?.();
       unlistenShared?.();

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
   Circle,
@@ -152,9 +152,9 @@ function drawInfiniteBackground(
       }
     } else if (bg === "dots") {
       const step = 12 * zoom;
-      if (step >= 8) {
-        ctx.fillStyle = "#cbd5e1";
-        const r = Math.max(0.9, Math.min(2.2, 1.3 * Math.sqrt(zoom)));
+      if (step >= 6) {
+        ctx.fillStyle = "rgba(148, 163, 184, 0.35)";
+        const r = Math.max(0.65, Math.min(1.4, 0.85 * Math.sqrt(zoom)));
         const startX = ((panX % step) + step) % step;
         const startY = ((panY % step) + step) % step;
         for (let x = startX; x < width; x += step) {
@@ -186,6 +186,17 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
   const [boardCtxMenu, setBoardCtxMenu] = useState<{ x: number; y: number } | null>(
     null
   );
+  const boardMenuRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const el = boardMenuRef.current;
+    if (!boardCtxMenu || !el) return;
+    const rect = el.getBoundingClientRect();
+    const nx = Math.max(8, Math.min(boardCtxMenu.x, window.innerWidth - rect.width - 8));
+    const ny = Math.max(8, Math.min(boardCtxMenu.y, window.innerHeight - rect.height - 8));
+    if (Math.abs(nx - boardCtxMenu.x) > 1 || Math.abs(ny - boardCtxMenu.y) > 1) {
+      setBoardCtxMenu({ x: nx, y: ny });
+    }
+  }, [boardCtxMenu]);
   const toolbarBoxRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1064,14 +1075,16 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
           <div className="wb-slider-history-row">
             {showStrokeSlider && (
               <div className="brush-slider-pill">
-                <span
-                  className="brush-dot-preview"
-                  style={{
-                    width: strokeWidth + 2,
-                    height: strokeWidth + 2,
-                    background: showColorPalette ? color : "currentColor",
-                  }}
-                />
+                <span className="brush-dot-slot">
+                  <span
+                    className="brush-dot-preview"
+                    style={{
+                      width: strokeWidth + 2,
+                      height: strokeWidth + 2,
+                      background: showColorPalette ? color : "currentColor",
+                    }}
+                  />
+                </span>
                 <input
                   type="range"
                   min={1}
@@ -1234,6 +1247,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
 
       {boardCtxMenu && (
         <div
+          ref={boardMenuRef}
           className="floating-context-menu"
           style={{ left: boardCtxMenu.x, top: boardCtxMenu.y }}
           onClick={(e) => e.stopPropagation()}

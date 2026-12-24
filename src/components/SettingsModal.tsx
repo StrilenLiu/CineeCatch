@@ -478,7 +478,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.19.0)
+            (v0.20.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -763,6 +763,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className={`ios-toggle ${form.start_minimized ? "on" : ""}`}
                     onClick={() =>
                       setForm({ ...form, start_minimized: !form.start_minimized })
+                    }
+                  >
+                    <span className="ios-toggle-knob" />
+                  </span>
+                </div>
+
+                <div
+                  className="toggle-switch-row"
+                  style={{
+                    marginTop: 7,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    padding: "7px 10px",
+                    borderRadius: 9,
+                    background: "var(--bg-sunken)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <span style={{ fontSize: 12.5 }}>
+                    {form.language === "zh"
+                      ? "系统通知推送（快传完成或目录回退时推送系统通知）"
+                      : "System Notifications (Notify on AirSync completion / fallback)"}
+                  </span>
+                  <span
+                    className={`ios-toggle ${
+                      form.enable_system_notifications !== false ? "on" : ""
+                    }`}
+                    onClick={() =>
+                      setForm({
+                        ...form,
+                        enable_system_notifications:
+                          form.enable_system_notifications === false,
+                      })
                     }
                   >
                     <span className="ios-toggle-knob" />

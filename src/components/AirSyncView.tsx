@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -459,6 +459,17 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   } | null>(null);
 
   const longPressTimerRef = useRef<number | null>(null);
+  const histMenuRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const el = histMenuRef.current;
+    if (!histCtxMenu || !el) return;
+    const rect = el.getBoundingClientRect();
+    const nx = Math.max(8, Math.min(histCtxMenu.x, window.innerWidth - rect.width - 8));
+    const ny = Math.max(8, Math.min(histCtxMenu.y, window.innerHeight - rect.height - 8));
+    if (Math.abs(nx - histCtxMenu.x) > 1 || Math.abs(ny - histCtxMenu.y) > 1) {
+      setHistCtxMenu({ ...histCtxMenu, x: nx, y: ny });
+    }
+  }, [histCtxMenu]);
   // Pointer-based native OS file drag-out (bypasses WebView2 HTML5 OLE drag collision! Item #12)
   const nativeDragStartRef = useRef<{ x: number; y: number; paths: string[] } | null>(null);
 
@@ -1962,19 +1973,45 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               )}
             </div>
             {liveClip.kind !== "empty" && (
-              <button
-                className="btn btn-sm btn-outline btn-pill"
-                onClick={async () => {
-                  const empty = await p2pClearClipboard();
-                  setLiveClip(empty);
-                  onToast(
-                    lang === "zh" ? "已清空剪贴板" : "Clipboard cleared",
-                    "info"
-                  );
-                }}
-              >
-                <Trash2 size={12} /> {lang === "zh" ? "清空" : "Clear"}
-              </button>
+              <div className="action-btn-group">
+                <button
+                  className="btn btn-sm btn-outline btn-pill"
+                  onClick={async () => {
+                    try {
+                      if (liveClip.kind === "image" && liveClip.image_base64) {
+                        await copyImageToClipboard(liveClip.image_base64);
+                      } else if (liveClip.kind === "files" && liveClip.file_paths.length > 0) {
+                        await copyFilesToClipboard(liveClip.file_paths);
+                      } else {
+                        await copyTextToClipboard(
+                          liveClip.text_preview || liveClip.summary
+                        );
+                      }
+                      onToast(
+                        lang === "zh" ? "已复制到本机剪贴板" : "Copied to clipboard",
+                        "success"
+                      );
+                    } catch (err) {
+                      onToast(String(err), "error");
+                    }
+                  }}
+                >
+                  <Copy size={12} /> {t.sync.copy}
+                </button>
+                <button
+                  className="btn btn-sm btn-outline btn-pill"
+                  onClick={async () => {
+                    const empty = await p2pClearClipboard();
+                    setLiveClip(empty);
+                    onToast(
+                      lang === "zh" ? "已清空剪贴板" : "Clipboard cleared",
+                      "info"
+                    );
+                  }}
+                >
+                  <Trash2 size={12} /> {lang === "zh" ? "清空" : "Clear"}
+                </button>
+              </div>
             )}
           </div>
 
@@ -2159,20 +2196,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               preserveAspectRatio="none"
             >
               <defs>
-                <linearGradient id="ccDashGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                <linearGradient id="ccDashGrad" x1="-100%" y1="0%" x2="100%" y2="0%">
                   <stop offset="0%" stopColor="#38bdf8" />
                   <stop offset="25%" stopColor="#6366f1" />
                   <stop offset="50%" stopColor="#a855f7" />
-                  <stop offset="75%" stopColor="#ec4899" />
+                  <stop offset="75%" stopColor="#6366f1" />
                   <stop offset="100%" stopColor="#38bdf8" />
-                  <animateTransform
-                    attributeName="gradientTransform"
-                    type="rotate"
-                    from="0 0.5 0.5"
-                    to="360 0.5 0.5"
-                    dur="4.5s"
-                    repeatCount="indefinite"
-                  />
+                  <animate attributeName="x1" values="-100%;0%;-100%" dur="4s" repeatCount="indefinite" />
+                  <animate attributeName="x2" values="100%;200%;100%" dur="4s" repeatCount="indefinite" />
                 </linearGradient>
               </defs>
               <rect
@@ -2186,6 +2217,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 stroke="url(#ccDashGrad)"
                 strokeWidth="1"
                 strokeDasharray="6 4"
+                pathLength="200"
                 className="flowing-dash-rect"
               />
             </svg>
@@ -2785,10 +2817,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           : [];
         return (
           <div
+            ref={histMenuRef}
             className="floating-context-menu"
             style={{
-              left: Math.max(8, Math.min(histCtxMenu.x, window.innerWidth - 196)),
-              top: Math.max(8, Math.min(histCtxMenu.y, window.innerHeight - 280)),
+              left: histCtxMenu.x,
+              top: histCtxMenu.y,
             }}
             onClick={(e) => e.stopPropagation()}
           >
@@ -2900,6 +2933,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       className="ctx-menu-item"
                       onClick={() => {
                         setHistCtxMenu(null);
+                        if (platform.is_mobile) {
+                          onToast(
+                            lang === "zh"
+                              ? `文件已保存在系统「文件 App → CineeCatch」：${baseName(recPaths[0])}`
+                              : `Saved in Files App → CineeCatch: ${baseName(recPaths[0])}`,
+                            "info"
+                          );
+                          return;
+                        }
                         openMultipleFiles(recPaths).catch((e) =>
                           onToast(String(e), "error")
                         );
@@ -2911,6 +2953,16 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       className="ctx-menu-item"
                       onClick={() => {
                         setHistCtxMenu(null);
+                        if (platform.is_mobile) {
+                          copyTextToClipboard(recPaths[0]).catch(() => {});
+                          onToast(
+                            lang === "zh"
+                              ? "请在 iOS「文件 App → 我的 iPhone → CineeCatch」查看（路径已复制）"
+                              : "Open iOS Files App → On My iPhone → CineeCatch (path copied)",
+                            "info"
+                          );
+                          return;
+                        }
                         openMultipleFolders(recPaths).catch((e) =>
                           onToast(String(e), "error")
                         );
@@ -2926,17 +2978,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       }}
                     >
                       <RotateCcw size={14} /> {t.sync.resendBtn}
-                    </button>
-                    <button
-                      className="ctx-menu-item"
-                      onClick={() => {
-                        setHistCtxMenu(null);
-                        openMultipleFolders(recPaths).catch((e) =>
-                          onToast(String(e), "error")
-                        );
-                      }}
-                    >
-                      <FolderOpen size={14} /> {t.sync.openFolder}
                     </button>
                   </>
                 )}

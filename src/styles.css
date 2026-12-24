@@ -4201,3 +4201,60 @@ select.mini-select:focus {
   font-family: inherit !important;
   font-size: 12px !important;
 }
+
+/* ===== v0.20.0 Precision Polish ===== */
+
+/* Item #2: Fixed-size brush dot slot (never shifts outer pill width!) + longer desktop brush slider */
+.brush-dot-slot {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@media (min-width: 601px) {
+  .wb-unified-controls-row .stroke-slider {
+    width: 118px !important;
+  }
+}
+
+/* Item #5: Sleek single-loop blue-purple flowing gradient on ALL progress bars (clean, not gaudy) */
+@keyframes progSingleLoop {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 200% 50%;
+  }
+}
+
+.prog-fill,
+.prog-fill-flowing,
+.prog-fill-batch {
+  background: linear-gradient(
+    90deg,
+    #38bdf8 0%,
+    #4f8cff 25%,
+    #8b5cf6 50%,
+    #4f8cff 75%,
+    #38bdf8 100%
+  ) !important;
+  background-size: 200% 100% !important;
+  animation: progSingleLoop 2.2s linear infinite !important;
+}
+
+/* Item #7: Seamless zero-jump marching dashed border (exact multiple of 6+4=10 with pathLength=200!) */
+@keyframes dashMarchSeamless {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: -20;
+  }
+}
+
+.flowing-dash-rect {
+  animation: dashMarchSeamless 2.8s linear infinite !important;
+}

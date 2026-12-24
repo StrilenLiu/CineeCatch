@@ -45,12 +45,12 @@ export function drawBoardBackground(
         ctx.stroke();
       }
     } else if (bg === "dots") {
-      ctx.fillStyle = "#d5dce6";
+      ctx.fillStyle = "rgba(148, 163, 184, 0.35)";
       const step = 12;
       for (let x = step; x < width; x += step) {
         for (let y = step; y < height; y += step) {
           ctx.beginPath();
-          ctx.arc(x, y, 1.3, 0, Math.PI * 2);
+          ctx.arc(x, y, 0.85, 0, Math.PI * 2);
           ctx.fill();
         }
       }

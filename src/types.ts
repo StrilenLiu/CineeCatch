@@ -14,6 +14,7 @@ export interface PlatformInfo {
 export interface AppSettings {
   close_action: "minimize_to_tray" | "quit";
   start_minimized: boolean;
+  enable_system_notifications?: boolean;
   capture_shortcut: string;
   hide_main_on_capture: boolean;
   default_image_format: "png" | "jpg" | "webp";
