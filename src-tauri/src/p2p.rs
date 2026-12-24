@@ -691,6 +691,26 @@ impl P2pState {
         peer_blocked.contains(&my_key)
     }
 
+    /// Strict ironclad receiver-side privacy guard (Item #3):
+    /// Rejects incoming files or clipboard pushes from ANY device that this device has unchecked!
+    pub fn is_sender_allowed(&self, sender_id: &str, sender_name: &str) -> bool {
+        let blocked = self.blocked_peers.read();
+        if blocked.is_empty() {
+            return true;
+        }
+        let sid = sender_id.trim();
+        if !sid.is_empty() && blocked.contains(sid) {
+            return false;
+        }
+        let name_prefix = format!("{}::", sender_name.trim().to_lowercase());
+        if !sender_name.trim().is_empty()
+            && blocked.iter().any(|k| k.starts_with(&name_prefix))
+        {
+            return false;
+        }
+        true
+    }
+
     pub fn list_peers(&self) -> Vec<PeerDevice> {
         let now = Instant::now();
         let mut peers = self.peers.write();
@@ -1042,6 +1062,13 @@ async fn handle_clipboard_push(
     };
     verify_pin_or_query(&headers, None, &expected_pin)?;
 
+    if !state.is_sender_allowed(&payload.sender_id, &payload.sender_name) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "对方未勾选本设备，已拒绝接收".to_string(),
+        ));
+    }
+
     let now_str = Local::now().format("%H:%M:%S").to_string();
 
     match payload.kind.as_str() {
@@ -1297,8 +1324,10 @@ pub async fn resolve_incoming_dest_dir(
         .0
 }
 
-/// Non-blocking sequential OS system notification queue (Item #14):
-/// Only used for AirSync file transfer completion / target dir fallback — NEVER for instant local tasks like OCR!
+/// Non-blocking sequential OS system notification queue (Item #4):
+/// - Windows: persistent hidden Win32 `Shell_NotifyIconW` (`NIF_INFO` + `NIIF_USER` + `hBalloonIcon` = CineeCatch.exe icon) -> authentic Windows Action Center Toast, ZERO PowerShell!
+/// - macOS: native `NSUserNotificationCenter` via `objc2` -> authentic CineeCatch app icon!
+/// - Linux: `notify-send -a "CineeCatch"`.
 pub fn enqueue_system_notification(title: String, body: String) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -1307,6 +1336,10 @@ pub fn enqueue_system_notification(title: String, body: String) {
         let tx = NOTIFY_TX.get_or_init(|| {
             let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
             std::thread::spawn(move || {
+                #[cfg(target_os = "windows")]
+                run_windows_notification_loop(rx);
+
+                #[cfg(not(target_os = "windows"))]
                 while let Ok((t, b)) = rx.recv() {
                     dispatch_os_notification(&t, &b);
                     std::thread::sleep(Duration::from_millis(350));
@@ -1320,118 +1353,148 @@ pub fn enqueue_system_notification(title: String, body: String) {
     let _ = (title, body);
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn dispatch_os_notification(title: &str, body: &str) {
-    #[cfg(target_os = "windows")]
-    {
-        // Authentic native Windows Action Center notification via Win32 Shell_NotifyIconW (NIF_INFO)
-        // Branded directly with CineeCatch's own executable icon & title — ZERO PowerShell!
-        use std::os::windows::ffi::OsStrExt;
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::Shell::{
-            ExtractIconW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO,
-            NIIF_LARGE_ICON, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyIcon, DestroyWindow, LoadIconW, HICON, HWND_MESSAGE,
-            IDI_APPLICATION, WINDOW_EX_STYLE, WINDOW_STYLE,
-        };
+#[cfg(target_os = "windows")]
+fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{
+        ExtractIconW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER,
+        NIM_ADD, NIM_MODIFY, NOTIFYICONDATAW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, LoadIconW, HWND_MESSAGE, IDI_APPLICATION, WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
 
-        fn copy_utf16_fixed<const N: usize>(src: &str, dst: &mut [u16; N]) {
-            let mut idx = 0usize;
-            for ch in src.encode_utf16() {
-                if idx + 1 >= N {
-                    break;
-                }
-                dst[idx] = ch;
-                idx += 1;
+    fn copy_utf16_fixed<const N: usize>(src: &str, dst: &mut [u16; N]) {
+        let mut idx = 0usize;
+        for ch in src.encode_utf16() {
+            if idx + 1 >= N {
+                break;
             }
-            dst[idx] = 0;
+            dst[idx] = ch;
+            idx += 1;
+        }
+        dst[idx] = 0;
+    }
+
+    unsafe {
+        let class_name: Vec<u16> = std::ffi::OsStr::new("STATIC")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let win_name: Vec<u16> = std::ffi::OsStr::new("CineeCatchNotifyHost")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(win_name.as_ptr()),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            None,
+            None,
+        )
+        .unwrap_or(HWND::default());
+
+        if hwnd.0.is_null() {
+            return;
         }
 
-        unsafe {
-            let class_name: Vec<u16> = std::ffi::OsStr::new("STATIC")
+        let icon = if let Ok(exe_path) = std::env::current_exe() {
+            let exe_wide: Vec<u16> = exe_path
+                .as_os_str()
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
-            let win_name: Vec<u16> = std::ffi::OsStr::new("CineeCatchNotifyHost")
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-
-            let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                PCWSTR(class_name.as_ptr()),
-                PCWSTR(win_name.as_ptr()),
-                WINDOW_STYLE(0),
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                None,
-                None,
-                None,
-            )
-            .unwrap_or(HWND::default());
-
-            if hwnd.0.is_null() {
-                return;
-            }
-
-            let mut extracted_icon: Option<HICON> = None;
-            let icon = if let Ok(exe_path) = std::env::current_exe() {
-                let exe_wide: Vec<u16> = exe_path
-                    .as_os_str()
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let h = ExtractIconW(None, PCWSTR(exe_wide.as_ptr()), 0);
-                if !h.0.is_null() && (h.0 as isize) > 1 {
-                    extracted_icon = Some(h);
-                    h
-                } else {
-                    LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
-                }
+            let h = ExtractIconW(None, PCWSTR(exe_wide.as_ptr()), 0);
+            if !h.0.is_null() && (h.0 as isize) > 1 {
+                h
             } else {
                 LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
-            };
+            }
+        } else {
+            LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+        };
 
+        let mut added = false;
+        while let Ok((title, body)) = rx.recv() {
             let mut nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
                 uID: 0xC1EE,
                 uFlags: NIF_ICON | NIF_TIP | NIF_INFO,
                 hIcon: icon,
-                dwInfoFlags: NIIF_INFO | NIIF_LARGE_ICON,
+                hBalloonIcon: icon,
+                dwInfoFlags: NIIF_USER | NIIF_LARGE_ICON,
                 ..Default::default()
             };
             copy_utf16_fixed("CineeCatch 妙捕", &mut nid.szTip);
-            copy_utf16_fixed(title, &mut nid.szInfoTitle);
-            copy_utf16_fixed(body, &mut nid.szInfo);
+            copy_utf16_fixed(&title, &mut nid.szInfoTitle);
+            copy_utf16_fixed(&body, &mut nid.szInfo);
 
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-            // Allow Windows Shell to dispatch the toast to Action Center before removing temp icon
-            std::thread::sleep(Duration::from_millis(2500));
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-            if let Some(h) = extracted_icon {
-                let _ = DestroyIcon(h);
+            if !added {
+                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                added = true;
+            } else {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
             }
-            let _ = DestroyWindow(hwnd);
+            std::thread::sleep(Duration::from_millis(450));
         }
     }
+}
+
+#[cfg(all(not(target_os = "windows"), not(any(target_os = "android", target_os = "ios"))))]
+fn dispatch_os_notification(title: &str, body: &str) {
     #[cfg(target_os = "macos")]
     {
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display notification \"{}\" with title \"{}\"",
-            esc(body),
-            esc(title)
-        );
-        let _ = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .output();
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send};
+        use std::ffi::CString;
+
+        let delivered = unsafe {
+            let center: *mut AnyObject =
+                msg_send![class!(NSUserNotificationCenter), defaultUserNotificationCenter];
+            if !center.is_null() {
+                let note: *mut AnyObject = msg_send![class!(NSUserNotification), new];
+                if !note.is_null() {
+                    if let (Ok(ct), Ok(cb)) = (CString::new(title), CString::new(body)) {
+                        let ns_title: *mut AnyObject =
+                            msg_send![class!(NSString), stringWithUTF8String: ct.as_ptr()];
+                        let ns_body: *mut AnyObject =
+                            msg_send![class!(NSString), stringWithUTF8String: cb.as_ptr()];
+                        let _: () = msg_send![note, setTitle: ns_title];
+                        let _: () = msg_send![note, setInformativeText: ns_body];
+                        let _: () = msg_send![center, deliverNotification: note];
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if !delivered {
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "display notification \"{}\" with title \"{}\"",
+                esc(body),
+                esc(title)
+            );
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .output();
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -1483,11 +1546,24 @@ async fn handle_file_upload(
     };
     verify_pin_or_query(&headers, None, &expected_pin)?;
 
+    let sender_id_hdr = headers
+        .get("x-sender-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
     let sender_name = headers
         .get("x-sender-name")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| urlencoding::decode(s).ok().map(|d| d.into_owned()))
         .unwrap_or_else(|| "LAN Peer".to_string());
+
+    if !state.is_sender_allowed(&sender_id_hdr, &sender_name) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "对方未勾选本设备，已拒绝接收".to_string(),
+        ));
+    }
 
     let raw_file_name = headers
         .get("x-file-name")
@@ -2344,9 +2420,13 @@ pub async fn send_file_to_peer_inner(
     sha_hasher.update(&raw_bytes);
     let file_sha256 = hex::encode(sha_hasher.finalize());
 
-    let (sender_name, local_pin) = {
+    let (sender_id, sender_name, local_pin) = {
         let prof = p2p.profile.read();
-        (prof.device_name.clone(), prof.pin_code.clone())
+        (
+            prof.device_id.clone(),
+            prof.device_name.clone(),
+            prof.pin_code.clone(),
+        )
     };
     let pin_to_use = pin_code.filter(|p| !p.is_empty()).unwrap_or(local_pin);
 
@@ -2443,6 +2523,7 @@ pub async fn send_file_to_peer_inner(
 
     let mut req = client
         .post(&url)
+        .header("x-sender-id", &sender_id)
         .header("x-sender-name", urlencoding::encode(&sender_name).as_ref())
         .header("x-file-name", urlencoding::encode(&file_name).as_ref())
         .header("x-file-size", total_bytes.to_string())
@@ -3475,7 +3556,7 @@ pub fn cancel_active_transfer(
 }
 
 #[tauri::command]
-pub fn open_received_file(file_path: String) -> Result<(), String> {
+pub fn open_received_file(window: tauri::WebviewWindow, file_path: String) -> Result<(), String> {
     let path = PathBuf::from(&file_path);
     if !path.exists() {
         return Err("文件不存在或已被移动".to_string());
@@ -3484,6 +3565,7 @@ pub fn open_received_file(file_path: String) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
+        let _ = window;
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         std::process::Command::new("cmd")
@@ -3496,6 +3578,7 @@ pub fn open_received_file(file_path: String) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
+        let _ = window;
         std::process::Command::new("open")
             .arg(&clean_abs)
             .spawn()
@@ -3510,6 +3593,7 @@ pub fn open_received_file(file_path: String) -> Result<(), String> {
         not(target_os = "ios")
     ))]
     {
+        let _ = window;
         std::process::Command::new("xdg-open")
             .arg(&clean_abs)
             .spawn()
@@ -3517,23 +3601,77 @@ pub fn open_received_file(file_path: String) -> Result<(), String> {
         Ok(())
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "ios")]
     {
-        let _ = clean_abs;
-        Err("请在系统「文件 (Files)」App -> CineeCatch 目录中打开".to_string())
+        // Present native iOS UIActivityViewController ("Open With" / QuickLook / App Chooser) on main thread! (Item #6)
+        use objc2::runtime::{AnyObject, Bool};
+        use objc2::{class, msg_send};
+        use std::ffi::CString;
+
+        let path_owned = clean_abs;
+        window
+            .run_on_main_thread(move || unsafe {
+                let Ok(cstr) = CString::new(path_owned) else { return };
+                let ns_path: *mut AnyObject =
+                    msg_send![class!(NSString), stringWithUTF8String: cstr.as_ptr()];
+                let ns_url: *mut AnyObject =
+                    msg_send![class!(NSURL), fileURLWithPath: ns_path];
+                if ns_url.is_null() {
+                    return;
+                }
+                let items: *mut AnyObject =
+                    msg_send![class!(NSArray), arrayWithObject: ns_url];
+                let vc_alloc: *mut AnyObject =
+                    msg_send![class!(UIActivityViewController), alloc];
+                let activity_vc: *mut AnyObject = msg_send![
+                    vc_alloc,
+                    initWithActivityItems: items,
+                    applicationActivities: std::ptr::null_mut::<AnyObject>()
+                ];
+                if activity_vc.is_null() {
+                    return;
+                }
+                let app: *mut AnyObject =
+                    msg_send![class!(UIApplication), sharedApplication];
+                let key_win: *mut AnyObject = msg_send![app, keyWindow];
+                let root_vc: *mut AnyObject = if !key_win.is_null() {
+                    msg_send![key_win, rootViewController]
+                } else {
+                    std::ptr::null_mut()
+                };
+                if !root_vc.is_null() {
+                    let _: () = msg_send![
+                        root_vc,
+                        presentViewController: activity_vc,
+                        animated: Bool::YES,
+                        completion: std::ptr::null_mut::<AnyObject>()
+                    ];
+                }
+            })
+            .map_err(|e| format!("无法打开 iOS 应用选择器: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let _ = (window, clean_abs);
+        Err("请在系统文件管理器 -> CineeCatch 目录中打开".to_string())
     }
 }
 
 #[tauri::command]
-pub fn open_multiple_files(file_paths: Vec<String>) -> Result<(), String> {
+pub fn open_multiple_files(
+    window: tauri::WebviewWindow,
+    file_paths: Vec<String>,
+) -> Result<(), String> {
     for fp in file_paths {
-        let _ = open_received_file(fp);
+        let _ = open_received_file(window.clone(), fp);
     }
     Ok(())
 }
 
 #[tauri::command]
-pub fn open_file_folder(file_path: String) -> Result<(), String> {
+pub fn open_file_folder(window: tauri::WebviewWindow, file_path: String) -> Result<(), String> {
     let path = PathBuf::from(&file_path);
     if !path.exists() {
         if let Some(parent) = path.parent() {
@@ -3541,6 +3679,7 @@ pub fn open_file_folder(file_path: String) -> Result<(), String> {
                 let clean_dir = clean_display_path(parent);
                 #[cfg(target_os = "windows")]
                 {
+                    let _ = window;
                     std::process::Command::new("explorer.exe")
                         .arg(&clean_dir)
                         .spawn()
@@ -3549,6 +3688,7 @@ pub fn open_file_folder(file_path: String) -> Result<(), String> {
                 }
                 #[cfg(target_os = "macos")]
                 {
+                    let _ = window;
                     std::process::Command::new("open")
                         .arg(&clean_dir)
                         .spawn()
@@ -3562,11 +3702,16 @@ pub fn open_file_folder(file_path: String) -> Result<(), String> {
                     not(target_os = "ios")
                 ))]
                 {
+                    let _ = window;
                     std::process::Command::new("xdg-open")
                         .arg(&clean_dir)
                         .spawn()
                         .map_err(|e| format!("打开目录失败: {}", e))?;
                     return Ok(());
+                }
+                #[cfg(target_os = "ios")]
+                {
+                    return open_ios_files_app_folder(&window, &clean_dir);
                 }
             }
         }
@@ -3577,6 +3722,7 @@ pub fn open_file_folder(file_path: String) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
+        let _ = window;
         use std::os::windows::process::CommandExt;
         if path.is_dir() {
             std::process::Command::new("explorer.exe")
@@ -3594,6 +3740,7 @@ pub fn open_file_folder(file_path: String) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
+        let _ = window;
         if path.is_dir() {
             std::process::Command::new("open")
                 .arg(&clean_abs)
@@ -3615,6 +3762,7 @@ pub fn open_file_folder(file_path: String) -> Result<(), String> {
         not(target_os = "ios")
     ))]
     {
+        let _ = window;
         let dir = if path.is_dir() {
             path.as_path()
         } else {
@@ -3627,15 +3775,70 @@ pub fn open_file_folder(file_path: String) -> Result<(), String> {
         Ok(())
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "ios")]
     {
-        let _ = clean_abs;
-        Err("请在系统「文件 (Files)」App -> CineeCatch 目录中浏览".to_string())
+        let dir_path = if path.is_dir() {
+            clean_abs
+        } else {
+            path.parent()
+                .map(clean_display_path)
+                .unwrap_or(clean_abs)
+        };
+        open_ios_files_app_folder(&window, &dir_path)
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let _ = (window, clean_abs);
+        Err("请在系统文件管理器 -> CineeCatch 目录中浏览".to_string())
     }
 }
 
+#[cfg(target_os = "ios")]
+fn open_ios_files_app_folder(
+    window: &tauri::WebviewWindow,
+    dir_path: &str,
+) -> Result<(), String> {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use std::ffi::CString;
+
+    // `shareddocuments://<path>` launches Apple's native Files App directly at the folder! (Item #6)
+    let encoded_segments: Vec<String> = dir_path
+        .split('/')
+        .map(|seg| urlencoding::encode(seg).into_owned())
+        .collect();
+    let files_url = format!("shareddocuments://{}", encoded_segments.join("/"));
+
+    window
+        .run_on_main_thread(move || unsafe {
+            let Ok(cstr) = CString::new(files_url) else { return };
+            let ns_str: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: cstr.as_ptr()];
+            let ns_url: *mut AnyObject =
+                msg_send![class!(NSURL), URLWithString: ns_str];
+            if ns_url.is_null() {
+                return;
+            }
+            let app: *mut AnyObject =
+                msg_send![class!(UIApplication), sharedApplication];
+            let empty_opts: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+            let _: () = msg_send![
+                app,
+                openURL: ns_url,
+                options: empty_opts,
+                completionHandler: std::ptr::null_mut::<AnyObject>()
+            ];
+        })
+        .map_err(|e| format!("无法拉起 iOS 文件 App: {}", e))?;
+    Ok(())
+}
+
 #[tauri::command]
-pub fn open_multiple_folders(file_paths: Vec<String>) -> Result<(), String> {
+pub fn open_multiple_folders(
+    window: tauri::WebviewWindow,
+    file_paths: Vec<String>,
+) -> Result<(), String> {
     let mut opened_dirs = HashSet::new();
     for fp in file_paths {
         let p = PathBuf::from(&fp);
@@ -3644,7 +3847,7 @@ pub fn open_multiple_folders(file_paths: Vec<String>) -> Result<(), String> {
             .map(|d| d.to_string_lossy().to_string())
             .unwrap_or_else(|| fp.clone());
         if opened_dirs.insert(dir_key) {
-            let _ = open_file_folder(fp);
+            let _ = open_file_folder(window.clone(), fp);
         }
     }
     Ok(())

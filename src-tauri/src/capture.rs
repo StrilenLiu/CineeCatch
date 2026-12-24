@@ -591,7 +591,43 @@ pub fn read_image_clipboard_internal(app: &AppHandle) -> Result<String, String> 
         encode_rgba_to_png_data_url(&rgba)
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "ios")]
+    {
+        use tauri_plugin_clipboard_manager::ClipboardExt;
+        if let Ok(img) = app.clipboard().read_image() {
+            if let Some(rgba) = RgbaImage::from_raw(img.width(), img.height(), img.rgba().to_vec()) {
+                if let Ok(url) = encode_rgba_to_png_data_url(&rgba) {
+                    return Ok(url);
+                }
+            }
+        }
+        // Native UIKit fallback: directly reads UIPasteboard.generalPasteboard.image (works for iOS Shortcuts screenshots!)
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send};
+        extern "C" {
+            fn UIImagePNGRepresentation(image: *mut AnyObject) -> *mut AnyObject;
+        }
+        unsafe {
+            let pb: *mut AnyObject = msg_send![class!(UIPasteboard), generalPasteboard];
+            if !pb.is_null() {
+                let ui_img: *mut AnyObject = msg_send![pb, image];
+                if !ui_img.is_null() {
+                    let ns_data = UIImagePNGRepresentation(ui_img);
+                    if !ns_data.is_null() {
+                        let len: usize = msg_send![ns_data, length];
+                        let ptr: *const u8 = msg_send![ns_data, bytes];
+                        if len > 0 && !ptr.is_null() {
+                            let bytes = std::slice::from_raw_parts(ptr, len);
+                            return Ok(format!("data:image/png;base64,{}", BASE64.encode(bytes)));
+                        }
+                    }
+                }
+            }
+        }
+        Err("当前剪贴板中没有图像内容".to_string())
+    }
+
+    #[cfg(target_os = "android")]
     {
         use tauri_plugin_clipboard_manager::ClipboardExt;
         let img = app

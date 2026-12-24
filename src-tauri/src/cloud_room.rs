@@ -2515,6 +2515,13 @@ async fn handle_decrypted_envelope(
                     return;
                 }
             }
+            if !state.p2p_state.is_sender_allowed(&sender_id, &sender_name) {
+                log_warn(
+                    "privacy",
+                    format!("Rejected clipboard text from unchecked peer '{}'", sender_name),
+                );
+                return;
+            }
             let html_opt = html.filter(|h| !h.trim().is_empty());
             let is_html = html_opt.is_some();
             let size_bytes =
@@ -2590,6 +2597,13 @@ async fn handle_decrypted_envelope(
                 if tid != &my_id {
                     return;
                 }
+            }
+            if !state.p2p_state.is_sender_allowed(&sender_id, &sender_name) {
+                log_warn(
+                    "privacy",
+                    format!("Rejected chunked file '{}' from unchecked peer '{}'", file_name, sender_name),
+                );
+                return;
             }
             // Load any previously cached pieces from disk for true BitTorrent/eMule breakpoint resume!
             let existing_chunks = if let Some(existing) = assemblies.get(&transfer_id) {
@@ -2829,6 +2843,25 @@ async fn handle_decrypted_envelope(
                 if tid != &my_id {
                     return;
                 }
+            }
+            if !state.p2p_state.is_sender_allowed(&sender_id, &sender_name) {
+                log_warn(
+                    "privacy",
+                    format!("Rejected relay file '{}' from unchecked peer '{}'", file_name, sender_name),
+                );
+                let reject_env = RoomEnvelope::RelayProgress {
+                    transfer_id,
+                    target_sender_id: sender_id,
+                    received_bytes: 0,
+                    total_bytes,
+                    done: false,
+                    error: Some("对方未勾选本设备，已拒绝接收".to_string()),
+                    notice: None,
+                };
+                if let Ok(pkt) = encrypt_envelope(cipher_key, &reject_env) {
+                    let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
+                }
+                return;
             }
             // Deduplicate only IN-FLIGHT downloads (NEVER poison cancelled_ids so retries ALWAYS work!)
             {
@@ -3185,6 +3218,11 @@ async fn handle_decrypted_envelope(
 #[tauri::command]
 pub fn cloud_get_status(cloud: tauri::State<'_, Arc<CloudRoomState>>) -> CloudRoomStatus {
     cloud.get_status()
+}
+
+#[tauri::command]
+pub fn cloud_ping_presence(cloud: tauri::State<'_, Arc<CloudRoomState>>) {
+    cloud.broadcast_presence_now();
 }
 
 #[tauri::command]

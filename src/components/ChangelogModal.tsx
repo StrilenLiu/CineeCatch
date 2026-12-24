@@ -35,7 +35,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.21.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.22.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>铁律级双向互勾隐私安全保护（发送端 + 接收端双重强制拦截）</strong>：彻底移除未勾选设备时的全房间广播兜底；发送端严格仅向双向互勾设备发送（含拖拽至设备框）；接收端在局域网 HTTP 与跨网加密通道均新增 <code>is_sender_allowed</code> 服务端拦截，未勾选设备绝不接收任何文件或剪贴板数据。
+                  </li>
+                  <li>
+                    <strong>找回区域截图选框 & 数学级零接缝彩色流动虚线</strong>：修复 <code>.overlay-canvas</code> 定位层级被底图遮挡导致区域截图画框不可见的问题；待推送文件缓存框通过 <code>ResizeObserver</code> 按精确周长等分虚线周期，彻底消除左上角虚线循环接缝。
+                  </li>
+                  <li>
+                    <strong>正宗原生系统通知（Windows 持久化自身图标 + macOS 原生通知中心）</strong>：Windows 改用持久化 Win32 <code>Shell_NotifyIconW</code>（<code>NIIF_USER</code> + 自身 exe 图标），彻底告别 PowerShell 风格；macOS 改用原生 <code>NSUserNotificationCenter</code> 显示应用自身图标。
+                  </li>
+                  <li>
+                    <strong>iOS 原生文件打开、文件 App 目录直达、后台保活与快捷指令增强</strong>：手机端点击「打开」拉起原生 <code>UIActivityViewController</code> 应用选择器/预览，「打开目录」通过 <code>shareddocuments://</code> 直接拉起系统「文件 App」进入对应目录；切后台自动申请 iOS <code>beginBackgroundTask</code> 延长传输保活，回前台秒级重连与提取 <code>cineecatch://</code> 快捷指令动作并接入原生 <code>UIPasteboard.generalPasteboard.image</code> 读取。
+                  </li>
+                  <li>
+                    <strong>手机端全区域长按等效右键</strong>：补齐目标保存目录标签的长按菜单支持，确保全应用所有桌面可右键区域在手机端均支持长按弹出完整菜单。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.21.0</h4>
                 <ul>
                   <li>
                     <strong>杜绝批量丢文件假成功、大文件真断点续传与进度条精准同步</strong>：接收端严格在文件写入磁盘并 SHA-256 校验通过后才发送 <code>complete: true</code> 确认；跨网中继新增发送端 30 分钟 URL 缓存与接收端磁盘 <code>.relay_part</code> 持久化 + 14 秒防卡顿看门狗，点击重试直接从断点续传不再回 0%；接收端「停止」与「刷新重连」按钮即刻生效，且局域网直连后台预探测升级为 1.2s 并发探测。
@@ -413,7 +434,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.21.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.22.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Ironclad Mutual-Check Privacy Guard (Sender + Receiver Double Enforcement)</strong>: Removed all unguarded room-wide broadcast fallbacks; enforced mutual check on both sender UI (including drag-to-peer) and receiver backend (LAN HTTP 403 + Cloud E2EE rejection) so unchecked devices never receive files or clipboard data.
+                  </li>
+                  <li>
+                    <strong>Restored Region Capture Box & Mathematically Seamless Dashed Border</strong>: Fixed <code>.overlay-canvas</code> fixed positioning above the GPU-cached screenshot layer; quantized staged-files SVG dash period via <code>ResizeObserver</code> to exact perimeter multiples, eliminating the top-left seam completely.
+                  </li>
+                  <li>
+                    <strong>Authentic Native OS Notifications</strong>: Upgraded Windows to persistent <code>Shell_NotifyIconW</code> with <code>NIIF_USER</code> + CineeCatch&apos;s own exe icon (zero PowerShell) and macOS to native <code>NSUserNotificationCenter</code>.
+                  </li>
+                  <li>
+                    <strong>iOS Native Open-With, Apple Files App Folder Launch, Background Keep-Alive & Shortcuts</strong>: Implemented native <code>UIActivityViewController</code> for Open File and <code>shareddocuments://</code> for Open Folder in Apple Files App; added iOS <code>beginBackgroundTask</code> on backgrounding + instant foreground presence ping + native <code>UIPasteboard</code> UIKit image reading for <code>cineecatch://</code> Shortcuts.
+                  </li>
+                  <li>
+                    <strong>Complete Mobile Long-Press Parity</strong>: Added mobile long-press menu to Target Directory Tags so every right-clickable area across the app works seamlessly on touch devices.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.21.0</h4>
                 <ul>
                   <li>
                     <strong>Zero Dropped-File False Positives, True Disk Resume & Locked-Step Progress</strong>: Receiver now emits <code>complete: true</code> ONLY after atomic disk rename & SHA-256 verification; added 30-min sender relay URL cache + receiver disk <code>.relay_part</code> Range resume + 14s stall watchdog so retries continue from exact breakpoint; wired receiver-side Stop & Reconnect buttons and proactive 1.2s LAN probing.

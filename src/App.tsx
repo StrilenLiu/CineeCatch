@@ -19,9 +19,11 @@ import type {
   ThemeMode,
 } from "./types";
 import {
+  cloudPingPresence,
   DEFAULT_APP_SETTINGS,
   getAppSettings,
   getPlatformInfo,
+  iosBeginBackgroundKeepalive,
   makeId,
   p2pSyncClipboardOnce,
   readImageFromClipboard,
@@ -123,18 +125,21 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.21.0"
+  // Keep OS window title strictly "CineeCatch v0.22.0"
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.21.0";
+      document.title = "CineeCatch v0.22.0";
     }
   }, [isCaptureOverlay, lang]);
 
-  // iOS Foreground: one-shot clipboard sync + ALWAYS drain Documents/Inbox shared files (WeChat Open-With #12!)
+  // iOS Foreground/Background Lifecycle:
+  // - Entering background: request extended iOS background task time so active transfers stay alive (#7)
+  // - Returning to foreground: drain Documents/Inbox shared files, drain cineecatch:// shortcut actions (#1),
+  //   ping encrypted room presence immediately (#7), and one-shot clipboard sync!
   useEffect(() => {
     if (isCaptureOverlay || platform.os !== "ios") return;
     let lastSyncTs = 0;
-    const drainInbox = () => {
+    const drainInboxAndShortcuts = () => {
       takePendingSharedFiles()
         .then((files) => {
           if (files && files.length > 0) {
@@ -143,20 +148,34 @@ export const App: React.FC = () => {
           }
         })
         .catch(() => {});
+      takePendingShortcutAction()
+        .then((act) => {
+          if (act) {
+            const mode: "clip" | "full" = act === "full" ? "full" : "clip";
+            setActiveTab("capture");
+            setShortcutCaptureReq({ mode, seq: Date.now() });
+          }
+        })
+        .catch(() => {});
     };
     const onVisible = () => {
+      if (document.visibilityState === "hidden") {
+        iosBeginBackgroundKeepalive().catch(() => {});
+        return;
+      }
       if (document.visibilityState !== "visible") return;
-      drainInbox();
+      drainInboxAndShortcuts();
+      cloudPingPresence().catch(() => {});
       const now = Date.now();
       if (now - lastSyncTs < 2200) return;
       lastSyncTs = now;
       p2pSyncClipboardOnce().catch(() => {});
     };
     document.addEventListener("visibilitychange", onVisible);
-    window.addEventListener("focus", drainInbox);
+    window.addEventListener("focus", drainInboxAndShortcuts);
     return () => {
       document.removeEventListener("visibilitychange", onVisible);
-      window.removeEventListener("focus", drainInbox);
+      window.removeEventListener("focus", drainInboxAndShortcuts);
     };
   }, [isCaptureOverlay, platform.os]);
 

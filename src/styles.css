@@ -4275,7 +4275,11 @@ select.mini-select:focus {
 }
 
 .overlay-canvas {
-  z-index: 1;
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  z-index: 1 !important;
   background: transparent !important;
 }
 
@@ -4314,18 +4318,18 @@ select.mini-select:focus {
   justify-content: center !important;
 }
 
-/* Item #2: Crisp small dashes (strokeDasharray="5 4" -> period 9px) with exact 2x loop (-18px) for ZERO jump! */
+/* Item #2: Mathematically exact perimeter-quantized dash period (--dash-step) -> ZERO top-left seam! */
 @keyframes dashMarchSmallCrisp {
   from {
     stroke-dashoffset: 0;
   }
   to {
-    stroke-dashoffset: -18;
+    stroke-dashoffset: var(--dash-step, -9px);
   }
 }
 
 .flowing-dash-rect {
-  animation: dashMarchSmallCrisp 2.4s linear infinite !important;
+  animation: dashMarchSmallCrisp 1.2s linear infinite !important;
 }
 
 /* Item #15: Custom-painted range slider to eliminate macOS WKWebView vertical ghosting artifacts */

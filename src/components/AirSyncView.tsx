@@ -464,6 +464,31 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     mode: "open" | "folder";
     paths: string[];
   } | null>(null);
+  const stagedBoxRef = useRef<HTMLDivElement | null>(null);
+  const [stagedDash, setStagedDash] = useState({ dash: 5, gap: 4, step: 9 });
+
+  useEffect(() => {
+    const el = stagedBoxRef.current;
+    if (!el || pendingSharedQueue.length === 0) return;
+    const recalc = () => {
+      const rect = el.getBoundingClientRect();
+      const r = 10;
+      const w = Math.max(20, rect.width - 1);
+      const h = Math.max(20, rect.height - 1);
+      const perimeter = 2 * (w + h - 4 * r) + 2 * Math.PI * r;
+      const count = Math.max(8, Math.round(perimeter / 9));
+      const period = perimeter / count;
+      setStagedDash({
+        dash: period * 0.56,
+        gap: period * 0.44,
+        step: period,
+      });
+    };
+    recalc();
+    const ro = new ResizeObserver(recalc);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [pendingSharedQueue.length]);
 
   const longPressTimerRef = useRef<number | null>(null);
   const histMenuRef = useRef<HTMLDivElement | null>(null);
@@ -944,12 +969,27 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   // Unified Force-Push Clipboard Content
   const handleForcePushClipboard = async () => {
+    const mutualLan = peers
+      .filter((p) => selectedLanIds.includes(p.device_id) && p.peer_checked_me !== false)
+      .map((p) => p.device_id);
+    const mutualCloud = cloudStatus.peers
+      .filter((cp) => selectedCloudIds.includes(cp.device_id) && cp.peer_checked_me !== false)
+      .map((cp) => cp.device_id);
+    if (mutualLan.length === 0 && mutualCloud.length === 0) {
+      onToast(
+        lang === "zh"
+          ? "需双方互相勾选设备后才能推送（隐私安全保护）"
+          : "Both devices must check each other before pushing",
+        "info"
+      );
+      return;
+    }
     setSending(true);
     setRetryJob(null);
     try {
       const nextLive = await pushCurrentClipboardAll({
-        targetLanIds: selectedLanIds,
-        targetCloudIds: selectedCloudIds,
+        targetLanIds: mutualLan,
+        targetCloudIds: mutualCloud,
         pinCode: peerPinInput || undefined,
       });
       setLiveClip(nextLive);
@@ -977,11 +1017,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         return;
       }
 
-      const lanTargets = peers.filter((p) =>
-        selectedLanIds.includes(p.device_id)
+      const lanTargets = peers.filter(
+        (p) => selectedLanIds.includes(p.device_id) && p.peer_checked_me !== false
       );
-      const cloudTargets = cloudStatus.peers.filter((cp) =>
-        selectedCloudIds.includes(cp.device_id)
+      const cloudTargets = cloudStatus.peers.filter(
+        (cp) =>
+          selectedCloudIds.includes(cp.device_id) && cp.peer_checked_me !== false
       );
 
       let sentCount = 0;
@@ -998,34 +1039,23 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         sentCount++;
       }
 
-      if (cloudStatus.connected) {
-        if (cloudTargets.length > 0) {
-          for (const cp of cloudTargets) {
-            await cloudSendClipboard({
-              kind: "text",
-              text,
-              targetId: cp.device_id,
-              targetLabel: cp.device_name,
-            });
-            sentCount++;
-          }
-        } else if (lanTargets.length === 0) {
+      if (cloudStatus.connected && cloudTargets.length > 0) {
+        for (const cp of cloudTargets) {
           await cloudSendClipboard({
             kind: "text",
             text,
-            targetId: null,
-            targetLabel: lang === "zh" ? "口令房间设备" : "Room Peers",
+            targetId: cp.device_id,
+            targetLabel: cp.device_name,
           });
           sentCount++;
         }
       }
 
       if (sentCount === 0) {
-        await p2pShareToPortal({ kind: "text", text });
         onToast(
           lang === "zh"
-            ? "请先在「软件设置」连接设备并勾选目标设备"
-            : "Connect & check a peer in Settings first",
+            ? "需双方互相勾选设备后才能发送（隐私安全保护）"
+            : "Both devices must check each other before sending",
           "info"
         );
       } else {
@@ -1049,11 +1079,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     setSending(true);
     setRetryJob(null);
     try {
-      const lanTargets = peers.filter((p) =>
-        selectedLanIds.includes(p.device_id)
+      const lanTargets = peers.filter(
+        (p) => selectedLanIds.includes(p.device_id) && p.peer_checked_me !== false
       );
-      const cloudTargets = cloudStatus.peers.filter((cp) =>
-        selectedCloudIds.includes(cp.device_id)
+      const cloudTargets = cloudStatus.peers.filter(
+        (cp) =>
+          selectedCloudIds.includes(cp.device_id) && cp.peer_checked_me !== false
       );
 
       let sentCount = 0;
@@ -1070,34 +1101,23 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         sentCount++;
       }
 
-      if (cloudStatus.connected) {
-        if (cloudTargets.length > 0) {
-          for (const cp of cloudTargets) {
-            await cloudSendClipboard({
-              kind: "image",
-              imageBase64: img,
-              targetId: cp.device_id,
-              targetLabel: cp.device_name,
-            });
-            sentCount++;
-          }
-        } else if (lanTargets.length === 0) {
+      if (cloudStatus.connected && cloudTargets.length > 0) {
+        for (const cp of cloudTargets) {
           await cloudSendClipboard({
             kind: "image",
             imageBase64: img,
-            targetId: null,
-            targetLabel: lang === "zh" ? "口令房间设备" : "Room Peers",
+            targetId: cp.device_id,
+            targetLabel: cp.device_name,
           });
           sentCount++;
         }
       }
 
       if (sentCount === 0) {
-        await p2pShareToPortal({ kind: "image", imageBase64: img });
         onToast(
           lang === "zh"
-            ? "请先在「软件设置」连接设备并勾选目标设备"
-            : "Connect & check a peer first",
+            ? "需双方互相勾选设备后才能发送（隐私安全保护）"
+            : "Both devices must check each other before sending",
           "info"
         );
       } else {
@@ -1129,21 +1149,37 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     const selCloud = selectedCloudRef.current;
 
     const lanTargets = directTarget
-      ? directTarget.kind === "lan"
+      ? directTarget.kind === "lan" &&
+        selLan.includes(directTarget.peer.device_id) &&
+        directTarget.peer.peer_checked_me !== false
         ? [directTarget.peer]
         : []
-      : currentPeers.filter((p) => selLan.includes(p.device_id));
+      : currentPeers.filter(
+          (p) => selLan.includes(p.device_id) && p.peer_checked_me !== false
+        );
 
     const cloudTargets = directTarget
       ? directTarget.kind === "cloud"
-        ? [
-            {
-              device_id: directTarget.deviceId,
-              device_name: directTarget.deviceName,
-            },
-          ]
+        ? currentCloud.peers.filter(
+            (cp) =>
+              cp.device_id === directTarget.deviceId &&
+              selCloud.includes(cp.device_id) &&
+              cp.peer_checked_me !== false
+          )
         : []
-      : currentCloud.peers.filter((cp) => selCloud.includes(cp.device_id));
+      : currentCloud.peers.filter(
+          (cp) => selCloud.includes(cp.device_id) && cp.peer_checked_me !== false
+        );
+
+    if (lanTargets.length === 0 && cloudTargets.length === 0) {
+      onToast(
+        lang === "zh"
+          ? "需双方互相勾选设备后才能传输文件（隐私安全保护）"
+          : "Both devices must check each other before transferring files",
+        "info"
+      );
+      return;
+    }
 
     // Shared batchId merges all files in this send into ONE TransferRecord (Item #8)
     const batchId =
@@ -1245,15 +1281,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 });
                 sentAny = true;
               }
-            } else if (lanTargets.length === 0 && !directTarget) {
-              await cloudSendFile({
-                filePath,
-                targetId: null,
-                targetLabel: lang === "zh" ? "口令房间设备" : "Room Peers",
-                batchId,
-                targetDir: targetDirToUse,
-              });
-              sentAny = true;
             }
           }
         };
@@ -1653,6 +1680,24 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   dir,
                 });
               }}
+              onTouchStart={(e) => {
+                const touch = e.touches[0];
+                if (!touch) return;
+                clearLongPress();
+                const cx = touch.clientX;
+                const cy = touch.clientY;
+                longPressTimerRef.current = window.setTimeout(() => {
+                  handleSelectTargetDir(dir);
+                  setDirTagCtxMenu({
+                    x: Math.max(8, Math.min(cx, window.innerWidth - 150)),
+                    y: Math.max(8, Math.min(cy, window.innerHeight - 96)),
+                    dir,
+                  });
+                }, 450);
+              }}
+              onTouchEnd={clearLongPress}
+              onTouchMove={clearLongPress}
+              onTouchCancel={clearLongPress}
             >
               <span className="dir-tag-text">{dir}</span>
               <span
@@ -2202,9 +2247,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           )}
         </div>
 
-        {/* Temporary Staged Files Cache Box with TRUE Multi-Color Flowing Dashed SVG Border (Item #9) */}
+        {/* Temporary Staged Files Cache Box with Mathematically Exact ZERO-Seam Dashed SVG Border (Item #2) */}
         {pendingSharedQueue.length > 0 && (
-          <div className="staged-files-cache-box flowing-dashed-border">
+          <div
+            ref={stagedBoxRef}
+            className="staged-files-cache-box flowing-dashed-border"
+          >
             <svg
               className="flowing-dash-svg"
               aria-hidden="true"
@@ -2231,7 +2279,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 fill="none"
                 stroke="url(#ccDashGrad)"
                 strokeWidth="1"
-                strokeDasharray="5 4"
+                strokeDasharray={`${stagedDash.dash.toFixed(3)} ${stagedDash.gap.toFixed(3)}`}
+                style={
+                  {
+                    "--dash-step": `-${stagedDash.step.toFixed(3)}px`,
+                  } as React.CSSProperties
+                }
                 className="flowing-dash-rect"
               />
             </svg>

@@ -1,6 +1,6 @@
 [package]
 name = "cineecatch"
-version = "0.21.0"
+version = "0.22.0"
 license = "GPL-3.0-only"
 description = "CineeCatch — Cross-platform Screen Capture, Whiteboard, OCR & Real-Time Encrypted Shared Clipboard"
 authors = ["StrilenLiu"]
@@ -59,7 +59,7 @@ arboard = "3.4"
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 xcap = "0.9"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 objc2 = "0.6"
 
 [target.'cfg(target_os = "windows")'.dependencies]

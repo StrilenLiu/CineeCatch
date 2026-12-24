@@ -793,6 +793,24 @@ export async function takePendingShortcutAction(): Promise<string | null> {
   }
 }
 
+export async function iosBeginBackgroundKeepalive(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke<void>("ios_begin_background_keepalive");
+  } catch {
+    // ignore on non-iOS
+  }
+}
+
+export async function cloudPingPresence(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke<void>("cloud_ping_presence");
+  } catch {
+    // ignore
+  }
+}
+
 export async function subscribeTauriEvent<T>(
   eventName: string,
   handler: (payload: T) => void

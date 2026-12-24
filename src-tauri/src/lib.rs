@@ -27,6 +27,35 @@ pub mod intake {
     /// Drain pending shared files AND actively scan iOS `Documents/Inbox/` where WeChat / iOS Share
     /// places "Open With CineeCatch" files (guaranteed pickup even if `RunEvent::Opened` was missed!).
     #[tauri::command]
+    pub fn ios_begin_background_keepalive(window: tauri::WebviewWindow) {
+        #[cfg(target_os = "ios")]
+        {
+            use objc2::runtime::AnyObject;
+            use objc2::{class, msg_send};
+            use std::ffi::CString;
+
+            let _ = window.run_on_main_thread(|| unsafe {
+                let app: *mut AnyObject =
+                    msg_send![class!(UIApplication), sharedApplication];
+                if app.is_null() {
+                    return;
+                }
+                if let Ok(cname) = CString::new("CineeCatchAirSyncKeepAlive") {
+                    let ns_name: *mut AnyObject =
+                        msg_send![class!(NSString), stringWithUTF8String: cname.as_ptr()];
+                    let _task_id: usize = msg_send![
+                        app,
+                        beginBackgroundTaskWithName: ns_name,
+                        expirationHandler: std::ptr::null_mut::<AnyObject>()
+                    ];
+                }
+            });
+        }
+        #[cfg(not(target_os = "ios"))]
+        let _ = window;
+    }
+
+    #[tauri::command]
     pub fn take_pending_shortcut_action(
         state: tauri::State<'_, Arc<super::PendingShortcutAction>>,
     ) -> Option<String> {
@@ -164,6 +193,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             intake::take_pending_shared_files,
             intake::take_pending_shortcut_action,
+            intake::ios_begin_background_keepalive,
             capture::get_platform_info,
             capture::list_monitors,
             capture::capture_fullscreen,
@@ -207,6 +237,7 @@ pub fn run() {
             p2p::copy_files_to_directory,
             p2p::start_native_file_drag,
             cloud_room::cloud_get_status,
+            cloud_room::cloud_ping_presence,
             cloud_room::cloud_join_room,
             cloud_room::cloud_leave_room,
             cloud_room::cloud_send_clipboard,
