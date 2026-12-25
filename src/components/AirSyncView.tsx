@@ -52,6 +52,7 @@ import {
   copyImageToClipboard,
   copyTextToClipboard,
   expandPathsRecursive,
+  expandPathsWithRel,
   isTauriRuntime,
   openFileFolder,
   openMultipleFiles,
@@ -68,6 +69,7 @@ import {
   pauseActiveTransfer,
   pickDirectoryDialog,
   pickFilesForTransfer,
+  pickFoldersForTransfer,
   pickPhotosNative,
   pushCurrentClipboardAll,
   resumeActiveTransfer,
@@ -133,46 +135,56 @@ function baseName(p: string): string {
   return p.split(/[\\/]/).pop() || p;
 }
 
-function hitTestDropElement(x: number, y: number, _os: string): Element | null {
+function hitTestDropElement(
+  x: number,
+  y: number,
+  os: string,
+  domFallback?: { x: number; y: number } | null
+): Element | null {
   const dpr = window.devicePixelRatio || 1;
-  // Tauri v2 onDragDropEvent delivers PhysicalPosition(x, y) on Windows, macOS Retina, and Linux!
-  // Always test logical CSS coordinates (x / dpr, y / dpr) FIRST so macOS Retina (dpr=2) hits the exact peer card! (Item #11)
-  const candidates: Array<[number, number]> =
-    dpr > 1.01
-      ? [
-          [x / dpr, y / dpr],
-          [x, y],
-        ]
-      : [[x, y]];
+  // Verified directly from wry-0.57.4 source:
+  // - macOS (wkwebview/drag_drop.rs) & Linux (webkitgtk): ALWAYS delivers pure logical CSS (x, y) — NEVER divide by dpr!
+  // - Windows (webview2/drag_drop.rs): ALWAYS delivers physical pixels -> divide by dpr!
+  // On macOS, if WebKit's native DOM dragover clientX/clientY is fresh, prefer it for 100% pixel-exact hit-testing! (Item #12)
+  const cx =
+    domFallback
+      ? domFallback.x
+      : os === "macos" || os === "linux"
+      ? x
+      : x / dpr;
+  const cy =
+    domFallback
+      ? domFallback.y
+      : os === "macos" || os === "linux"
+      ? y
+      : y / dpr;
 
+  if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) {
+    return null;
+  }
+
+  // 1. Exact peer card bounding-box hit test (prioritized so cards are never shadowed by container zones)
   const peerCards = Array.from(document.querySelectorAll("[data-drop-peer-id]"));
+  for (const card of peerCards) {
+    const r = card.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    if (cx >= r.left - 4 && cx <= r.right + 4 && cy >= r.top - 4 && cy <= r.bottom + 4) {
+      return card;
+    }
+  }
+  // 2. DOM elementFromPoint fallback
+  const el = document.elementFromPoint(cx, cy);
+  if (el) {
+    const hit = el.closest("[data-drop-peer-id], [data-drop-zone]");
+    if (hit) return hit;
+  }
+  // 3. Other drop zones bounding-box test
   const otherZones = Array.from(document.querySelectorAll("[data-drop-zone]"));
-
-  for (const [cx, cy] of candidates) {
-    if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) {
-      continue;
-    }
-    // 1. Prioritize exact peer card bounding box hit test (generous 8px pad) so peer cards are NEVER shadowed by container zones!
-    for (const card of peerCards) {
-      const r = card.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) continue;
-      if (cx >= r.left - 8 && cx <= r.right + 8 && cy >= r.top - 8 && cy <= r.bottom + 8) {
-        return card;
-      }
-    }
-    // 2. Fallback to DOM elementFromPoint
-    const el = document.elementFromPoint(cx, cy);
-    if (el) {
-      const hit = el.closest("[data-drop-peer-id], [data-drop-zone]");
-      if (hit) return hit;
-    }
-    // 3. Fallback to other drop zones bounding boxes
-    for (const z of otherZones) {
-      const r = z.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) continue;
-      if (cx >= r.left - 6 && cx <= r.right + 6 && cy >= r.top - 6 && cy <= r.bottom + 6) {
-        return z;
-      }
+  for (const z of otherZones) {
+    const r = z.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    if (cx >= r.left - 4 && cx <= r.right + 4 && cy >= r.top - 4 && cy <= r.bottom + 4) {
+      return z;
     }
   }
   return null;
@@ -308,6 +320,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const t = getText(lang);
 
   const [peers, setPeers] = useState<PeerDevice[]>([]);
+  const [pickMenuOpen, setPickMenuOpen] = useState(false);
+  const relPathMapRef = useRef<Map<string, string>>(new Map());
+  const peerGridRef = useRef<HTMLDivElement | null>(null);
+  const [peerGridLayout, setPeerGridLayout] = useState<{
+    cols: number;
+    cardWidth: number | null;
+  }>({ cols: 3, cardWidth: null });
+  const lastDomDragRef = useRef<{ x: number; y: number; ts: number } | null>(null);
   const [history, setHistory] = useState<TransferRecord[]>([]);
   const [liveClip, setLiveClip] = useState<LiveClipboardState>({
     kind: "empty",
@@ -662,11 +682,25 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Desktop Zone-Aware Drag-and-Drop (Item #4)
+  // Desktop Zone-Aware Drag-and-Drop (Item #12: macOS native DOM dragover coord assist + exact wry logical coords)
   useEffect(() => {
     if (platform.is_mobile || !isTauriRuntime()) return;
     let unlistenDrag: (() => void) | null = null;
     let disposed = false;
+
+    const onDomDragOver = (e: DragEvent) => {
+      if (typeof e.clientX === "number" && typeof e.clientY === "number" && (e.clientX > 0 || e.clientY > 0)) {
+        lastDomDragRef.current = { x: e.clientX, y: e.clientY, ts: Date.now() };
+      }
+    };
+    window.addEventListener("dragover", onDomDragOver, true);
+    window.addEventListener("dragenter", onDomDragOver, true);
+
+    const getFreshDomCoord = () => {
+      if (platform.os !== "macos") return null;
+      const d = lastDomDragRef.current;
+      return d && Date.now() - d.ts < 280 ? { x: d.x, y: d.y } : null;
+    };
 
     getCurrentWebview()
       .onDragDropEvent(async (event) => {
@@ -674,10 +708,16 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         const payload = event.payload;
         if (payload.type === "leave") {
           setDropHover(null);
+          lastDomDragRef.current = null;
           return;
         }
         if (payload.type === "over" || payload.type === "enter") {
-          const hit = hitTestDropElement(payload.position.x, payload.position.y, platform.os);
+          const hit = hitTestDropElement(
+            payload.position.x,
+            payload.position.y,
+            platform.os,
+            getFreshDomCoord()
+          );
           if (!hit) {
             setDropHover(null);
             return;
@@ -700,7 +740,13 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           const droppedPaths = payload.paths || [];
           if (droppedPaths.length === 0) return;
 
-          const hit = hitTestDropElement(payload.position.x, payload.position.y, platform.os);
+          const hit = hitTestDropElement(
+            payload.position.x,
+            payload.position.y,
+            platform.os,
+            getFreshDomCoord()
+          );
+          lastDomDragRef.current = null;
           const peerId = hit?.getAttribute("data-drop-peer-id");
           const peerKind = hit?.getAttribute("data-drop-peer-kind");
           const zone = hit?.getAttribute("data-drop-zone");
@@ -726,10 +772,16 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             return;
           }
 
-          // Expand any dropped directories into concrete file list
-          let expanded = droppedPaths;
+          // Expand any dropped directories into concrete file list WITH relative paths preserved! (Item #7)
+          let expanded: string[] = droppedPaths;
           try {
-            expanded = await expandPathsRecursive(droppedPaths);
+            const pairs = await expandPathsWithRel(droppedPaths);
+            if (pairs.length > 0) {
+              expanded = pairs.map(([abs, rel]) => {
+                if (rel) relPathMapRef.current.set(abs, rel);
+                return abs;
+              });
+            }
           } catch {
             // fallback to raw paths
           }
@@ -768,10 +820,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
     return () => {
       disposed = true;
+      window.removeEventListener("dragover", onDomDragOver, true);
+      window.removeEventListener("dragenter", onDomDragOver, true);
       unlistenDrag?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [platform.is_mobile, lang]);
+  }, [platform.is_mobile, platform.os, lang]);
 
   // Handle "Open With CineeCatch" incoming shared files from WeChat / Files App (Items #5 & #15)
   // Stages directly into the Temporary Staged Files Cache Box so user sees them immediately & taps "推送文件"!
@@ -1241,6 +1295,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 peerName: peer.device_name,
                 targetId: peer.device_id,
                 filePath,
+                relPath: relPathMapRef.current.get(filePath) || null,
                 pinCode: peerPinInput || undefined,
                 batchId,
                 targetDir: targetDirToUse,
@@ -1274,6 +1329,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               for (const cp of remainingCloud) {
                 await cloudSendFile({
                   filePath,
+                  relPath: relPathMapRef.current.get(filePath) || null,
                   targetId: cp.device_id,
                   targetLabel: cp.device_name,
                   batchId,
@@ -1350,9 +1406,35 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   };
 
   const handleDesktopPickAndSendFiles = async () => {
+    setPickMenuOpen(false);
     const files = await pickFilesForTransfer();
     if (files.length === 0) return;
     stageFilesIntoCache(files);
+  };
+
+  const handleDesktopPickAndSendFolders = async () => {
+    setPickMenuOpen(false);
+    const folders = await pickFoldersForTransfer();
+    if (folders.length === 0) return;
+    const pairs = await expandPathsWithRel(folders);
+    if (pairs.length === 0) {
+      onToast(
+        lang === "zh" ? "所选文件夹内没有可传送的文件" : "No files found in selected folder(s)",
+        "info"
+      );
+      return;
+    }
+    const paths = pairs.map(([abs, rel]) => {
+      if (rel) relPathMapRef.current.set(abs, rel);
+      return abs;
+    });
+    stageFilesIntoCache(paths);
+    onToast(
+      lang === "zh"
+        ? `已载入文件夹内共 ${paths.length} 个文件（保留目录结构）`
+        : `Staged ${paths.length} file(s) with folder structure`,
+      "success"
+    );
   };
 
   const handleMobileFilesChosen = async (
@@ -1467,6 +1549,50 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   const totalOnlineCount = mergedPeers.length;
 
+  // Measure longest peer card width so ALL device cards share strictly equal width & height,
+  // then decide 3 -> 2 -> 1 columns per row based on container width! (Item #4)
+  useLayoutEffect(() => {
+    const el = peerGridRef.current;
+    if (!el || mergedPeers.length === 0) return;
+
+    const recompute = () => {
+      const containerW = el.clientWidth;
+      if (containerW <= 0) return;
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.font = '600 12.5px "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
+      }
+      let maxTextW = 0;
+      for (const mp of mergedPeers) {
+        const title = formatPeerDisplayName(mp.device_name, mp.os);
+        const w = ctx ? ctx.measureText(title).width : title.length * 8;
+        if (w > maxTextW) maxTextW = w;
+      }
+      // Card chrome: left icon (32) + gaps (18) + checkbox (18) + horizontal padding (24) + safety margin (14) = 106px
+      const naturalCardW = Math.ceil(Math.max(200, maxTextW + 106));
+      const gap = 8;
+      const maxColsPossible = Math.max(
+        1,
+        Math.min(3, mergedPeers.length, Math.floor((containerW + gap) / (naturalCardW + gap)))
+      );
+      const cardW = Math.min(
+        naturalCardW,
+        Math.floor((containerW - gap * (maxColsPossible - 1)) / maxColsPossible)
+      );
+      setPeerGridLayout((prev) =>
+        prev.cols === maxColsPossible && prev.cardWidth === cardW
+          ? prev
+          : { cols: maxColsPossible, cardWidth: cardW }
+      );
+    };
+
+    recompute();
+    const ro = new ResizeObserver(recompute);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [mergedPeers]);
+
   return (
     <div className="airsync-layout">
       {/* Hidden inputs for iOS / Android Photo Album (multi) & Camera */}
@@ -1521,7 +1647,17 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             </button>
           </div>
         ) : (
-          <div className="peer-grid">
+          <div
+            ref={peerGridRef}
+            className="peer-grid peer-grid-uniform"
+            style={
+              peerGridLayout.cardWidth
+                ? {
+                    gridTemplateColumns: `repeat(${peerGridLayout.cols}, minmax(0, ${peerGridLayout.cardWidth}px))`,
+                  }
+                : undefined
+            }
+          >
             {mergedPeers.map((mp) => {
               const lanSel = mp.lanPeer
                 ? selectedLanIds.includes(mp.lanPeer.device_id)
@@ -1675,7 +1811,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               )
             }
           >
-            Downloads
+            {lang === "zh" ? "下载目录" : "Downloads"}
           </button>
           {targetDirTags.map((dir) => (
             <div
@@ -2243,24 +2379,55 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               </button>
             </div>
           ) : (
-            <button
-              data-drop-zone="send-files"
-              className={`btn btn-primary btn-block sync-wide-std-btn ${
-                dropHover?.kind === "send-files" ? "drop-active" : ""
-              }`}
-              title={t.sync.sendFileSub}
-              disabled={sending}
-              onClick={handleDesktopPickAndSendFiles}
-            >
-              <FileUp size={16} />
-              <span>
-                {dropHover?.kind === "send-files"
-                  ? t.sync.dropSendHint
-                  : lang === "zh"
-                  ? "选择文件"
-                  : "Select Files"}
-              </span>
-            </button>
+            <div style={{ position: "relative", width: "100%" }}>
+              <button
+                data-drop-zone="send-files"
+                className={`btn btn-primary btn-block sync-wide-std-btn ${
+                  dropHover?.kind === "send-files" ? "drop-active" : ""
+                }`}
+                title={t.sync.sendFileSub}
+                disabled={sending}
+                onClick={() => setPickMenuOpen((v) => !v)}
+              >
+                <FileUp size={16} />
+                <span>
+                  {dropHover?.kind === "send-files"
+                    ? t.sync.dropSendHint
+                    : lang === "zh"
+                    ? "选择文件 / 文件夹"
+                    : "Select Files / Folders"}
+                </span>
+              </button>
+              {pickMenuOpen && (
+                <div
+                  className="floating-context-menu"
+                  style={{
+                    position: "absolute",
+                    top: "calc(100% + 6px)",
+                    left: "50%",
+                    transform: "translateX(-50%)",
+                    minWidth: 210,
+                    zIndex: 40,
+                  }}
+                  onMouseLeave={() => setPickMenuOpen(false)}
+                >
+                  <button
+                    className="ctx-menu-item"
+                    onClick={handleDesktopPickAndSendFiles}
+                  >
+                    <FileUp size={14} />{" "}
+                    {lang === "zh" ? "选择文件（支持多选）" : "Select Files (Multi)"}
+                  </button>
+                  <button
+                    className="ctx-menu-item"
+                    onClick={handleDesktopPickAndSendFolders}
+                  >
+                    <FolderOpen size={14} />{" "}
+                    {lang === "zh" ? "选择文件夹（含全部子目录）" : "Select Folders (Recursive)"}
+                  </button>
+                </div>
+              )}
+            </div>
           )}
         </div>
 

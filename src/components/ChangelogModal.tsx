@@ -35,7 +35,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.23.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.24.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底根治 Windows 托盘双图标（「CineeCatch v0.23.0」+「CineeCatch 妙捕」）</strong>：通知气泡改用 <code>NIS_HIDDEN</code> 隐藏状态并在发送至操作中心后立即 <code>NIM_DELETE</code>，桌面托盘始终保持唯一图标。
+                  </li>
+                  <li>
+                    <strong>桌面端拆分「开机自动启动」与「开启自动隐藏」双开关 & 全新出厂默认参数</strong>：新增 Windows 注册表 / macOS LaunchAgents / Linux autostart 原生开机自启；首次安装默认生成 <code>CC-YYYY-MM-DD-HHMMSS</code> 加密口令、简体中文、跟随系统主题、简洁模式(默认)、关闭开机自启与系统通知、多屏默认合并截图、主机名兜底 <code>CineeCatch C01</code>、默认保存目录读取系统「文档」目录（兜底 <code>C:\Scenarios\CineeCatch</code>）、默认原生离线 OCR，目标目录默认提供「默认目录」与「下载目录 / Downloads」。
+                  </li>
+                  <li>
+                    <strong>「选择文件 / 文件夹」支持整文件夹递归快传 & 跨系统文件名/路径过长自动兼容</strong>：支持多选文件或递归传送整个文件夹并保留目录层级；遇到跨系统非法字符、Windows 保留名或超长路径时自动重命名/扁平化并向双端弹出原因与最终保存路径提示。
+                  </li>
+                  <li>
+                    <strong>macOS 托盘菜单全中英文分离与扩展 & 精准全区域拖拽命中</strong>：托盘菜单中文仅显示完整中文功能名、英文仅显示英文并补齐「图转文字」「隔空快传」「使用说明」「更新日志」；基于 <code>wry</code> 源码确认 macOS 逻辑坐标并结合 WebKit 原生 <code>dragover</code> 像素级坐标，彻底修复设备框仅右上角可拖拽的问题。
+                  </li>
+                  <li>
+                    <strong>设备框等宽等高统一网格、Win 不隐藏主窗零点击即刻吸附、iOS 默认应用打开与 iCloud 下载增强</strong>：所有设备卡片按最长名称统一等宽等高并自动 3→2→1 排布；Windows 截图窗口通过 <code>AttachThreadInput</code> + 主线程聚焦实现关闭隐藏主窗后无需点击即可吸附画框；iOS 打开文件改用持久化 <code>UIDocumentInteractionController</code> 唤起系统默认应用；iOS 收到 <code>Downloads</code> 目标文件时优先写入 iCloud 云盘并在沙箱受限时自动拉起系统导出至 iCloud 云盘下载目录。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.23.0</h4>
                 <ul>
                   <li>
                     <strong>彻底根治跨设备传送丢文件假成功（目标身份绑定 + 防 ACK 串台）</strong>：确定性传输 ID 纳入目标设备 <code>target_id</code>，局域网探活与 HTTP 上传新增 <code>x-target-id</code> / <code>receiver_id</code> 双重核验，跨网中继与分片回执新增 <code>responder_id</code> 严格匹配，杜绝多设备同时在线或重连时被其他设备回执误判成功、导致目标端无记录的问题。
@@ -461,7 +482,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.23.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.24.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Eliminated Duplicate Windows Tray Icon</strong>: Switched Win32 notification host to <code>NIS_HIDDEN</code> + immediate <code>NIM_DELETE</code> after dispatching to Action Center so only a single CineeCatch tray icon ever appears.
+                  </li>
+                  <li>
+                    <strong>Separate Auto-Start & Auto-Hide Toggles + Refined First-Run Defaults</strong>: Added native OS boot auto-start (Windows Run key, macOS LaunchAgents, Linux autostart); first-run defaults now auto-generate <code>CC-YYYY-MM-DD-HHMMSS</code> passphrase, Simplified Chinese, Follow System theme, Compact Mode (Default), Auto-Start & System Notifications OFF, Merged multi-display capture, <code>CineeCatch C01</code> hostname fallback, system Documents save folder, Native offline OCR, and localized Downloads tag.
+                  </li>
+                  <li>
+                    <strong>Recursive Folder Transfer & Cross-OS Path Auto-Remediation</strong>: Upgraded Select Files button to support recursive folder transfer with preserved directory hierarchy, automatically sanitizing illegal cross-OS characters / Windows reserved names / overlong paths and notifying both sides of the remediation result.
+                  </li>
+                  <li>
+                    <strong>Localized Tray Menu & Pixel-Exact macOS Drag-and-Drop Hit-Testing</strong>: Separated Chinese/English tray menu labels and added Image OCR, AirSync, User Guide & Change Log; aligned macOS drag-and-drop with <code>wry</code> logical coordinates + WebKit DOM <code>dragover</code> coordinates so the entire peer card responds accurately.
+                  </li>
+                  <li>
+                    <strong>Uniform Equal-Size Peer Cards, Instant Win Auto-Snap & iOS Open/iCloud Upgrades</strong>: Uniform CSS Grid equal-width/equal-height peer cards (3→2→1); Win32 <code>AttachThreadInput</code> focus enables immediate hover auto-snap without clicking when Hide Window is OFF; retained iOS <code>UIDocumentInteractionController</code> for Open With default app and iCloud Drive export sheet for Downloads.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.23.0</h4>
                 <ul>
                   <li>
                     <strong>Eliminated Dropped-File False Positives (Target-Bound Transfer IDs & Responder ACK Verification)</strong>: Scoped deterministic transfer UUIDs by <code>target_id</code>, enforced <code>x-target-id</code> / <code>receiver_id</code> verification on LAN HTTP probes and uploads, and validated <code>responder_id</code> on Cloud Relay/Chunk ACKs so another peer&apos;s ACK can never falsely complete a transfer.

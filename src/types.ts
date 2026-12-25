@@ -13,6 +13,7 @@ export interface PlatformInfo {
 
 export interface AppSettings {
   close_action: "minimize_to_tray" | "quit";
+  auto_start?: boolean;
   start_minimized: boolean;
   enable_system_notifications?: boolean;
   capture_shortcut: string;

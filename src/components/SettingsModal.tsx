@@ -478,7 +478,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.23.0)
+            (v0.24.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -669,7 +669,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </span>
                 <select
                   className="settings-select"
-                  value={form.ui_mode || "standard"}
+                  value={form.ui_mode || "compact"}
                   onChange={(e) =>
                     setForm({
                       ...form,
@@ -677,15 +677,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     })
                   }
                 >
-                  <option value="standard">
-                    {form.language === "zh"
-                      ? "标准模式 (默认)"
-                      : "Standard Mode (Default)"}
-                  </option>
                   <option value="compact">
                     {form.language === "zh"
-                      ? "简洁模式 (隐藏辅助文字与冗余按钮)"
-                      : "Compact Mode (Minimal UI)"}
+                      ? "简洁模式 (默认)"
+                      : "Compact Mode (Default)"}
+                  </option>
+                  <option value="standard">
+                    {form.language === "zh"
+                      ? "标准模式 (详细提示)"
+                      : "Standard Mode (Detailed Hints)"}
                   </option>
                 </select>
               </label>
@@ -758,6 +758,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     border: "1px solid var(--border-subtle)",
                   }}
                 >
+                  <span style={{ fontSize: 12.5 }}>{t.settings.autoStart}</span>
+                  <span
+                    className={`ios-toggle ${form.auto_start ? "on" : ""}`}
+                    onClick={() =>
+                      setForm({ ...form, auto_start: !form.auto_start })
+                    }
+                  >
+                    <span className="ios-toggle-knob" />
+                  </span>
+                </div>
+
+                <div
+                  className="toggle-switch-row"
+                  style={{
+                    marginTop: 7,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    padding: "7px 10px",
+                    borderRadius: 9,
+                    background: "var(--bg-sunken)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
                   <span style={{ fontSize: 12.5 }}>{t.settings.startMinimized}</span>
                   <span
                     className={`ios-toggle ${form.start_minimized ? "on" : ""}`}
@@ -790,13 +815,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </span>
                   <span
                     className={`ios-toggle ${
-                      form.enable_system_notifications !== false ? "on" : ""
+                      form.enable_system_notifications === true ? "on" : ""
                     }`}
                     onClick={() =>
                       setForm({
                         ...form,
                         enable_system_notifications:
-                          form.enable_system_notifications === false,
+                          form.enable_system_notifications !== true,
                       })
                     }
                   >
@@ -824,7 +849,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </span>
                   <select
                     className="settings-select"
-                    value={selectedMonitorId ?? monitors[0]?.id ?? ""}
+                    value={
+                      selectedMonitorId ??
+                      (monitors.length > 1 ? -2 : monitors[0]?.id ?? "")
+                    }
                     onChange={(e) =>
                       onSelectMonitorId?.(Number(e.target.value))
                     }
@@ -863,7 +891,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       setForm({ ...form, capture_shortcut: e.target.value })
                     }
                   >
-                    <option value="Alt+S">Alt + S (Default)</option>
+                    <option value="Alt+S">
+                      {form.language === "zh" ? "Alt + S (默认)" : "Alt + S (Default)"}
+                    </option>
                     <option value="Alt+A">Alt + A</option>
                     <option value="Ctrl+Shift+S">Ctrl + Shift + S</option>
                     <option value="Ctrl+Alt+A">Ctrl + Alt + A</option>
@@ -887,7 +917,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     })
                   }
                 >
-                  <option value="png">PNG (Default)</option>
+                  <option value="png">
+                    {form.language === "zh" ? "PNG (默认)" : "PNG (Default)"}
+                  </option>
                   <option value="jpg">JPEG</option>
                   <option value="webp">WebP</option>
                 </select>

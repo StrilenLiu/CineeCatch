@@ -223,6 +223,19 @@ export const CaptureOverlayWindow: React.FC = () => {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  // Global mousemove fallback so hover auto-snap starts immediately without needing a click! (Item #8)
+  useEffect(() => {
+    if (!imgEl || !snapshot || crop || dragAction) return;
+    const onWinMouseMove = (e: MouseEvent) => {
+      const pt = { x: e.clientX, y: e.clientY };
+      setCursorPos(pt);
+      setHoverSnap(findBestSnapAt(pt.x, pt.y));
+      setLoupePoint(pt);
+    };
+    window.addEventListener("mousemove", onWinMouseMove);
+    return () => window.removeEventListener("mousemove", onWinMouseMove);
+  }, [imgEl, snapshot, crop, dragAction]);
+
   // Reveal overlay window ONLY AFTER screenshot has painted 1:1 onto full-monitor canvas (ZERO flash & ZERO zoom!)
   useEffect(() => {
     if (!imgEl || !snapshot || revealedRef.current) return;
@@ -250,7 +263,12 @@ export const CaptureOverlayWindow: React.FC = () => {
         setViewportTick((t) => t + 1);
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
-            overlayReadyShow().catch(() => {});
+            overlayReadyShow()
+              .then(() => {
+                window.focus();
+                canvasRef.current?.focus();
+              })
+              .catch(() => {});
           });
         });
       } else {

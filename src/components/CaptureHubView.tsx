@@ -237,8 +237,13 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
     if (platform.supports_screen_capture) {
       listMonitors()
         .then((list) => {
-          const primary = list.find((m) => m.is_primary) ?? list[0];
-          if (primary) setSelectedMonitor(primary.id);
+          // Multi-display defaults to Merged Capture (-2); single-display defaults to Display 1 (Item #2)
+          if (list.length > 1) {
+            setSelectedMonitor(-2);
+          } else {
+            const primary = list.find((m) => m.is_primary) ?? list[0];
+            if (primary) setSelectedMonitor(primary.id);
+          }
         })
         .catch(() => {});
     }

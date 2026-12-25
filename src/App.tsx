@@ -93,7 +93,7 @@ export const App: React.FC = () => {
   // Live preview states so changing Language / Theme in Settings takes effect immediately,
   // and reverts cleanly if user clicks Cancel!
   const [activeLang, setActiveLang] = useState<LangCode>("zh");
-  const [activeTheme, setActiveTheme] = useState<ThemeMode>("dark");
+  const [activeTheme, setActiveTheme] = useState<ThemeMode>("system");
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
@@ -125,10 +125,10 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.23.0" & expose data-lang for CSS layout centering (Item #15)
+  // Keep OS window title strictly "CineeCatch v0.24.0" & expose data-lang for CSS layout centering (Item #15)
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.23.0";
+      document.title = "CineeCatch v0.24.0";
       document.documentElement.dataset.lang = lang;
     }
   }, [isCaptureOverlay, lang]);
@@ -392,6 +392,15 @@ export const App: React.FC = () => {
       setSettingsOpen(true);
     }).then((fn) => (unlistenSettings = fn));
 
+    let unlistenGuide: (() => void) | null = null;
+    let unlistenChangelog: (() => void) | null = null;
+    subscribeTauriEvent<boolean>("nav://open-guide", () => {
+      setGuideOpen(true);
+    }).then((fn) => (unlistenGuide = fn));
+    subscribeTauriEvent<boolean>("nav://open-changelog", () => {
+      setChangelogOpen(true);
+    }).then((fn) => (unlistenChangelog = fn));
+
     // When main window is visible & hide_main_on_capture=false, Alt+S routes through
     // the EXACT same frontend startRegionCapture() invoke path as clicking the button! (Item #1)
     subscribeTauriEvent<boolean>("shortcut://region-capture", () => {
@@ -406,6 +415,8 @@ export const App: React.FC = () => {
       unlistenShortcutCapture?.();
       unlistenNav?.();
       unlistenSettings?.();
+      unlistenGuide?.();
+      unlistenChangelog?.();
       unlistenShared?.();
       unlistenShortcutUrl?.();
       unlistenNotice?.();

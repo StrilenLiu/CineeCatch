@@ -92,7 +92,7 @@ export const OcrView: React.FC<OcrViewProps> = ({
 }) => {
   const t = getText(lang);
   const [engineMode, setEngineMode] = useState<OcrEngineMode>(
-    () => loadOcrPrefs().engineMode || "wasm"
+    () => loadOcrPrefs().engineMode || "native"
   );
   const [wasmLang, setWasmLang] = useState(() => loadOcrPrefs().wasmLang);
   const [aiCfg, setAiCfg] = useState<AiOcrConfig>(() => loadOcrPrefs().aiCfg);

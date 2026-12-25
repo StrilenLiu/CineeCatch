@@ -42,16 +42,17 @@ export function formatCineeCatchFilename(typeLabel: string, ext: string): string
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   close_action: "minimize_to_tray",
+  auto_start: false,
   start_minimized: false,
-  enable_system_notifications: true,
+  enable_system_notifications: false,
   capture_shortcut: "Alt+S",
   hide_main_on_capture: true,
   default_image_format: "png",
   default_board_bg: "dots",
   board_export_pure_bg: false,
   language: "zh",
-  theme: "dark",
-  ui_mode: "standard",
+  theme: "system",
+  ui_mode: "compact",
   saved_room_passphrase: "",
   relay_endpoint: "mqtts://broker.emqx.io:8883",
 };
@@ -377,6 +378,34 @@ export async function pickFilesForTransfer(): Promise<string[]> {
     return await stageDialogPathsOnMobile(list);
   } finally {
     mobilePickerBusy = false;
+  }
+}
+
+export async function pickFoldersForTransfer(): Promise<string[]> {
+  if (!isTauriRuntime() || mobilePickerBusy) return [];
+  mobilePickerBusy = true;
+  try {
+    const selected = await open({
+      multiple: true,
+      directory: true,
+    });
+    if (!selected) return [];
+    return Array.isArray(selected) ? selected : [selected];
+  } finally {
+    mobilePickerBusy = false;
+  }
+}
+
+export async function expandPathsWithRel(
+  paths: string[]
+): Promise<Array<[string, string]>> {
+  if (!isTauriRuntime()) return paths.map((p) => [p, ""]);
+  try {
+    return await invoke<Array<[string, string]>>("expand_paths_with_rel", {
+      paths,
+    });
+  } catch {
+    return paths.map((p) => [p, ""]);
   }
 }
 
@@ -754,6 +783,7 @@ export async function p2pSendFile(params: {
   peerName: string;
   targetId?: string | null;
   filePath: string;
+  relPath?: string | null;
   pinCode?: string;
   batchId?: string | null;
   targetDir?: string | null;
@@ -764,6 +794,7 @@ export async function p2pSendFile(params: {
     peerName: params.peerName,
     targetId: params.targetId ?? null,
     filePath: params.filePath,
+    relPath: params.relPath ?? null,
     pinCode: params.pinCode ?? null,
     batchId: params.batchId ?? null,
     targetDir: params.targetDir ?? null,
@@ -817,6 +848,7 @@ export async function cloudSendClipboard(params: {
 
 export async function cloudSendFile(params: {
   filePath: string;
+  relPath?: string | null;
   targetId?: string | null;
   targetLabel: string;
   batchId?: string | null;
@@ -824,6 +856,7 @@ export async function cloudSendFile(params: {
 }): Promise<void> {
   return invoke<void>("cloud_send_file", {
     filePath: params.filePath,
+    relPath: params.relPath ?? null,
     targetId: params.targetId ?? null,
     targetLabel: params.targetLabel,
     batchId: params.batchId ?? null,

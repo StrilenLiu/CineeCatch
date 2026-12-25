@@ -1945,20 +1945,60 @@ pub fn get_latest_capture_snapshot(
 #[tauri::command]
 pub fn overlay_ready_show(app: AppHandle) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if let Some(overlay) = app.get_webview_window("capture-overlay") {
-        let _ = overlay.show();
-        let _ = overlay.set_focus();
-        // On Windows, force foreground activation so pointermove auto-snap works immediately without needing a click! (Item #5)
-        #[cfg(target_os = "windows")]
-        if let Ok(hwnd) = overlay.hwnd() {
-            #[link(name = "user32")]
-            extern "system" {
-                fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+    {
+        let app_c = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(overlay) = app_c.get_webview_window("capture-overlay") {
+                let _ = overlay.show();
+                let _ = overlay.set_focus();
+                // On Windows, attach thread input & force foreground/focus on the main GUI thread so WebView2
+                // immediately receives pointermove auto-snap WITHOUT requiring a click when hide_main=false! (Item #8)
+                #[cfg(target_os = "windows")]
+                if let Ok(hwnd) = overlay.hwnd() {
+                    #[link(name = "user32")]
+                    extern "system" {
+                        fn GetForegroundWindow() -> *mut std::ffi::c_void;
+                        fn GetWindowThreadProcessId(
+                            hwnd: *mut std::ffi::c_void,
+                            pid: *mut u32,
+                        ) -> u32;
+                        fn AttachThreadInput(
+                            id_attach: u32,
+                            id_attach_to: u32,
+                            f_attach: i32,
+                        ) -> i32;
+                        fn BringWindowToTop(hwnd: *mut std::ffi::c_void) -> i32;
+                        fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+                        fn SetActiveWindow(hwnd: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+                        fn SetFocus(hwnd: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+                    }
+                    #[link(name = "kernel32")]
+                    extern "system" {
+                        fn GetCurrentThreadId() -> u32;
+                    }
+                    unsafe {
+                        let target = hwnd.0 as *mut std::ffi::c_void;
+                        let fg = GetForegroundWindow();
+                        let fg_tid = if !fg.is_null() {
+                            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+                        } else {
+                            0
+                        };
+                        let cur_tid = GetCurrentThreadId();
+                        if fg_tid != 0 && fg_tid != cur_tid {
+                            let _ = AttachThreadInput(fg_tid, cur_tid, 1);
+                        }
+                        let _ = BringWindowToTop(target);
+                        let _ = SetForegroundWindow(target);
+                        let _ = SetActiveWindow(target);
+                        let _ = SetFocus(target);
+                        if fg_tid != 0 && fg_tid != cur_tid {
+                            let _ = AttachThreadInput(fg_tid, cur_tid, 0);
+                        }
+                    }
+                }
             }
-            unsafe {
-                let _ = SetForegroundWindow(hwnd.0 as *mut std::ffi::c_void);
-            }
-        }
+        });
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let _ = app;

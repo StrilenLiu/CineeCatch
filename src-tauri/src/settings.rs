@@ -8,9 +8,11 @@ use tauri::{AppHandle, Manager};
 pub struct AppSettings {
     /// "minimize_to_tray" | "quit" (Default: "minimize_to_tray")
     pub close_action: String,
-    /// Default: false
+    /// Launch automatically on OS boot (Desktop only, Default: false)
+    pub auto_start: bool,
+    /// Hide main window to tray on launch (Desktop only, Default: false)
     pub start_minimized: bool,
-    /// Enable OS system notification queue for AirSync completion / fallback notices (Default: true, Item #14)
+    /// Enable OS system notification queue for AirSync completion / fallback notices (Default: false)
     pub enable_system_notifications: bool,
     /// Default: "Alt+S"
     pub capture_shortcut: String,
@@ -18,17 +20,17 @@ pub struct AppSettings {
     pub hide_main_on_capture: bool,
     /// "png" | "jpg" | "webp" (Default: "png")
     pub default_image_format: String,
-    /// "dots" | "grid" | "white" | "dark" (Default: "dots" per v0.4.0 standard)
+    /// "dots" | "grid" | "white" | "dark" (Default: "dots")
     pub default_board_bg: String,
-    /// When true, exporting whiteboard/blackboard always uses pure solid white/black background (no dots/grid)
+    /// When true, exporting whiteboard/blackboard always uses pure solid white/black background (Default: false = follow current)
     pub board_export_pure_bg: bool,
     /// "zh" | "en" (Default: "zh")
     pub language: String,
-    /// "dark" | "light" | "system" (Default: "dark")
+    /// "dark" | "light" | "system" (Default: "system")
     pub theme: String,
-    /// "standard" | "compact" (Default: "standard", Item #20)
+    /// "standard" | "compact" (Default: "compact")
     pub ui_mode: String,
-    /// Saved cross-network passphrase room (auto-rejoin if non-empty)
+    /// Saved cross-network passphrase room (first run auto-generates CC-YYYY-MM-DD-HHMMSS)
     pub saved_room_passphrase: String,
     /// Default: "mqtts://broker.emqx.io:8883"
     pub relay_endpoint: String,
@@ -45,16 +47,17 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             close_action: "minimize_to_tray".to_string(),
+            auto_start: false,
             start_minimized: false,
-            enable_system_notifications: true,
+            enable_system_notifications: false,
             capture_shortcut: "Alt+S".to_string(),
             hide_main_on_capture: true,
             default_image_format: "png".to_string(),
             default_board_bg: "dots".to_string(),
             board_export_pure_bg: false,
             language: "zh".to_string(),
-            theme: "dark".to_string(),
-            ui_mode: "standard".to_string(),
+            theme: "system".to_string(),
+            ui_mode: "compact".to_string(),
             saved_room_passphrase: String::new(),
             relay_endpoint: "mqtts://broker.emqx.io:8883".to_string(),
             device_id: String::new(),
@@ -63,6 +66,99 @@ impl Default for AppSettings {
             save_dir: String::new(),
             auto_apply_clipboard: true,
             auto_sync_clipboard: true,
+        }
+    }
+}
+
+/// Apply OS-level auto-start on boot (Desktop only, ZERO external crates! Item #1)
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn apply_os_auto_start(enabled: bool) {
+    let exe_path = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        if enabled {
+            let val = format!("\"{}\"", exe_path.to_string_lossy());
+            let _ = std::process::Command::new("reg")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "CineeCatch",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &val,
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        } else {
+            let _ = std::process::Command::new("reg")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "CineeCatch",
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            let agents_dir = home.join("Library").join("LaunchAgents");
+            let plist_path = agents_dir.join("com.strilen.cineecatch.plist");
+            if enabled {
+                let _ = std::fs::create_dir_all(&agents_dir);
+                let plist = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.strilen.cineecatch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"#,
+                    exe_path.to_string_lossy()
+                );
+                let _ = std::fs::write(&plist_path, plist);
+            } else {
+                let _ = std::fs::remove_file(&plist_path);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(cfg_dir) = dirs::config_dir() {
+            let autostart_dir = cfg_dir.join("autostart");
+            let desktop_path = autostart_dir.join("cineecatch.desktop");
+            if enabled {
+                let _ = std::fs::create_dir_all(&autostart_dir);
+                let content = format!(
+                    "[Desktop Entry]\nType=Application\nName=CineeCatch\nExec=\"{}\"\nX-GNOME-Autostart-enabled=true\n",
+                    exe_path.to_string_lossy()
+                );
+                let _ = std::fs::write(&desktop_path, content);
+            } else {
+                let _ = std::fs::remove_file(&desktop_path);
+            }
         }
     }
 }
@@ -85,6 +181,7 @@ impl SettingsState {
         // Seamless migration from v3 or v2 if v4 doesn't exist yet
         let v3_file = dir.join("settings_v3.json");
         let v2_file = dir.join("settings_v2.json");
+        let is_first_install = !config_file.exists() && !v3_file.exists() && !v2_file.exists();
         let mut loaded = std::fs::read_to_string(&config_file)
             .or_else(|_| std::fs::read_to_string(&v3_file))
             .or_else(|_| std::fs::read_to_string(&v2_file))
@@ -92,12 +189,22 @@ impl SettingsState {
             .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
             .unwrap_or_default();
 
+        // First-install default encrypted room passphrase: CC-YYYY-MM-DD-HHMMSS (Item #2)
+        if is_first_install && loaded.saved_room_passphrase.trim().is_empty() {
+            loaded.saved_room_passphrase = chrono::Local::now()
+                .format("CC-%Y-%m-%d-%H%M%S")
+                .to_string();
+        }
+
         // Normalize invalid/empty values to standard defaults
         if loaded.language != "zh" && loaded.language != "en" {
             loaded.language = "zh".to_string();
         }
         if loaded.theme != "dark" && loaded.theme != "light" && loaded.theme != "system" {
-            loaded.theme = "dark".to_string();
+            loaded.theme = "system".to_string();
+        }
+        if loaded.ui_mode != "compact" && loaded.ui_mode != "standard" {
+            loaded.ui_mode = "compact".to_string();
         }
         if loaded.default_board_bg.trim().is_empty() {
             loaded.default_board_bg = "dots".to_string();
@@ -198,12 +305,20 @@ pub fn save_app_settings(
     let saved = state.update(merged)?;
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if prev.capture_shortcut != saved.capture_shortcut {
-        let _ = crate::register_desktop_capture_shortcut(
-            &app,
-            &saved.capture_shortcut,
-            cap_state.inner().clone(),
-        );
+    {
+        if prev.capture_shortcut != saved.capture_shortcut {
+            let _ = crate::register_desktop_capture_shortcut(
+                &app,
+                &saved.capture_shortcut,
+                cap_state.inner().clone(),
+            );
+        }
+        if prev.auto_start != saved.auto_start {
+            apply_os_auto_start(saved.auto_start);
+        }
+        if prev.language != saved.language {
+            crate::refresh_desktop_tray_menu(&app, &saved.language);
+        }
     }
 
     #[cfg(any(target_os = "android", target_os = "ios"))]

@@ -4395,36 +4395,39 @@ select.mini-select:focus {
   touch-action: none !important;
 }
 
-/* Item #12: Adaptive single-line peer cards — widen card first (3 -> 2 -> 1 per row), only wrap if wider than full row */
-.peer-grid {
-  display: flex !important;
-  flex-wrap: wrap !important;
+/* Item #4 (v0.24.0): Equal-width & equal-height peer cards sized to the longest/tallest card, then 3 -> 2 -> 1 cols */
+.peer-grid.peer-grid-uniform {
+  display: grid !important;
   justify-content: center !important;
+  align-items: stretch !important;
+  grid-auto-rows: 1fr !important;
   gap: 8px !important;
 }
 
-.peer-grid .peer-item {
-  flex: 0 1 auto !important;
-  width: max-content !important;
+.peer-grid.peer-grid-uniform .peer-item {
+  width: 100% !important;
   max-width: 100% !important;
-  min-width: 200px !important;
+  min-width: 0 !important;
+  height: 100% !important;
 }
 
-.peer-grid .peer-item .peer-meta {
-  flex: 0 1 auto !important;
+.peer-grid.peer-grid-uniform .peer-item .peer-meta {
+  flex: 1 1 auto !important;
   min-width: 0 !important;
 }
 
-.peer-grid .peer-item .peer-title {
+.peer-grid.peer-grid-uniform .peer-item .peer-title {
   flex-wrap: nowrap !important;
 }
 
-.peer-grid .peer-item .peer-title strong {
+.peer-grid.peer-grid-uniform .peer-item .peer-title strong {
   white-space: nowrap !important;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 @media (max-width: 520px) {
-  .peer-grid .peer-item .peer-title strong {
+  .peer-grid.peer-grid-uniform .peer-item .peer-title strong {
     white-space: normal !important;
     word-break: break-word;
   }

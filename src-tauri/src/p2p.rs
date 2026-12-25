@@ -289,7 +289,7 @@ pub fn clean_display_path(path: &Path) -> String {
     }
 }
 
-/// Default received files directory always ends with `CineeCatch` on BOTH Desktop and Mobile!
+/// Default received files directory: system Documents folder (fallback C:\Scenarios\CineeCatch on Windows) (Item #3)
 pub fn resolve_default_save_dir(app_handle: &AppHandle) -> PathBuf {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -306,12 +306,31 @@ pub fn resolve_default_save_dir(app_handle: &AppHandle) -> PathBuf {
         std::env::temp_dir().join("CineeCatch")
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(target_os = "windows")]
     {
         let candidates = [
+            dirs::document_dir(),
+            app_handle.path().document_dir().ok(),
+            Some(PathBuf::from(r"C:\Scenarios\CineeCatch")),
+            Some(std::env::temp_dir().join("CineeCatch")),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            if std::fs::create_dir_all(&cand).is_ok() {
+                return PathBuf::from(clean_display_path(&cand));
+            }
+        }
+        PathBuf::from(r"C:\Scenarios\CineeCatch")
+    }
+
+    #[cfg(all(
+        not(target_os = "windows"),
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    {
+        let candidates = [
+            dirs::document_dir(),
+            app_handle.path().document_dir().ok(),
             dirs::download_dir().map(|d| d.join("CineeCatch")),
-            app_handle.path().document_dir().ok().map(|d| d.join("CineeCatch")),
-            app_handle.path().app_data_dir().ok().map(|d| d.join("CineeCatch")),
             Some(std::env::temp_dir().join("CineeCatch")),
         ];
         for cand in candidates.into_iter().flatten() {
@@ -549,7 +568,7 @@ impl P2pState {
         let host = hostname::get()
             .ok()
             .and_then(|h| h.into_string().ok())
-            .unwrap_or_else(|| "CineeCatch".to_string());
+            .unwrap_or_else(|| "CineeCatch C01".to_string());
         let os = detect_pretty_os_name();
         let ip = detect_best_physical_lan_ip();
 
@@ -572,7 +591,7 @@ impl P2pState {
             if cfg!(target_os = "ios") {
                 "iPhone".to_string()
             } else {
-                "CineeCatch".to_string()
+                "CineeCatch C01".to_string()
             }
         } else {
             clean_host
@@ -1233,18 +1252,232 @@ pub fn unique_dest_path_pub(dir: &std::path::Path, filename: &str) -> PathBuf {
 /// - If `target_dir` is specified, try to use/create it and verify writability.
 /// - On ANY error (invalid path, missing drive, permission denied, etc.), emit a friendly
 ///   `p2p://notice` toast on the receiver AND return `Some(msg)` so the sender can also pop a toast!
-/// Resolve OS-specific Downloads directory (Item #8):
-/// - Windows / macOS / Linux: system Downloads folder
-/// - Android: /storage/emulated/0/Download
-/// - iOS: iCloud Drive Downloads (`URLForUbiquityContainerIdentifier(nil)/Documents/Downloads`) with fallback to Files app `Documents/Downloads`
-pub fn resolve_os_downloads_dir(app_handle: &AppHandle) -> PathBuf {
+/// Cross-OS safe destination path builder with automatic folder preservation, illegal-char sanitization,
+/// Windows reserved-name guard, and long-path/filename truncation + user remediation notice! (Item #7)
+pub fn build_cross_os_dest_path(
+    base_dir: &Path,
+    file_name: &str,
+    rel_path: Option<&str>,
+) -> (PathBuf, Option<String>) {
+    fn clean_segment(seg: &str, is_file: bool) -> (String, bool) {
+        let mut changed = false;
+        let mut out = String::with_capacity(seg.len());
+        for ch in seg.chars() {
+            if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (ch as u32) < 32 {
+                out.push('_');
+                changed = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        let trimmed = out.trim().trim_end_matches('.').trim().to_string();
+        if trimmed != out {
+            changed = true;
+        }
+        let mut s = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            changed = true;
+            if is_file { "file.bin".to_string() } else { "folder".to_string() }
+        } else {
+            trimmed
+        };
+        // Guard Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+        let stem_upper = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+        if matches!(
+            stem_upper.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL"
+                | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+                | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        ) {
+            s = format!("_{}", s);
+            changed = true;
+        }
+        // Truncate overly long segment (> 110 chars) preserving extension + 6-char hash
+        if s.chars().count() > 110 {
+            let mut h = Sha256::new();
+            h.update(seg.as_bytes());
+            let hash6 = &hex::encode(h.finalize())[..6];
+            if is_file {
+                if let Some((stem, ext)) = s.rsplit_once('.') {
+                    let ext_clean: String = ext.chars().take(16).collect();
+                    let kept: String = stem.chars().take(80).collect();
+                    s = format!("{}_{}.{}", kept, hash6, ext_clean);
+                } else {
+                    let kept: String = s.chars().take(96).collect();
+                    s = format!("{}_{}", kept, hash6);
+                }
+            } else {
+                let kept: String = s.chars().take(96).collect();
+                s = format!("{}_{}", kept, hash6);
+            }
+            changed = true;
+        }
+        (s, changed)
+    }
+
+    let mut reasons: Vec<&'static str> = Vec::new();
+    let mut target_dir = base_dir.to_path_buf();
+    let mut final_file = sanitize_filename(file_name);
+
+    if let Some(rp) = rel_path.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let parts: Vec<&str> = rp
+            .split(|c| c == '/' || c == '\\')
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .collect();
+        if !parts.is_empty() {
+            for dir_seg in &parts[..parts.len().saturating_sub(1)] {
+                let (clean_d, ch) = clean_segment(dir_seg, false);
+                if ch && !reasons.contains(&"目录名含跨系统不兼容字符或过长") {
+                    reasons.push("目录名含跨系统不兼容字符或过长");
+                }
+                target_dir.push(clean_d);
+            }
+            if let Some(last) = parts.last() {
+                let (clean_f, ch) = clean_segment(last, true);
+                if ch && !reasons.contains(&"文件名含跨系统不兼容字符或过长") {
+                    reasons.push("文件名含跨系统不兼容字符或过长");
+                }
+                final_file = clean_f;
+            }
+        }
+    } else {
+        let (clean_f, ch) = clean_segment(&final_file, true);
+        if ch {
+            reasons.push("文件名含跨系统不兼容字符或过长");
+        }
+        final_file = clean_f;
+    }
+
+    // Windows MAX_PATH safety guard (flatten overly deep path > 225 chars into base_dir with hash)
+    let candidate_len = target_dir.to_string_lossy().chars().count() + 1 + final_file.chars().count();
+    let max_path_limit = if cfg!(target_os = "windows") { 225 } else { 900 };
+    if candidate_len > max_path_limit {
+        reasons.push("完整路径超出目标系统长度限制，已自动扁平化并截短重命名");
+        let mut h = Sha256::new();
+        h.update(target_dir.to_string_lossy().as_bytes());
+        h.update(final_file.as_bytes());
+        let hash6 = &hex::encode(h.finalize())[..6];
+        let shortened = if let Some((stem, ext)) = final_file.rsplit_once('.') {
+            let kept: String = stem.chars().take(48).collect();
+            format!("{}_{}.{}", kept, hash6, ext.chars().take(12).collect::<String>())
+        } else {
+            format!("{}_{}", final_file.chars().take(56).collect::<String>(), hash6)
+        };
+        target_dir = base_dir.to_path_buf();
+        final_file = shortened;
+    }
+
+    let _ = std::fs::create_dir_all(&target_dir);
+    let dest = unique_dest_path(&target_dir, &final_file);
+    let notice = if !reasons.is_empty() {
+        Some(format!(
+            "跨系统兼容处理（{}）：原文件「{}」已自动调整并保存为「{}」",
+            reasons.join("、"),
+            file_name,
+            clean_display_path(&dest)
+        ))
+    } else {
+        None
+    };
+    (dest, notice)
+}
+
+/// On iOS, when a file targets `Downloads` and direct iCloud Drive write is blocked by sandbox (sideloaded IPA),
+/// present iOS UIDocumentPickerViewController (Export) so user can 1-tap place it directly in iCloud Drive -> Downloads! (Item #11)
+#[cfg(target_os = "ios")]
+pub fn ios_offer_icloud_downloads_export(app_handle: &AppHandle, file_path: &Path) {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+    use std::ffi::CString;
+
+    let Some(win) = app_handle.get_webview_window("main") else { return };
+    let path_str = file_path.to_string_lossy().to_string();
+    let _ = win.run_on_main_thread(move || unsafe {
+        let Ok(cstr) = CString::new(path_str) else { return };
+        let ns_path: *mut AnyObject =
+            msg_send![class!(NSString), stringWithUTF8String: cstr.as_ptr()];
+        let ns_url: *mut AnyObject =
+            msg_send![class!(NSURL), fileURLWithPath: ns_path];
+        if ns_url.is_null() {
+            return;
+        }
+        let urls: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: ns_url];
+        let picker_alloc: *mut AnyObject =
+            msg_send![class!(UIDocumentPickerViewController), alloc];
+        let picker: *mut AnyObject = msg_send![
+            picker_alloc,
+            initForExportingURLs: urls,
+            asCopy: Bool::YES
+        ];
+        if picker.is_null() {
+            return;
+        }
+        let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
+        let mut root_vc: *mut AnyObject = std::ptr::null_mut();
+        let scenes: *mut AnyObject = msg_send![app, connectedScenes];
+        if !scenes.is_null() {
+            let all_scenes: *mut AnyObject = msg_send![scenes, allObjects];
+            let count: usize = msg_send![all_scenes, count];
+            for i in 0..count {
+                let scene: *mut AnyObject = msg_send![all_scenes, objectAtIndex: i];
+                let is_win_scene: Bool =
+                    msg_send![scene, isKindOfClass: class!(UIWindowScene)];
+                if is_win_scene.as_bool() {
+                    let wins: *mut AnyObject = msg_send![scene, windows];
+                    let wcount: usize = msg_send![wins, count];
+                    for j in 0..wcount {
+                        let w: *mut AnyObject = msg_send![wins, objectAtIndex: j];
+                        let is_key: Bool = msg_send![w, isKeyWindow];
+                        if is_key.as_bool() {
+                            root_vc = msg_send![w, rootViewController];
+                            break;
+                        }
+                    }
+                    if root_vc.is_null() && wcount > 0 {
+                        let w: *mut AnyObject = msg_send![wins, objectAtIndex: 0usize];
+                        root_vc = msg_send![w, rootViewController];
+                    }
+                }
+                if !root_vc.is_null() {
+                    break;
+                }
+            }
+        }
+        if root_vc.is_null() {
+            let key_win: *mut AnyObject = msg_send![app, keyWindow];
+            if !key_win.is_null() {
+                root_vc = msg_send![key_win, rootViewController];
+            }
+        }
+        if root_vc.is_null() {
+            return;
+        }
+        let mut top_vc = root_vc;
+        for _ in 0..8 {
+            let presented: *mut AnyObject = msg_send![top_vc, presentedViewController];
+            if presented.is_null() {
+                break;
+            }
+            top_vc = presented;
+        }
+        let _: () = msg_send![
+            top_vc,
+            presentViewController: picker,
+            animated: Bool::YES,
+            completion: std::ptr::null_mut::<AnyObject>()
+        ];
+    });
+}
+
+/// Resolve OS-specific Downloads directory (Item #8 & #11):
+/// Returns `(dir_path, used_ios_sandbox_fallback)` so iOS knows if iCloud export picker should be offered!
+pub fn resolve_os_downloads_dir_with_flag(app_handle: &AppHandle) -> (PathBuf, bool) {
     #[cfg(target_os = "ios")]
     {
         use objc2::runtime::AnyObject;
         use objc2::{class, msg_send};
         use std::ffi::CStr;
 
-        // Try iCloud Drive ubiquity container first (matches Mac <-> iOS AirDrop/iCloud Downloads)
+        // 1. Try iCloud Drive ubiquity container (works on Apple-signed builds with iCloud entitlement)
         let icloud_path: Option<PathBuf> = unsafe {
             let fm: *mut AnyObject = msg_send![class!(NSFileManager), defaultManager];
             if !fm.is_null() {
@@ -1281,17 +1514,40 @@ pub fn resolve_os_downloads_dir(app_handle: &AppHandle) -> PathBuf {
         };
         if let Some(p) = icloud_path {
             if std::fs::create_dir_all(&p).is_ok() {
-                return p;
+                return (p, false);
             }
         }
-        // Fallback: iOS Files app visible Documents/Downloads
+        // 2. Try direct CloudDocs Downloads path if accessible
+        if let Some(home) = dirs::home_dir() {
+            let cloud_dl = home
+                .join("Library")
+                .join("Mobile Documents")
+                .join("com~apple~CloudDocs")
+                .join("Downloads");
+            if std::fs::create_dir_all(&cloud_dl).is_ok() {
+                return (cloud_dl, false);
+            }
+        }
+        // 3. Fallback: Files app visible Documents/Downloads + trigger iCloud Drive export sheet
         if let Ok(doc) = app_handle.path().document_dir() {
             let dl = doc.join("Downloads");
             if std::fs::create_dir_all(&dl).is_ok() {
-                return dl;
+                return (dl, true);
             }
         }
-        resolve_default_save_dir(app_handle)
+        (resolve_default_save_dir(app_handle), true)
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        (resolve_os_downloads_dir(app_handle), false)
+    }
+}
+
+pub fn resolve_os_downloads_dir(app_handle: &AppHandle) -> PathBuf {
+    #[cfg(target_os = "ios")]
+    {
+        resolve_os_downloads_dir_with_flag(app_handle).0
     }
 
     #[cfg(target_os = "android")]
@@ -1483,8 +1739,8 @@ fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Shell::{
-        ExtractIconW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER,
-        NIM_ADD, NIM_MODIFY, NOTIFYICONDATAW,
+        ExtractIconW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_STATE, NIF_TIP, NIIF_LARGE_ICON,
+        NIIF_USER, NIM_ADD, NIM_DELETE, NIS_HIDDEN, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, LoadIconW, HWND_MESSAGE, IDI_APPLICATION, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -1548,29 +1804,29 @@ fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>
             LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
         };
 
-        let mut added = false;
         while let Ok((title, body)) = rx.recv() {
+            // Keep transient notification icon strictly HIDDEN (NIS_HIDDEN) and delete immediately after
+            // firing toast into Windows Action Center so NO duplicate "CineeCatch 妙捕" tray icon ever appears! (Item #9)
             let mut nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
                 uID: 0xC1EE,
-                uFlags: NIF_ICON | NIF_TIP | NIF_INFO,
+                uFlags: NIF_ICON | NIF_TIP | NIF_INFO | NIF_STATE,
+                dwState: NIS_HIDDEN,
+                dwStateMask: NIS_HIDDEN,
                 hIcon: icon,
                 hBalloonIcon: icon,
                 dwInfoFlags: NIIF_USER | NIIF_LARGE_ICON,
                 ..Default::default()
             };
-            copy_utf16_fixed("CineeCatch 妙捕", &mut nid.szTip);
+            copy_utf16_fixed("CineeCatch", &mut nid.szTip);
             copy_utf16_fixed(&title, &mut nid.szInfoTitle);
             copy_utf16_fixed(&body, &mut nid.szInfo);
 
-            if !added {
-                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-                added = true;
-            } else {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-            }
-            std::thread::sleep(Duration::from_millis(450));
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
 }
@@ -1741,15 +1997,36 @@ async fn handle_file_upload(
         .and_then(|s| urlencoding::decode(s).ok().map(|d| d.into_owned()))
         .filter(|s| !s.trim().is_empty());
 
-    let (save_dir, fallback_notice) = resolve_incoming_dest_dir_with_notice(
+    let rel_path_hdr = headers
+        .get("x-rel-path")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| urlencoding::decode(s).ok().map(|d| d.into_owned()))
+        .filter(|s| !s.trim().is_empty());
+
+    let is_downloads_tag = target_dir_hdr
+        .as_deref()
+        .map(|s| s == "__DOWNLOADS__" || s.eq_ignore_ascii_case("Downloads"))
+        .unwrap_or(false);
+
+    let (save_dir, mut fallback_notice) = resolve_incoming_dest_dir_with_notice(
         &state.app_handle,
         &save_dir_str,
         target_dir_hdr.as_deref(),
     )
     .await;
 
-    let dest_path = unique_dest_path(&save_dir, &safe_name);
-    let part_path = save_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
+    let (dest_path, compat_notice) =
+        build_cross_os_dest_path(&save_dir, &safe_name, rel_path_hdr.as_deref());
+    if let Some(cn) = compat_notice {
+        let _ = state.app_handle.emit("p2p://notice", cn.clone());
+        fallback_notice = Some(match fallback_notice {
+            Some(prev) => format!("{}；{}", prev, cn),
+            None => cn,
+        });
+    }
+    let part_dir = dest_path.parent().unwrap_or(&save_dir);
+    let _ = tokio::fs::create_dir_all(part_dir).await;
+    let part_path = part_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
 
     let mut out_file = tokio::fs::File::create(&part_path).await.map_err(|e| {
         (
@@ -1892,6 +2169,18 @@ async fn handle_file_upload(
         })?;
 
     let saved_str = clean_display_path(&dest_path);
+
+    // On iOS, when Downloads tag targeted iCloud Drive but sideloaded sandbox blocked direct write,
+    // offer native iCloud Drive Export sheet so 1 tap places it in iCloud Drive -> Downloads! (Item #11)
+    #[cfg(target_os = "ios")]
+    if is_downloads_tag && !is_auto_clip_file {
+        let (_, used_fallback) = resolve_os_downloads_dir_with_flag(&state.app_handle);
+        if used_fallback {
+            ios_offer_icloud_downloads_export(&state.app_handle, &dest_path);
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = is_downloads_tag;
 
     if is_auto_clip_file {
         if auto_apply {
@@ -2582,6 +2871,7 @@ pub async fn send_file_to_peer_inner(
         peer_name,
         None,
         file_path,
+        None,
         pin_code,
         is_auto_sync,
         batch_id,
@@ -2598,6 +2888,7 @@ pub async fn send_file_to_peer_with_target(
     peer_name: &str,
     expected_target_id: Option<&str>,
     file_path: &str,
+    rel_path: Option<&str>,
     pin_code: Option<String>,
     is_auto_sync: bool,
     batch_id: Option<String>,
@@ -2794,6 +3085,9 @@ pub async fn send_file_to_peer_with_target(
 
     if let Some(tid) = expected_target_id.filter(|s| !s.trim().is_empty()) {
         req = req.header("x-target-id", tid);
+    }
+    if let Some(rp) = rel_path.filter(|s| !s.trim().is_empty()) {
+        req = req.header("x-rel-path", urlencoding::encode(rp.trim()).as_ref());
     }
 
     if let Some(ref bid) = batch_id {
@@ -3255,6 +3549,48 @@ pub fn expand_paths_recursive(paths: Vec<String>) -> Vec<String> {
     for raw in paths {
         let p = normalize_local_file_path(&raw);
         walk(&p, &mut result);
+    }
+    result
+}
+
+/// Expand files and folders recursively while preserving relative folder hierarchy (e.g. `MyFolder/sub/doc.pdf`) (Item #7)
+#[tauri::command]
+pub fn expand_paths_with_rel(paths: Vec<String>) -> Vec<(String, String)> {
+    fn walk_rel(root_base: &Path, cur: &Path, out: &mut Vec<(String, String)>) {
+        if out.len() >= 400 {
+            return;
+        }
+        if cur.is_file() {
+            let abs = clean_display_path(cur);
+            let rel = cur
+                .strip_prefix(root_base)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            out.push((abs, rel));
+        } else if cur.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(cur) {
+                let mut children: Vec<PathBuf> =
+                    entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+                children.sort();
+                for child in children {
+                    walk_rel(root_base, &child, out);
+                    if out.len() >= 400 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut result = Vec::new();
+    for raw in paths {
+        let p = normalize_local_file_path(&raw);
+        if p.is_file() {
+            result.push((clean_display_path(&p), String::new()));
+        } else if p.is_dir() {
+            let root_base = p.parent().unwrap_or(&p);
+            walk_rel(root_base, &p, &mut result);
+        }
     }
     result
 }
@@ -3762,6 +4098,7 @@ pub async fn p2p_send_file(
     peer_name: String,
     target_id: Option<String>,
     file_path: String,
+    rel_path: Option<String>,
     pin_code: Option<String>,
     batch_id: Option<String>,
     target_dir: Option<String>,
@@ -3773,6 +4110,7 @@ pub async fn p2p_send_file(
         &peer_name,
         target_id.as_deref(),
         &file_path,
+        rel_path.as_deref(),
         pin_code,
         false,
         batch_id,
@@ -4017,30 +4355,121 @@ pub fn open_received_file(window: tauri::WebviewWindow, file_path: String) -> Re
                     top_vc = presented;
                 }
 
-                // Present UIActivityViewController with iPad-safe popover anchor (supports QuickLook, Open in Default App, Save to Files, Share)
-                let items: *mut AnyObject =
-                    msg_send![class!(NSArray), arrayWithObject: ns_url];
-                let vc_alloc: *mut AnyObject =
-                    msg_send![class!(UIActivityViewController), alloc];
-                let activity_vc: *mut AnyObject = msg_send![
-                    vc_alloc,
-                    initWithActivityItems: items,
-                    applicationActivities: std::ptr::null_mut::<AnyObject>()
-                ];
-                if activity_vc.is_null() {
-                    return;
+                // 1. Primary: retained UIDocumentInteractionController -> opens with system default app / Open-In menu! (Item #10)
+                // Must be retained in a static AtomicPtr because UIKit does not retain it during presentation!
+                static ACTIVE_DOC_INTERACTION: std::sync::atomic::AtomicPtr<AnyObject> =
+                    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct CGPoint {
+                    x: f64,
+                    y: f64,
                 }
-                let popover: *mut AnyObject = msg_send![activity_vc, popoverPresentationController];
-                if !popover.is_null() {
-                    let view: *mut AnyObject = msg_send![top_vc, view];
-                    let _: () = msg_send![popover, setSourceView: view];
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct CGSize {
+                    width: f64,
+                    height: f64,
                 }
-                let _: () = msg_send![
-                    top_vc,
-                    presentViewController: activity_vc,
-                    animated: Bool::YES,
-                    completion: std::ptr::null_mut::<AnyObject>()
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct CGRect {
+                    origin: CGPoint,
+                    size: CGSize,
+                }
+                unsafe impl objc2::encode::Encode for CGPoint {
+                    const ENCODING: objc2::encode::Encoding =
+                        objc2::encode::Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+                }
+                unsafe impl objc2::encode::Encode for CGSize {
+                    const ENCODING: objc2::encode::Encoding =
+                        objc2::encode::Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+                }
+                unsafe impl objc2::encode::Encode for CGRect {
+                    const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Struct(
+                        "CGRect",
+                        &[CGPoint::ENCODING, CGSize::ENCODING],
+                    );
+                }
+
+                let view: *mut AnyObject = msg_send![top_vc, view];
+                let bounds: CGRect = if !view.is_null() {
+                    msg_send![view, bounds]
+                } else {
+                    CGRect {
+                        origin: CGPoint { x: 0.0, y: 0.0 },
+                        size: CGSize { width: 320.0, height: 480.0 },
+                    }
+                };
+                let anchor = CGRect {
+                    origin: CGPoint {
+                        x: bounds.size.width * 0.5,
+                        y: bounds.size.height * 0.5,
+                    },
+                    size: CGSize { width: 1.0, height: 1.0 },
+                };
+
+                let doc_ic: *mut AnyObject = msg_send![
+                    class!(UIDocumentInteractionController),
+                    interactionControllerWithURL: ns_url
                 ];
+                let mut opened = false;
+                if !doc_ic.is_null() && !view.is_null() {
+                    let _: *mut AnyObject = msg_send![doc_ic, retain];
+                    let prev = ACTIVE_DOC_INTERACTION
+                        .swap(doc_ic, std::sync::atomic::Ordering::SeqCst);
+                    if !prev.is_null() {
+                        let _: () = msg_send![prev, release];
+                    }
+                    let ok_open: Bool = msg_send![
+                        doc_ic,
+                        presentOpenInMenuFromRect: anchor,
+                        inView: view,
+                        animated: Bool::YES
+                    ];
+                    if ok_open.as_bool() {
+                        opened = true;
+                    } else {
+                        let ok_opts: Bool = msg_send![
+                            doc_ic,
+                            presentOptionsMenuFromRect: anchor,
+                            inView: view,
+                            animated: Bool::YES
+                        ];
+                        if ok_opts.as_bool() {
+                            opened = true;
+                        }
+                    }
+                }
+
+                // 2. Fallback: UIActivityViewController with BOTH sourceView & sourceRect (iPad & iOS 17+ safe)
+                if !opened {
+                    let items: *mut AnyObject =
+                        msg_send![class!(NSArray), arrayWithObject: ns_url];
+                    let vc_alloc: *mut AnyObject =
+                        msg_send![class!(UIActivityViewController), alloc];
+                    let activity_vc: *mut AnyObject = msg_send![
+                        vc_alloc,
+                        initWithActivityItems: items,
+                        applicationActivities: std::ptr::null_mut::<AnyObject>()
+                    ];
+                    if activity_vc.is_null() {
+                        return;
+                    }
+                    let popover: *mut AnyObject =
+                        msg_send![activity_vc, popoverPresentationController];
+                    if !popover.is_null() && !view.is_null() {
+                        let _: () = msg_send![popover, setSourceView: view];
+                        let _: () = msg_send![popover, setSourceRect: anchor];
+                    }
+                    let _: () = msg_send![
+                        top_vc,
+                        presentViewController: activity_vc,
+                        animated: Bool::YES,
+                        completion: std::ptr::null_mut::<AnyObject>()
+                    ];
+                }
             })
             .map_err(|e| format!("无法打开 iOS 系统应用选择器: {}", e))?;
         Ok(())

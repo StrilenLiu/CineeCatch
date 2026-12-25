@@ -248,7 +248,12 @@ pub fn run() {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 let initial_cfg = settings_state.get();
-                setup_desktop_features(app, cap_state, &initial_cfg.capture_shortcut)?;
+                setup_desktop_features(
+                    app,
+                    cap_state,
+                    &initial_cfg.capture_shortcut,
+                    &initial_cfg.language,
+                )?;
                 if let Some(main_win) = app.get_webview_window("main") {
                     let _ = main_win.set_title(&format!("CineeCatch v{}", env!("CARGO_PKG_VERSION")));
                     // Explicitly apply crisp 128x128 app icon to main window & Windows 10 taskbar (Item #14)
@@ -381,6 +386,7 @@ pub fn run() {
             p2p::p2p_clear_history,
             p2p::p2p_clear_clipboard,
             p2p::expand_paths_recursive,
+            p2p::expand_paths_with_rel,
             p2p::copy_files_to_clipboard,
             p2p::push_current_clipboard_all,
             p2p::p2p_get_qr_portal,
@@ -535,65 +541,115 @@ pub fn register_desktop_capture_shortcut(
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn build_localized_tray_menu(
+    app: &tauri::AppHandle,
+    lang: &str,
+) -> Result<tauri::menu::Menu<tauri::Wry>, Box<dyn std::error::Error>> {
+    use tauri::menu::{Menu, MenuItem};
+    let is_en = lang.eq_ignore_ascii_case("en");
+    let capture_i = MenuItem::with_id(app, "capture", if is_en { "Screen Capture" } else { "截图快捕" }, true, None::<&str>)?;
+    let board_i = MenuItem::with_id(app, "whiteboard", if is_en { "Whiteboard" } else { "白板涂鸦" }, true, None::<&str>)?;
+    let ocr_i = MenuItem::with_id(app, "ocr", if is_en { "Image OCR" } else { "图转文字" }, true, None::<&str>)?;
+    let sync_i = MenuItem::with_id(app, "airsync", if is_en { "AirSync" } else { "隔空快传" }, true, None::<&str>)?;
+    let guide_i = MenuItem::with_id(app, "guide", if is_en { "User Guide" } else { "使用说明" }, true, None::<&str>)?;
+    let log_i = MenuItem::with_id(app, "changelog", if is_en { "Change Log" } else { "更新日志" }, true, None::<&str>)?;
+    let settings_i = MenuItem::with_id(app, "settings", if is_en { "Settings" } else { "软件设置" }, true, None::<&str>)?;
+    let show_i = MenuItem::with_id(app, "show", if is_en { "Show CineeCatch" } else { "显示主界面" }, true, None::<&str>)?;
+    let quit_i = MenuItem::with_id(app, "quit", if is_en { "Quit" } else { "退出程序" }, true, None::<&str>)?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &capture_i,
+            &board_i,
+            &ocr_i,
+            &sync_i,
+            &guide_i,
+            &log_i,
+            &settings_i,
+            &show_i,
+            &quit_i,
+        ],
+    )?;
+    Ok(menu)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn refresh_desktop_tray_menu(app: &tauri::AppHandle, lang: &str) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        if let Ok(menu) = build_localized_tray_menu(app, lang) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn setup_desktop_features(
     app: &mut tauri::App,
     cap_state: Arc<CaptureState>,
     shortcut_str: &str,
+    lang: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::{
-        menu::{Menu, MenuItem},
         tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
         Emitter,
     };
 
-    let capture_i = MenuItem::with_id(app, "capture", "Capture Screen / 截图", true, None::<&str>)?;
-    let board_i = MenuItem::with_id(app, "whiteboard", "Whiteboard / 白板", true, None::<&str>)?;
-    let settings_i = MenuItem::with_id(app, "settings", "Settings / 设置", true, None::<&str>)?;
-    let show_i = MenuItem::with_id(app, "show", "Show CineeCatch / 主界面", true, None::<&str>)?;
-    let quit_i = MenuItem::with_id(app, "quit", "Quit / 退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&capture_i, &board_i, &settings_i, &show_i, &quit_i])?;
+    let menu = build_localized_tray_menu(app.handle(), lang)?;
 
     let tray_cap_state = cap_state.clone();
     if let Some(default_icon) = app.default_window_icon().cloned() {
-        let _tray = TrayIconBuilder::new()
+        let _tray = TrayIconBuilder::with_id("main-tray")
             .icon(default_icon)
             .tooltip(&format!("CineeCatch v{}", env!("CARGO_PKG_VERSION")))
             .menu(&menu)
-            .on_menu_event(move |app_handle, event| match event.id.as_ref() {
-                "capture" => {
-                    let h = app_handle.clone();
-                    let cs = tray_cap_state.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = capture::trigger_region_capture_flow(h, cs, None, true).await;
-                    });
-                }
-                "whiteboard" => {
+            .on_menu_event(move |app_handle, event| {
+                let show_main = || {
                     if let Some(win) = app_handle.get_webview_window("main") {
                         let _ = win.unminimize();
                         let _ = win.show();
                         let _ = win.set_focus();
                     }
-                    let _ = app_handle.emit("nav://switch-tab", "whiteboard");
-                }
-                "settings" => {
-                    if let Some(win) = app_handle.get_webview_window("main") {
-                        let _ = win.unminimize();
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                };
+                match event.id.as_ref() {
+                    "capture" => {
+                        let h = app_handle.clone();
+                        let cs = tray_cap_state.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = capture::trigger_region_capture_flow(h, cs, None, true).await;
+                        });
                     }
-                    let _ = app_handle.emit("nav://open-settings", true);
-                }
-                "show" => {
-                    if let Some(win) = app_handle.get_webview_window("main") {
-                        let _ = win.unminimize();
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                    "whiteboard" => {
+                        show_main();
+                        let _ = app_handle.emit("nav://switch-tab", "whiteboard");
                     }
+                    "ocr" => {
+                        show_main();
+                        let _ = app_handle.emit("nav://switch-tab", "ocr");
+                    }
+                    "airsync" => {
+                        show_main();
+                        let _ = app_handle.emit("nav://switch-tab", "airsync");
+                    }
+                    "guide" => {
+                        show_main();
+                        let _ = app_handle.emit("nav://open-guide", true);
+                    }
+                    "changelog" => {
+                        show_main();
+                        let _ = app_handle.emit("nav://open-changelog", true);
+                    }
+                    "settings" => {
+                        show_main();
+                        let _ = app_handle.emit("nav://open-settings", true);
+                    }
+                    "show" => {
+                        show_main();
+                    }
+                    "quit" => {
+                        app_handle.exit(0);
+                    }
+                    _ => {}
                 }
-                "quit" => {
-                    app_handle.exit(0);
-                }
-                _ => {}
             })
             .on_tray_icon_event(|tray, event| {
                 if let TrayIconEvent::Click {

@@ -6,10 +6,10 @@ use crate::{
     },
     logger::{log_error, log_info, log_warn},
     p2p::{
-        clean_display_path, list_all_lan_ipv4s, normalize_local_file_path,
+        build_cross_os_dest_path, clean_display_path, list_all_lan_ipv4s, normalize_local_file_path,
         resolve_default_save_dir, resolve_incoming_dest_dir_with_notice, sanitize_filename_pub,
-        send_file_to_peer_with_target, unique_dest_path_pub, P2pState, TransferControl,
-        TransferProgressPayload, TransferRecord,
+        send_file_to_peer_with_target, P2pState, TransferControl, TransferProgressPayload,
+        TransferRecord,
     },
     settings::SettingsState,
 };
@@ -132,6 +132,8 @@ enum RoomEnvelope {
         batch_id: Option<String>,
         #[serde(default)]
         target_dir: Option<String>,
+        #[serde(default)]
+        rel_path: Option<String>,
     },
     #[serde(rename = "window_sync")]
     WindowSync {
@@ -203,6 +205,8 @@ enum RoomEnvelope {
         batch_id: Option<String>,
         #[serde(default)]
         target_dir: Option<String>,
+        #[serde(default)]
+        rel_path: Option<String>,
     },
     #[serde(rename = "relay_progress")]
     RelayProgress {
@@ -252,6 +256,7 @@ struct IncomingAssembly {
     is_auto_sync: bool,
     batch_id: Option<String>,
     target_dir: Option<String>,
+    rel_path: Option<String>,
     end_signaled: bool,
     received_chunks: HashMap<u32, Vec<u8>>,
     received_bytes: u64,
@@ -1129,6 +1134,7 @@ impl CloudRoomState {
                 raw_bytes,
                 Some(data_url),
                 None,
+                None,
                 target_id,
                 target_label,
                 is_auto_sync,
@@ -1215,6 +1221,29 @@ impl CloudRoomState {
     pub async fn send_file_internal(
         &self,
         file_path: String,
+        target_id: Option<String>,
+        target_label: String,
+        is_auto_sync: bool,
+        batch_id: Option<String>,
+        target_dir: Option<String>,
+    ) -> Result<(), String> {
+        self.send_file_internal_with_rel(
+            file_path,
+            None,
+            target_id,
+            target_label,
+            is_auto_sync,
+            batch_id,
+            target_dir,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_file_internal_with_rel(
+        &self,
+        file_path: String,
+        rel_path: Option<String>,
         target_id: Option<String>,
         target_label: String,
         is_auto_sync: bool,
@@ -1318,6 +1347,7 @@ impl CloudRoomState {
                     &name,
                     Some(tid.as_str()),
                     &file_path,
+                    rel_path.as_deref(),
                     None,
                     is_auto_sync,
                     batch_id.clone(),
@@ -1357,6 +1387,7 @@ impl CloudRoomState {
             raw_bytes,
             None,
             Some(clean_path),
+            rel_path,
             target_id,
             target_label,
             is_auto_sync,
@@ -1374,6 +1405,7 @@ impl CloudRoomState {
         raw_bytes: Vec<u8>,
         image_preview_data_url: Option<String>,
         local_file_path: Option<String>,
+        rel_path: Option<String>,
         target_id: Option<String>,
         target_label: String,
         is_auto_sync: bool,
@@ -1611,6 +1643,7 @@ impl CloudRoomState {
                         is_auto_sync,
                         batch_id: batch_id.clone(),
                         target_dir: target_dir.clone(),
+                        rel_path: rel_path.clone(),
                     };
                     if let Ok(offer_pkt) = encrypt_envelope(&cipher_key, &offer) {
                         let _ = client
@@ -1797,6 +1830,7 @@ impl CloudRoomState {
             is_auto_sync,
             batch_id: batch_id.clone(),
             target_dir: target_dir.clone(),
+            rel_path: rel_path.clone(),
         };
         let start_pkt = encrypt_envelope(&cipher_key, &start_env)?;
         let _ = client.publish(&topic, QoS::AtMostOnce, false, start_pkt.clone()).await;
@@ -2283,8 +2317,18 @@ async fn try_finalize_assembly_if_complete(
         .await;
         fallback_notice = dir_notice;
         let safe_name = sanitize_filename_pub(&asm.file_name);
-        let dest = unique_dest_path_pub(&dir, &safe_name);
-        let part_path = dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
+        let (dest, compat_notice) =
+            build_cross_os_dest_path(&dir, &safe_name, asm.rel_path.as_deref());
+        if let Some(cn) = compat_notice {
+            let _ = state.app_handle.emit("p2p://notice", cn.clone());
+            fallback_notice = Some(match fallback_notice {
+                Some(prev) => format!("{}；{}", prev, cn),
+                None => cn,
+            });
+        }
+        let part_dir = dest.parent().unwrap_or(&dir);
+        let _ = tokio::fs::create_dir_all(part_dir).await;
+        let part_path = part_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
 
         let write_ok = tokio::fs::write(&part_path, &full_data).await.is_ok()
             && tokio::fs::rename(&part_path, &dest).await.is_ok();
@@ -2698,6 +2742,7 @@ async fn handle_decrypted_envelope(
             is_auto_sync,
             batch_id,
             target_dir,
+            rel_path,
         } => {
             if sender_id == my_id {
                 return;
@@ -2752,6 +2797,7 @@ async fn handle_decrypted_envelope(
                         is_auto_sync,
                         batch_id,
                         target_dir,
+                        rel_path,
                         end_signaled: false,
                         received_chunks: disk_pieces,
                         received_bytes: disk_bytes,
@@ -3011,6 +3057,7 @@ async fn handle_decrypted_envelope(
             is_auto_sync,
             batch_id,
             target_dir,
+            rel_path,
         } => {
             if sender_id == my_id {
                 return;
@@ -3325,12 +3372,38 @@ async fn handle_decrypted_envelope(
                     .await;
                     fallback_notice = dir_notice;
                     let safe_name = sanitize_filename_pub(&file_name);
-                    let dest = unique_dest_path_pub(&dir, &safe_name);
+                    let (dest, compat_notice) =
+                        build_cross_os_dest_path(&dir, &safe_name, rel_path.as_deref());
+                    if let Some(cn) = compat_notice {
+                        let _ = dl_state.app_handle.emit("p2p://notice", cn.clone());
+                        fallback_notice = Some(match fallback_notice {
+                            Some(prev) => format!("{}；{}", prev, cn),
+                            None => cn,
+                        });
+                    }
+                    let part_dir = dest.parent().unwrap_or(&dir);
+                    let _ = tokio::fs::create_dir_all(part_dir).await;
                     let part_path =
-                        dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
+                        part_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
                     if tokio::fs::write(&part_path, &full_data).await.is_ok()
                         && tokio::fs::rename(&part_path, &dest).await.is_ok()
                     {
+                        #[cfg(target_os = "ios")]
+                        if !is_auto_sync
+                            && target_dir
+                                .as_deref()
+                                .map(|s| s == "__DOWNLOADS__" || s.eq_ignore_ascii_case("Downloads"))
+                                .unwrap_or(false)
+                        {
+                            let (_, used_fallback) =
+                                crate::p2p::resolve_os_downloads_dir_with_flag(&dl_state.app_handle);
+                            if used_fallback {
+                                crate::p2p::ios_offer_icloud_downloads_export(
+                                    &dl_state.app_handle,
+                                    &dest,
+                                );
+                            }
+                        }
                         let saved_str = clean_display_path(&dest);
                         if is_auto_sync {
                             if auto_apply {
@@ -3450,13 +3523,22 @@ pub async fn cloud_send_clipboard(
 pub async fn cloud_send_file(
     cloud: tauri::State<'_, Arc<CloudRoomState>>,
     file_path: String,
+    rel_path: Option<String>,
     target_id: Option<String>,
     target_label: String,
     batch_id: Option<String>,
     target_dir: Option<String>,
 ) -> Result<(), String> {
     cloud
-        .send_file_internal(file_path, target_id, target_label, false, batch_id, target_dir)
+        .send_file_internal_with_rel(
+            file_path,
+            rel_path,
+            target_id,
+            target_label,
+            false,
+            batch_id,
+            target_dir,
+        )
         .await
 }
 
