@@ -1085,16 +1085,44 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
                     }}
                   />
                 </span>
-                <input
-                  type="range"
-                  min={1}
-                  max={12}
-                  step={1}
-                  value={Math.max(1, Math.min(12, strokeWidth))}
-                  onChange={(e) => setStrokeWidth(Number(e.target.value))}
+                <div
+                  className="custom-stroke-slider"
+                  role="slider"
+                  aria-label="Stroke Width"
+                  aria-valuemin={1}
+                  aria-valuemax={12}
+                  aria-valuenow={Math.max(1, Math.min(12, strokeWidth))}
                   title={`${strokeWidth}px`}
-                  className="stroke-slider"
-                />
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    const el = e.currentTarget;
+                    try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+                    const rect = el.getBoundingClientRect();
+                    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                    setStrokeWidth(Math.round(1 + frac * 11));
+                  }}
+                  onPointerMove={(e) => {
+                    if ((e.buttons & 1) === 0) return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                    setStrokeWidth(Math.round(1 + frac * 11));
+                  }}
+                >
+                  <div className="custom-stroke-track">
+                    <div
+                      className="custom-stroke-fill"
+                      style={{
+                        width: `${((Math.max(1, Math.min(12, strokeWidth)) - 1) / 11) * 100}%`,
+                      }}
+                    />
+                  </div>
+                  <div
+                    className="custom-stroke-thumb"
+                    style={{
+                      left: `${((Math.max(1, Math.min(12, strokeWidth)) - 1) / 11) * 100}%`,
+                    }}
+                  />
+                </div>
               </div>
             )}
 

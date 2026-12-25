@@ -41,6 +41,10 @@ pub struct CapturedScreenPayload {
     #[serde(default)]
     pub monitor_y: i32,
     #[serde(default)]
+    pub cursor_x: Option<f32>,
+    #[serde(default)]
+    pub cursor_y: Option<f32>,
+    #[serde(default)]
     pub snap_rects: Vec<SnapRect>,
 }
 
@@ -876,12 +880,37 @@ fn collect_snap_rects(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<Sna
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return BOOL(1);
         }
-        // CRITICAL: Skip all windows owned by our own process PID!
-        // Calling GetWindowTextW / GetTitleBarInfo / EnumChildWindows from a worker thread
-        // on our own WebView2 main window sends synchronous WM_GETTEXT to the GUI thread -> Win32 deadlock when hide_main=false!
+        // CRITICAL: For windows owned by our own process PID, NEVER call GetWindowTextW / GetTitleBarInfo / EnumChildWindows
+        // from a worker thread (sends synchronous WM_GETTEXT to our GUI thread -> Win32 deadlock when hide_main=false!).
+        // Instead, safely read ONLY DwmGetWindowAttribute / GetWindowRect so CineeCatch itself still auto-snaps! (Item #5)
         let mut win_pid: u32 = 0;
         let _ = GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
         if win_pid == std::process::id() {
+            let mut own_r = RECT::default();
+            let got_own = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut own_r as *mut RECT as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+                || GetWindowRect(hwnd, &mut own_r).is_ok();
+            if got_own {
+                if let Some((x, y, w, h)) =
+                    clamp_rect(own_r, ctx.mon_x, ctx.mon_y, ctx.mon_w, ctx.mon_h)
+                {
+                    if w < ctx.mon_w as f32 * 0.99 || h < ctx.mon_h as f32 * 0.99 {
+                        ctx.rects.push(SnapRect {
+                            x,
+                            y,
+                            width: w,
+                            height: h,
+                            label: "CineeCatch".to_string(),
+                            kind: "window".to_string(),
+                        });
+                    }
+                }
+            }
             return BOOL(1);
         }
         // Skip UWP/DWM cloaked (hidden virtual desktop) windows
@@ -1009,6 +1038,31 @@ fn collect_snap_rects(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<Sna
 }
 
 #[cfg(target_os = "macos")]
+static MACOS_SCREEN_PERM_PROMPTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn macos_preflight_screen_capture() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+    }
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_request_screen_capture_once() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+    if MACOS_SCREEN_PERM_PROMPTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
+#[cfg(target_os = "macos")]
 fn collect_snap_rects_macos(
     mon_x_phys: i32,
     mon_y_phys: i32,
@@ -1016,6 +1070,16 @@ fn collect_snap_rects_macos(
     mon_h: u32,
     scale_factor: f32,
 ) -> Vec<SnapRect> {
+    if !macos_preflight_screen_capture() {
+        return vec![SnapRect {
+            x: 0.0,
+            y: 0.0,
+            width: mon_w as f32,
+            height: mon_h as f32,
+            label: "Full Screen / 整屏".to_string(),
+            kind: "screen".to_string(),
+        }];
+    }
     use std::ffi::{c_char, c_void, CStr};
 
     #[repr(C)]
@@ -1335,6 +1399,7 @@ fn capture_monitor_snapshot(_app: &AppHandle, monitor_id: Option<i32>) -> Result
                 .and_then(|m| m.scale_factor().ok())
                 .unwrap_or(1.0);
             let data_url = encode_rgba_to_png_data_url(&canvas)?;
+            let (cursor_x, cursor_y) = current_cursor_relative(min_x, min_y);
             return Ok(CapturedScreenPayload {
                 image_base64: data_url,
                 width: total_w,
@@ -1343,6 +1408,8 @@ fn capture_monitor_snapshot(_app: &AppHandle, monitor_id: Option<i32>) -> Result
                 monitor_name: format!("Merged {} Displays", monitors.len()),
                 monitor_x: min_x,
                 monitor_y: min_y,
+                cursor_x,
+                cursor_y,
                 snap_rects: all_rects,
             });
         }
@@ -1375,6 +1442,7 @@ fn capture_monitor_snapshot(_app: &AppHandle, monitor_id: Option<i32>) -> Result
         RgbaImage::from_raw(w, h, raw).ok_or_else(|| "转换屏幕像素缓冲区失败".to_string())?;
 
     let data_url = encode_rgba_to_png_data_url(&rgba)?;
+    let (cursor_x, cursor_y) = current_cursor_relative(mon_x, mon_y);
     Ok(CapturedScreenPayload {
         image_base64: data_url,
         width: w,
@@ -1383,14 +1451,43 @@ fn capture_monitor_snapshot(_app: &AppHandle, monitor_id: Option<i32>) -> Result
         monitor_name: target.name().unwrap_or_else(|_| "Display".to_string()),
         monitor_x: mon_x,
         monitor_y: mon_y,
+        cursor_x,
+        cursor_y,
         snap_rects,
     })
+}
+
+/// Capture current cursor position in physical screen coordinates relative to monitor origin (Item #5)
+fn current_cursor_relative(mon_x: i32, mon_y: i32) -> (Option<f32>, Option<f32>) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            return (Some((pt.x - mon_x) as f32), Some((pt.y - mon_y) as f32));
+        }
+        (None, None)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (mon_x, mon_y);
+        (None, None)
+    }
 }
 
 /// Native macOS 10.15+ (Intel & Apple Silicon) screen snapshot using `/usr/sbin/screencapture -x`
 /// Avoids linking macOS 12.3+ `ScreenCaptureKit.framework` so legacy Intel Macs launch cleanly!
 #[cfg(target_os = "macos")]
 fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<i32>) -> Result<CapturedScreenPayload, String> {
+    // Check macOS TCC Screen Recording permission BEFORE calling /usr/sbin/screencapture so we NEVER loop prompts! (Item #3)
+    if !macos_preflight_screen_capture() {
+        let _ = macos_request_screen_capture_once();
+        return Err(
+            "[MACOS_SCREEN_PERM] macOS 录屏权限未生效（升级版本后旧签名缓存会导致勾选无效）。请点击「重置录屏权限」或在「系统设置 → 隐私与安全性 → 录屏」中先点「-」移除 CineeCatch 再重新添加并重启应用。"
+                .to_string(),
+        );
+    }
     // Special mode -2: Multi-monitor MERGED capture arranged by monitor layout (transparent empty space in PNG!)
     if monitor_id == Some(-2) {
         if let Ok(avail) = app.available_monitors() {
@@ -1455,6 +1552,7 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<i32>) -> Result<
                         }
                     }
                     let data_url = encode_rgba_to_png_data_url(&canvas)?;
+                    let (cursor_x, cursor_y) = current_cursor_relative(min_x, min_y);
                     return Ok(CapturedScreenPayload {
                         image_base64: data_url,
                         width: total_w,
@@ -1463,6 +1561,8 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<i32>) -> Result<
                         monitor_name: format!("Merged {} Displays", avail.len()),
                         monitor_x: min_x,
                         monitor_y: min_y,
+                        cursor_x,
+                        cursor_y,
                         snap_rects: all_rects,
                     });
                 }
@@ -1515,6 +1615,7 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<i32>) -> Result<
 
     let data_url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
     let snap_rects = collect_snap_rects_macos(monitor_x, monitor_y, w, h, scale_factor);
+    let (cursor_x, cursor_y) = current_cursor_relative(monitor_x, monitor_y);
     Ok(CapturedScreenPayload {
         image_base64: data_url,
         width: w,
@@ -1523,6 +1624,8 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<i32>) -> Result<
         monitor_name: format!("Display {}", display_idx),
         monitor_x,
         monitor_y,
+        cursor_x,
+        cursor_y,
         snap_rects,
     })
 }
@@ -1845,9 +1948,41 @@ pub fn overlay_ready_show(app: AppHandle) {
     if let Some(overlay) = app.get_webview_window("capture-overlay") {
         let _ = overlay.show();
         let _ = overlay.set_focus();
+        // On Windows, force foreground activation so pointermove auto-snap works immediately without needing a click! (Item #5)
+        #[cfg(target_os = "windows")]
+        if let Ok(hwnd) = overlay.hwnd() {
+            #[link(name = "user32")]
+            extern "system" {
+                fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe {
+                let _ = SetForegroundWindow(hwnd.0 as *mut std::ffi::c_void);
+            }
+        }
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let _ = app;
+}
+
+/// Reset stale ad-hoc macOS Screen Recording TCC entry and re-open System Settings (Item #3)
+#[tauri::command]
+pub fn macos_reset_screen_capture_permission() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        MACOS_SCREEN_PERM_PROMPTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::process::Command::new("/usr/bin/tccutil")
+            .args(["reset", "ScreenCapture", "com.strilen.cineecatch"])
+            .status();
+        let _ = macos_request_screen_capture_once();
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            .spawn();
+        Ok("已清除旧版录屏签名缓存并打开系统设置，请重新勾选 CineeCatch 后重启应用".to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok("仅 macOS 需要重置录屏权限".to_string())
+    }
 }
 
 #[tauri::command]

@@ -125,10 +125,11 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.22.0"
+  // Keep OS window title strictly "CineeCatch v0.23.0" & expose data-lang for CSS layout centering (Item #15)
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.22.0";
+      document.title = "CineeCatch v0.23.0";
+      document.documentElement.dataset.lang = lang;
     }
   }, [isCaptureOverlay, lang]);
 
@@ -683,6 +684,7 @@ export const App: React.FC = () => {
         {activeTab === "airsync" && (
           <AirSyncView
             lang={lang}
+            uiMode={appSettings.ui_mode || "standard"}
             platform={platform}
             stagedImage={stagedP2pImage}
             stagedText={stagedP2pText}

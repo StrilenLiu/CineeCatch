@@ -88,7 +88,11 @@ export interface CapturedScreenPayload {
   width: number;
   height: number;
   scale_factor: number;
-  monitor_name: string;
+  monitor_name?: string;
+  monitor_x?: number;
+  monitor_y?: number;
+  cursor_x?: number | null;
+  cursor_y?: number | null;
   snap_rects?: SnapRect[];
 }
 

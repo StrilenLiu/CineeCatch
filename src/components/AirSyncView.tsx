@@ -80,6 +80,7 @@ import { getText } from "../i18n";
 
 interface AirSyncViewProps {
   lang: LangCode;
+  uiMode?: "standard" | "compact";
   platform: PlatformInfo;
   stagedImage: string | null;
   stagedText: string;
@@ -132,47 +133,44 @@ function baseName(p: string): string {
   return p.split(/[\\/]/).pop() || p;
 }
 
-function hitTestDropElement(x: number, y: number, os: string): Element | null {
+function hitTestDropElement(x: number, y: number, _os: string): Element | null {
   const dpr = window.devicePixelRatio || 1;
-  // On macOS & Linux, Tauri v2 onDragDropEvent already delivers logical CSS coordinates (x, y);
-  // dividing by dpr FIRST on macOS Retina (dpr=2) shifted hits onto the wrong peer card! (Item #14)
+  // Tauri v2 onDragDropEvent delivers PhysicalPosition(x, y) on Windows, macOS Retina, and Linux!
+  // Always test logical CSS coordinates (x / dpr, y / dpr) FIRST so macOS Retina (dpr=2) hits the exact peer card! (Item #11)
   const candidates: Array<[number, number]> =
-    os === "macos" || os === "linux"
+    dpr > 1.01
       ? [
-          [x, y],
           [x / dpr, y / dpr],
+          [x, y],
         ]
-      : [
-          [x / dpr, y / dpr],
-          [x, y],
-        ];
+      : [[x, y]];
+
+  const peerCards = Array.from(document.querySelectorAll("[data-drop-peer-id]"));
+  const otherZones = Array.from(document.querySelectorAll("[data-drop-zone]"));
+
   for (const [cx, cy] of candidates) {
-    if (
-      cx < 0 ||
-      cy < 0 ||
-      cx > window.innerWidth ||
-      cy > window.innerHeight
-    ) {
+    if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) {
       continue;
     }
+    // 1. Prioritize exact peer card bounding box hit test (generous 8px pad) so peer cards are NEVER shadowed by container zones!
+    for (const card of peerCards) {
+      const r = card.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (cx >= r.left - 8 && cx <= r.right + 8 && cy >= r.top - 8 && cy <= r.bottom + 8) {
+        return card;
+      }
+    }
+    // 2. Fallback to DOM elementFromPoint
     const el = document.elementFromPoint(cx, cy);
     if (el) {
       const hit = el.closest("[data-drop-peer-id], [data-drop-zone]");
       if (hit) return hit;
     }
-    // Generous bounding-box hit test for all peer cards & action zones
-    const zones = document.querySelectorAll(
-      "[data-drop-peer-id], [data-drop-zone]"
-    );
-    for (const z of Array.from(zones)) {
+    // 3. Fallback to other drop zones bounding boxes
+    for (const z of otherZones) {
       const r = z.getBoundingClientRect();
-      const pad = z.hasAttribute("data-drop-peer-id") ? 10 : 6;
-      if (
-        cx >= r.left - pad &&
-        cx <= r.right + pad &&
-        cy >= r.top - pad &&
-        cy <= r.bottom + pad
-      ) {
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (cx >= r.left - 6 && cx <= r.right + 6 && cy >= r.top - 6 && cy <= r.bottom + 6) {
         return z;
       }
     }
@@ -294,6 +292,7 @@ function computeCheckedIds(deviceIds: string[]): string[] {
 
 export const AirSyncView: React.FC<AirSyncViewProps> = ({
   lang,
+  uiMode = "standard",
   platform,
   stagedImage,
   stagedText,
@@ -1208,8 +1207,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
         const targetDirToUse = activeTargetDirRef.current.trim() || null;
 
-        // Proactively warn sender if selected target directory syntax doesn't match target peer's OS (Items #10 & #13)
-        if (i === 0 && targetDirToUse) {
+        // Proactively warn sender if selected target directory syntax doesn't match target peer's OS (skip built-in __DOWNLOADS__!)
+        if (i === 0 && targetDirToUse && targetDirToUse !== "__DOWNLOADS__") {
           const isWinPath = /^[A-Za-z]:/.test(targetDirToUse);
           const isUnixPath = targetDirToUse.startsWith("/") && !targetDirToUse.startsWith("//");
           const allTargetOses = [
@@ -1240,6 +1239,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 ip: peer.ip,
                 port: peer.http_port,
                 peerName: peer.device_name,
+                targetId: peer.device_id,
                 filePath,
                 pinCode: peerPinInput || undefined,
                 batchId,
@@ -1661,6 +1661,21 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             onClick={() => handleSelectTargetDir("")}
           >
             {t.sync.targetDirDefault}
+          </button>
+          <button
+            className={`dir-tag-chip ${activeTargetDir === "__DOWNLOADS__" ? "active" : ""}`}
+            title={
+              lang === "zh"
+                ? "保存到各系统默认下载目录（iOS 优先保存至 iCloud 云盘下载目录）"
+                : "Save to each OS default Downloads folder (iCloud Drive Downloads on iOS)"
+            }
+            onClick={() =>
+              handleSelectTargetDir(
+                activeTargetDir === "__DOWNLOADS__" ? "" : "__DOWNLOADS__"
+              )
+            }
+          >
+            Downloads
           </button>
           {targetDirTags.map((dir) => (
             <div
@@ -2128,7 +2143,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       </span>
                     ))}
                   </div>
-                  {!platform.is_mobile && liveClip.file_paths.length > 0 && (
+                  {liveClip.file_paths.length > 0 && (
                     <div className="action-btn-group">
                       <button
                         className="btn btn-sm btn-outline btn-pill"
@@ -2144,20 +2159,22 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       >
                         <ExternalLink size={13} /> {t.sync.openFile}
                       </button>
-                      <button
-                        className="btn btn-sm btn-outline btn-pill"
-                        onClick={(e) => {
-                          if (liveClip.file_paths.length > 1) {
-                            openBatchMenuAt(e, "folder", liveClip.file_paths);
-                          } else {
-                            openFileFolder(liveClip.file_paths[0]).catch(
-                              (err) => onToast(String(err), "error")
-                            );
-                          }
-                        }}
-                      >
-                        <FolderOpen size={13} /> {t.sync.openFolder}
-                      </button>
+                      {!platform.is_mobile && (
+                        <button
+                          className="btn btn-sm btn-outline btn-pill"
+                          onClick={(e) => {
+                            if (liveClip.file_paths.length > 1) {
+                              openBatchMenuAt(e, "folder", liveClip.file_paths);
+                            } else {
+                              openFileFolder(liveClip.file_paths[0]).catch(
+                                (err) => onToast(String(err), "error")
+                              );
+                            }
+                          }}
+                        >
+                          <FolderOpen size={13} /> {t.sync.openFolder}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -2374,7 +2391,13 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               rows={3}
               className="resizable-beam-textarea"
               title={t.sync.textPlaceholder}
-              placeholder={lang === "zh" ? "暂无文字" : "No text yet"}
+              placeholder={
+                uiMode === "compact"
+                  ? ""
+                  : lang === "zh"
+                  ? "暂无文字"
+                  : "No text yet"
+              }
               value={stagedText}
               onChange={(e) => onSetStagedText(e.target.value)}
             />
@@ -2601,24 +2624,23 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                         </>
                       )}
 
-                      {item.kind === "file" &&
-                        allPaths.length > 0 &&
-                        !platform.is_mobile && (
-                          <>
-                            <button
-                              className="btn btn-sm btn-outline btn-pill"
-                              onClick={(e) => {
-                                if (isMulti) {
-                                  openBatchMenuAt(e, "open", allPaths);
-                                } else {
-                                  openReceivedFile(allPaths[0]).catch((err) =>
-                                    onToast(String(err), "error")
-                                  );
-                                }
-                              }}
-                            >
-                              <ExternalLink size={13} /> {t.sync.openFile}
-                            </button>
+                      {item.kind === "file" && allPaths.length > 0 && (
+                        <>
+                          <button
+                            className="btn btn-sm btn-outline btn-pill"
+                            onClick={(e) => {
+                              if (isMulti) {
+                                openBatchMenuAt(e, "open", allPaths);
+                              } else {
+                                openReceivedFile(allPaths[0]).catch((err) =>
+                                  onToast(String(err), "error")
+                                );
+                              }
+                            }}
+                          >
+                            <ExternalLink size={13} /> {t.sync.openFile}
+                          </button>
+                          {!platform.is_mobile && (
                             <button
                               className="btn btn-sm btn-outline btn-pill"
                               onClick={(e) => {
@@ -2633,18 +2655,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                             >
                               <FolderOpen size={14} /> {t.sync.openFolder}
                             </button>
-                            {item.direction === "outgoing" && (
-                              <button
-                                className="btn btn-sm btn-outline btn-pill"
-                                disabled={sending}
-                                title={t.sync.resendBtn}
-                                onClick={() => executeSendFilePaths(allPaths)}
-                              >
-                                <RotateCcw size={13} /> {t.sync.resendBtn}
-                              </button>
-                            )}
-                          </>
-                        )}
+                          )}
+                          {item.direction === "outgoing" && (
+                            <button
+                              className="btn btn-sm btn-outline btn-pill"
+                              disabled={sending}
+                              title={t.sync.resendBtn}
+                              onClick={() => executeSendFilePaths(allPaths)}
+                            >
+                              <RotateCcw size={13} /> {t.sync.resendBtn}
+                            </button>
+                          )}
+                        </>
+                      )}
                     </div>
                   </div>
                 );

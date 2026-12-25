@@ -118,6 +118,11 @@ export async function overlayReadyShow(): Promise<void> {
   return invoke<void>("overlay_ready_show");
 }
 
+export async function macosResetScreenCapturePermission(): Promise<string> {
+  if (!isTauriRuntime()) return "";
+  return invoke<string>("macos_reset_screen_capture_permission");
+}
+
 export async function getAppLogs(): Promise<LogEntry[]> {
   if (!isTauriRuntime()) return [];
   return invoke<LogEntry[]>("get_app_logs");
@@ -306,29 +311,50 @@ export async function pickLocalImageAsDataUrl(): Promise<{
   };
 }
 
+let mobilePickerBusy = false;
+
 async function stageDialogPathsOnMobile(rawPaths: string[]): Promise<string[]> {
   const isMobileEnv = /Android|iPhone|iPad/i.test(navigator.userAgent);
   if (!isMobileEnv) return rawPaths;
+
+  // Fast Rust-side streaming copy first (ZERO JS RAM / ZERO base64 -> prevents iOS black-screen OOM! Item #2)
+  try {
+    const rustStaged = await invoke<string[]>("stage_mobile_file_paths", {
+      paths: rawPaths,
+    });
+    if (rustStaged && rustStaged.length === rawPaths.length) {
+      return rustStaged;
+    }
+  } catch {
+    // Fall back to chunked JS streaming below if URI is Android content://
+  }
 
   const staged: string[] = [];
   for (const raw of rawPaths) {
     try {
       const bytes = await readFile(raw);
-      const parts: string[] = [];
-      const chunkSize = 0x8000;
-      for (let i = 0; i < bytes.length; i += chunkSize) {
-        parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
-      }
-      const b64 = btoa(parts.join(""));
       const decoded = decodeURIComponent(raw.replace(/^file:\/\//i, ""));
       const fname = decoded.split(/[\\/]/).pop() || `file_${Date.now()}.bin`;
-      const stagedPath = await invoke<string>("stage_temp_upload_file", {
-        fileName: fname,
-        base64Data: b64,
-      });
+      const uploadId = makeId();
+      const SLICE = 1536 * 1024; // 1.5MB chunks (multiple of 3 bytes for clean base64)
+      let stagedPath = "";
+      for (let off = 0; off < bytes.length || (bytes.length === 0 && off === 0); off += SLICE) {
+        const sub = bytes.subarray(off, Math.min(bytes.length, off + SLICE));
+        const parts: string[] = [];
+        const step = 0x8000;
+        for (let i = 0; i < sub.length; i += step) {
+          parts.push(String.fromCharCode(...sub.subarray(i, i + step)));
+        }
+        stagedPath = await invoke<string>("stage_temp_upload_chunk", {
+          uploadId,
+          fileName: fname,
+          base64Chunk: btoa(parts.join("")),
+          append: off > 0,
+        });
+        if (bytes.length === 0) break;
+      }
       staged.push(stagedPath);
     } catch {
-      // Fallback to normalized local path if plugin-fs didn't need staging
       const clean = raw.startsWith("file://")
         ? decodeURIComponent(raw.replace(/^file:\/\//i, ""))
         : raw;
@@ -339,32 +365,42 @@ async function stageDialogPathsOnMobile(rawPaths: string[]): Promise<string[]> {
 }
 
 export async function pickFilesForTransfer(): Promise<string[]> {
-  if (!isTauriRuntime()) return [];
-  const selected = await open({
-    multiple: true,
-    directory: false,
-  });
-  if (!selected) return [];
-  const list = Array.isArray(selected) ? selected : [selected];
-  return stageDialogPathsOnMobile(list);
+  if (!isTauriRuntime() || mobilePickerBusy) return [];
+  mobilePickerBusy = true;
+  try {
+    const selected = await open({
+      multiple: true,
+      directory: false,
+    });
+    if (!selected) return [];
+    const list = Array.isArray(selected) ? selected : [selected];
+    return await stageDialogPathsOnMobile(list);
+  } finally {
+    mobilePickerBusy = false;
+  }
 }
 
 /** Native Photo Library picker (on iOS, Tauri plugin-dialog opens PHPickerViewController directly without 3-option sheet!) */
 export async function pickPhotosNative(): Promise<string[]> {
-  if (!isTauriRuntime()) return [];
-  const selected = await open({
-    multiple: true,
-    directory: false,
-    filters: [
-      {
-        name: "Photos",
-        extensions: ["png", "jpg", "jpeg", "heic", "webp", "gif", "mov", "mp4"],
-      },
-    ],
-  });
-  if (!selected) return [];
-  const list = Array.isArray(selected) ? selected : [selected];
-  return stageDialogPathsOnMobile(list);
+  if (!isTauriRuntime() || mobilePickerBusy) return [];
+  mobilePickerBusy = true;
+  try {
+    const selected = await open({
+      multiple: true,
+      directory: false,
+      filters: [
+        {
+          name: "Photos",
+          extensions: ["png", "jpg", "jpeg", "heic", "webp", "gif", "mov", "mp4"],
+        },
+      ],
+    });
+    if (!selected) return [];
+    const list = Array.isArray(selected) ? selected : [selected];
+    return await stageDialogPathsOnMobile(list);
+  } finally {
+    mobilePickerBusy = false;
+  }
 }
 
 export async function copyFilesToDirectory(
@@ -385,20 +421,29 @@ export async function stageBrowserFilesToTemp(
 ): Promise<string[]> {
   const arr = Array.from(files);
   const paths: string[] = [];
+  const SLICE = 1536 * 1024; // 1.5MB streaming chunks so large iOS videos/photos NEVER OOM WKWebView! (Item #2)
   for (const f of arr) {
-    // Convert via ArrayBuffer in clean 32KB slices so huge photos/videos never corrupt Base64!
-    const buf = await f.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    const parts: string[] = [];
-    const chunkSize = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+    const fname = f.name || `photo_${Date.now()}.jpg`;
+    const uploadId = makeId();
+    let stagedPath = "";
+    const total = f.size;
+    for (let off = 0; off < total || (total === 0 && off === 0); off += SLICE) {
+      const blob = f.slice(off, Math.min(total, off + SLICE));
+      const buf = await blob.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      const parts: string[] = [];
+      const chunkSize = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+      }
+      stagedPath = await invoke<string>("stage_temp_upload_chunk", {
+        uploadId,
+        fileName: fname,
+        base64Chunk: btoa(parts.join("")),
+        append: off > 0,
+      });
+      if (total === 0) break;
     }
-    const b64 = btoa(parts.join(""));
-    const stagedPath = await invoke<string>("stage_temp_upload_file", {
-      fileName: f.name || `photo_${Date.now()}.jpg`,
-      base64Data: b64,
-    });
     paths.push(stagedPath);
   }
   return paths;
@@ -707,6 +752,7 @@ export async function p2pSendFile(params: {
   ip: string;
   port: number;
   peerName: string;
+  targetId?: string | null;
   filePath: string;
   pinCode?: string;
   batchId?: string | null;
@@ -716,6 +762,7 @@ export async function p2pSendFile(params: {
     ip: params.ip,
     port: params.port,
     peerName: params.peerName,
+    targetId: params.targetId ?? null,
     filePath: params.filePath,
     pinCode: params.pinCode ?? null,
     batchId: params.batchId ?? null,

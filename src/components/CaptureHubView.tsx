@@ -22,8 +22,10 @@ import type {
 import {
   captureFullscreen,
   copyImageToClipboard,
+  copyTextToClipboard,
   formatCineeCatchFilename,
   listMonitors,
+  macosResetScreenCapturePermission,
   pickLocalImageAsDataUrl,
   readImageFromClipboard,
   saveImageWithDialog,
@@ -75,6 +77,15 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
   const [hideWindowOnCapture, setHideWindowOnCapture] =
     useState(hideMainDefault);
   const [busy, setBusy] = useState(false);
+  const [macosPermNeeded, setMacosPermNeeded] = useState(false);
+  const [iosShortcutName, setIosShortcutName] = useState<string>(() => {
+    try {
+      return localStorage.getItem("cineecatch_ios_shortcut_name") || "CineeCatch截屏";
+    } catch {
+      return "CineeCatch截屏";
+    }
+  });
+  const [iosShortcutGuideOpen, setIosShortcutGuideOpen] = useState(false);
 
   const [previewCtxMenu, setPreviewCtxMenu] = useState<{
     x: number;
@@ -275,61 +286,61 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
     if (!shortcutCaptureReq) return;
     let cancelled = false;
     (async () => {
-      // Wait briefly for iOS Shortcuts to finish writing screenshot to UIPasteboard
-      await new Promise((r) => setTimeout(r, 180));
-      if (cancelled) return;
-      try {
-        const clipImg = await Promise.race([
-          readImageFromClipboard(),
-          new Promise<string>((_, rej) => setTimeout(() => rej("timeout"), 1800)),
-        ]);
+      // Retry reading UIPasteboard up to 5 times (iOS 16+ Paste banner takes ~300-800ms before image is readable)
+      let clipImg = "";
+      for (let attempt = 0; attempt < 5; attempt++) {
+        await new Promise((r) => setTimeout(r, attempt === 0 ? 220 : 300));
         if (cancelled) return;
-        if (!clipImg) {
-          onToast(
-            lang === "zh"
-              ? "未检测到剪贴板截图，请确认快捷指令包含「截屏 -> 拷贝到剪贴板」"
-              : "No screenshot in clipboard — ensure Shortcut runs Screenshot -> Copy",
-            "info"
-          );
-          return;
+        try {
+          const got = await Promise.race([
+            readImageFromClipboard(),
+            new Promise<string>((_, rej) => setTimeout(() => rej("timeout"), 1500)),
+          ]);
+          if (got) {
+            clipImg = got;
+            break;
+          }
+        } catch {
+          // retry
         }
-        if (shortcutCaptureReq.mode === "full") {
-          onImageCaptured(
-            clipImg,
-            lang === "zh" ? "快捷指令全屏截图" : "Shortcut Fullscreen"
-          );
-          onToast(
-            lang === "zh"
-              ? "已通过快捷指令自动载入全屏截图"
-              : "Loaded fullscreen screenshot via iOS Shortcuts",
-            "success"
-          );
-        } else {
-          const defW = Math.round(window.innerWidth * 0.76);
-          const defH = Math.round(window.innerHeight * 0.44);
-          setMobileBox({
-            x: Math.round((window.innerWidth - defW) / 2),
-            y: Math.round((window.innerHeight - defH) / 2),
-            w: defW,
-            h: defH,
-          });
-          setMobileCropSrc(clipImg);
-          onToast(
-            lang === "zh"
-              ? "已通过快捷指令载入系统截图，请框选区域"
-              : "Loaded screenshot via Shortcut — drag to crop",
-            "success"
-          );
-        }
-      } catch {
-        if (!cancelled) {
-          onToast(
-            lang === "zh"
-              ? "读取剪贴板截图超时，请重试或点击「粘贴剪贴板图像」"
-              : "Timed out reading clipboard screenshot",
-            "info"
-          );
-        }
+      }
+      if (cancelled) return;
+      if (!clipImg) {
+        onToast(
+          lang === "zh"
+            ? "未检测到剪贴板截图，请确认快捷指令包含「截屏 → 拷贝到剪贴板 → 打开 URL」"
+            : "No screenshot in clipboard — ensure Shortcut runs Screenshot → Copy → Open URL",
+          "info"
+        );
+        return;
+      }
+      if (shortcutCaptureReq.mode === "full") {
+        onImageCaptured(
+          clipImg,
+          lang === "zh" ? "快捷指令全屏截图" : "Shortcut Fullscreen"
+        );
+        onToast(
+          lang === "zh"
+            ? "已通过快捷指令自动载入全屏截图"
+            : "Loaded fullscreen screenshot via iOS Shortcuts",
+          "success"
+        );
+      } else {
+        const defW = Math.round(window.innerWidth * 0.76);
+        const defH = Math.round(window.innerHeight * 0.44);
+        setMobileBox({
+          x: Math.round((window.innerWidth - defW) / 2),
+          y: Math.round((window.innerHeight - defH) / 2),
+          w: defW,
+          h: defH,
+        });
+        setMobileCropSrc(clipImg);
+        onToast(
+          lang === "zh"
+            ? "已通过快捷指令载入系统截图，请框选区域"
+            : "Loaded screenshot via Shortcut — drag to crop",
+          "success"
+        );
       }
     })();
     return () => {
@@ -338,10 +349,21 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shortcutCaptureReq?.seq]);
 
+  const launchIosShortcutCapture = (mode: "clip" | "full") => {
+    const name = (iosShortcutName || "CineeCatch截屏").trim();
+    const url = `shortcuts://run-shortcut?name=${encodeURIComponent(name)}&input=text&text=${mode}`;
+    window.location.href = url;
+  };
+
   const activeMonitor = selectedMonitorId ?? selectedMonitor;
 
   const handleRegionCapture = async () => {
     if (!platform.supports_screen_capture) {
+      if (platform.os === "ios" && hideWindowOnCapture) {
+        // Trigger iOS Shortcuts linkage to bypass iOS sandbox screen-capture limit! (Item #1)
+        launchIosShortcutCapture("clip");
+        return;
+      }
       try {
         const src = await resolveMobileCaptureSource();
         if (!src) return;
@@ -360,14 +382,23 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
       return;
     }
     try {
+      setMacosPermNeeded(false);
       await startRegionCapture(activeMonitor, hideWindowOnCapture);
     } catch (err) {
-      onToast(String(err), "error");
+      const msg = String(err);
+      if (msg.includes("[MACOS_SCREEN_PERM]")) {
+        setMacosPermNeeded(true);
+      }
+      onToast(msg.replace("[MACOS_SCREEN_PERM]", "").trim(), "error");
     }
   };
 
   const handleFullCapture = async () => {
     if (!platform.supports_screen_capture) {
+      if (platform.os === "ios" && hideWindowOnCapture) {
+        launchIosShortcutCapture("full");
+        return;
+      }
       setBusy(true);
       try {
         const dataUrl = await resolveMobileCaptureSource();
@@ -390,6 +421,7 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
     }
     setBusy(true);
     try {
+      setMacosPermNeeded(false);
       const snap = await captureFullscreen(
         activeMonitor,
         hideWindowOnCapture
@@ -408,7 +440,11 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
         "success"
       );
     } catch (err) {
-      onToast(String(err), "error");
+      const msg = String(err);
+      if (msg.includes("[MACOS_SCREEN_PERM]")) {
+        setMacosPermNeeded(true);
+      }
+      onToast(msg.replace("[MACOS_SCREEN_PERM]", "").trim(), "error");
     } finally {
       setBusy(false);
     }
@@ -553,6 +589,109 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
             <span>{t.capture.importBtn}</span>
           </button>
         </div>
+
+        {/* macOS Screen Recording Permission Reset Banner (Item #3) */}
+        {platform.os === "macos" && macosPermNeeded && (
+          <div className="retry-banner" style={{ marginTop: 10 }}>
+            <div className="retry-info">
+              <span>
+                {lang === "zh"
+                  ? "macOS 录屏权限受版本更新签名缓存影响未生效，点击右侧按钮一键重置并重新授权："
+                  : "macOS Screen Recording permission needs reset after app upgrade:"}
+              </span>
+            </div>
+            <button
+              className="btn btn-sm btn-primary btn-pill"
+              onClick={async () => {
+                try {
+                  const res = await macosResetScreenCapturePermission();
+                  onToast(res, "info");
+                } catch (e) {
+                  onToast(String(e), "error");
+                }
+              }}
+            >
+              {lang === "zh" ? "重置录屏权限" : "Reset Permission"}
+            </button>
+          </div>
+        )}
+
+        {/* iOS Shortcuts Linkage Helper (Item #1) */}
+        {platform.os === "ios" && (
+          <div className="ios-shortcut-helper" style={{ marginTop: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <span className="muted-text" style={{ fontSize: 12 }}>
+                {lang === "zh"
+                  ? "iOS 快捷指令联动截屏（开启上方「截屏时隐藏窗口」即自动调用）"
+                  : "iOS Shortcuts Capture Linkage (auto-runs when Hide Window is ON)"}
+              </span>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  className="btn btn-sm btn-outline btn-pill"
+                  onClick={() => setIosShortcutGuideOpen((v) => !v)}
+                >
+                  {iosShortcutGuideOpen
+                    ? lang === "zh" ? "收起配置" : "Hide Setup"
+                    : lang === "zh" ? "配置快捷指令" : "Setup Shortcut"}
+                </button>
+                <button
+                  className="btn btn-sm btn-primary btn-pill"
+                  onClick={() => launchIosShortcutCapture("clip")}
+                >
+                  {lang === "zh" ? "一键运行截屏" : "Run Shortcut"}
+                </button>
+              </div>
+            </div>
+            {iosShortcutGuideOpen && (
+              <div className="ios-shortcut-guide-box" style={{ marginTop: 8, padding: "10px 12px", borderRadius: 10, background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", fontSize: 12, lineHeight: 1.6 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
+                  <span>{lang === "zh" ? "快捷指令名称：" : "Shortcut Name:"}</span>
+                  <input
+                    type="text"
+                    value={iosShortcutName}
+                    onChange={(e) => {
+                      setIosShortcutName(e.target.value);
+                      try { localStorage.setItem("cineecatch_ios_shortcut_name", e.target.value); } catch { /* ignore */ }
+                    }}
+                    style={{ width: 140, padding: "2px 8px", borderRadius: 6, border: "1px solid var(--border-input)", background: "var(--bg-elevated)", color: "var(--text-primary)", fontSize: 12 }}
+                  />
+                </div>
+                <div>
+                  {lang === "zh" ? (
+                    <>
+                      1. 打开系统「快捷指令」App，新建名为 <strong>{iosShortcutName || "CineeCatch截屏"}</strong> 的指令；<br />
+                      2. 依次添加 3 个操作：① <strong>等待 1 秒</strong>（可选）→ ② <strong>截屏</strong> → ③ <strong>拷贝到剪贴板</strong> → ④ <strong>打开 URL</strong>：<code>cineecatch://capture-clip</code>（或全屏 <code>cineecatch://capture-full</code>）；<br />
+                      3. 可在「设置 → 辅助功能 → 触控 → 轻点背面」绑定该快捷指令，任意界面敲击背面两下即可直接截屏并回传妙捕！
+                    </>
+                  ) : (
+                    <>
+                      1. Open Apple Shortcuts and create <strong>{iosShortcutName || "CineeCatch截屏"}</strong>.<br />
+                      2. Add actions: ① Wait 1s (optional) → ② Take Screenshot → ③ Copy to Clipboard → ④ Open URL <code>cineecatch://capture-clip</code> (or <code>cineecatch://capture-full</code>).<br />
+                      3. Optional: bind to Settings → Accessibility → Touch → Back Tap for instant capture from any app!
+                    </>
+                  )}
+                </div>
+                <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+                  <button
+                    className="btn btn-sm btn-outline btn-pill"
+                    onClick={async () => {
+                      await copyTextToClipboard("cineecatch://capture-clip");
+                      onToast(lang === "zh" ? "已复制回调链接 cineecatch://capture-clip" : "Copied callback URL", "success");
+                    }}
+                  >
+                    {lang === "zh" ? "复制区域回调 URL" : "Copy Clip URL"}
+                  </button>
+                  <button
+                    className="btn btn-sm btn-outline btn-pill"
+                    onClick={() => { window.location.href = "shortcuts://create-shortcut"; }}
+                  >
+                    {lang === "zh" ? "打开快捷指令 App" : "Open Shortcuts"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       <section className="glass-card preview-stage-card">

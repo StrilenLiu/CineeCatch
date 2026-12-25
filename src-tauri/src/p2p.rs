@@ -193,6 +193,9 @@ pub struct P2pState {
     /// Peers explicitly UNCHECKED by this device (broadcast in Presence/UDP so unchecked peers cannot see us!)
     pub blocked_peers: RwLock<HashSet<String>>,
     pub active_controls: RwLock<HashMap<String, watch::Sender<TransferControl>>>,
+    /// Real-time incoming LAN transfer progress map: transfer_id -> (written_bytes, total_bytes, speed_bps, done)
+    /// Polled by LAN sender so sender & receiver progress bars stay strictly 1:1 synchronized!
+    pub incoming_progress: RwLock<HashMap<String, (u64, u64, u64, bool)>>,
     pub settings_state: Arc<SettingsState>,
     pub app_handle: AppHandle,
 }
@@ -622,6 +625,7 @@ impl P2pState {
             selected_sync_peers: RwLock::new(HashSet::new()),
             blocked_peers: RwLock::new(HashSet::new()),
             active_controls: RwLock::new(HashMap::new()),
+            incoming_progress: RwLock::new(HashMap::new()),
             settings_state,
             app_handle,
         })
@@ -890,6 +894,7 @@ async fn start_http_server(state: Arc<P2pState>) {
         .route("/api/v1/info", get(handle_info))
         .route("/api/v1/shared", get(handle_shared_feed))
         .route("/api/v1/download/:id", get(handle_file_download))
+        .route("/api/v1/transfer-progress/:id", get(handle_transfer_progress))
         .route(
             "/api/v1/clipboard",
             post(handle_clipboard_push).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
@@ -922,6 +927,22 @@ async fn start_http_server(state: Arc<P2pState>) {
 
 async fn handle_mobile_portal() -> Html<&'static str> {
     Html(MOBILE_WEB_HTML)
+}
+
+async fn handle_transfer_progress(
+    State(state): State<Arc<P2pState>>,
+    AxumPath(transfer_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let entry = state.incoming_progress.read().get(&transfer_id).copied();
+    match entry {
+        Some((written, total, speed_bps, done)) => Ok(Json(serde_json::json!({
+            "written": written,
+            "total": total,
+            "speed_bps": speed_bps,
+            "done": done
+        }))),
+        None => Err(StatusCode::NOT_FOUND),
+    }
 }
 
 async fn handle_info(State(state): State<Arc<P2pState>>) -> Json<InfoResponse> {
@@ -1212,6 +1233,97 @@ pub fn unique_dest_path_pub(dir: &std::path::Path, filename: &str) -> PathBuf {
 /// - If `target_dir` is specified, try to use/create it and verify writability.
 /// - On ANY error (invalid path, missing drive, permission denied, etc.), emit a friendly
 ///   `p2p://notice` toast on the receiver AND return `Some(msg)` so the sender can also pop a toast!
+/// Resolve OS-specific Downloads directory (Item #8):
+/// - Windows / macOS / Linux: system Downloads folder
+/// - Android: /storage/emulated/0/Download
+/// - iOS: iCloud Drive Downloads (`URLForUbiquityContainerIdentifier(nil)/Documents/Downloads`) with fallback to Files app `Documents/Downloads`
+pub fn resolve_os_downloads_dir(app_handle: &AppHandle) -> PathBuf {
+    #[cfg(target_os = "ios")]
+    {
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send};
+        use std::ffi::CStr;
+
+        // Try iCloud Drive ubiquity container first (matches Mac <-> iOS AirDrop/iCloud Downloads)
+        let icloud_path: Option<PathBuf> = unsafe {
+            let fm: *mut AnyObject = msg_send![class!(NSFileManager), defaultManager];
+            if !fm.is_null() {
+                let url: *mut AnyObject = msg_send![
+                    fm,
+                    URLForUbiquityContainerIdentifier: std::ptr::null_mut::<AnyObject>()
+                ];
+                if !url.is_null() {
+                    let path_ns: *mut AnyObject = msg_send![url, path];
+                    if !path_ns.is_null() {
+                        let c_ptr: *const std::ffi::c_char = msg_send![path_ns, UTF8String];
+                        if !c_ptr.is_null() {
+                            if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
+                                if !s.trim().is_empty() {
+                                    Some(PathBuf::from(s).join("Documents").join("Downloads"))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(p) = icloud_path {
+            if std::fs::create_dir_all(&p).is_ok() {
+                return p;
+            }
+        }
+        // Fallback: iOS Files app visible Documents/Downloads
+        if let Ok(doc) = app_handle.path().document_dir() {
+            let dl = doc.join("Downloads");
+            if std::fs::create_dir_all(&dl).is_ok() {
+                return dl;
+            }
+        }
+        resolve_default_save_dir(app_handle)
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let pub_dl = PathBuf::from("/storage/emulated/0/Download");
+        if std::fs::create_dir_all(&pub_dl).is_ok() {
+            return pub_dl;
+        }
+        if let Ok(dl) = app_handle.path().download_dir() {
+            if std::fs::create_dir_all(&dl).is_ok() {
+                return dl;
+            }
+        }
+        resolve_default_save_dir(app_handle)
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        if let Some(dl) = dirs::download_dir() {
+            if std::fs::create_dir_all(&dl).is_ok() {
+                return PathBuf::from(clean_display_path(&dl));
+            }
+        }
+        if let Ok(dl) = app_handle.path().download_dir() {
+            if std::fs::create_dir_all(&dl).is_ok() {
+                return PathBuf::from(clean_display_path(&dl));
+            }
+        }
+        resolve_default_save_dir(app_handle)
+    }
+}
+
 pub async fn resolve_incoming_dest_dir_with_notice(
     app_handle: &AppHandle,
     default_save_dir: &str,
@@ -1226,6 +1338,18 @@ pub async fn resolve_incoming_dest_dir_with_notice(
     let Some(raw) = target_dir.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
         return (fallback, None);
     };
+
+    // Built-in cross-platform "Downloads" tag (Item #8): maps to each OS's native Downloads folder
+    // (including iCloud Drive Downloads on iOS)!
+    if raw == "__DOWNLOADS__" || raw.eq_ignore_ascii_case("Downloads") {
+        let dl_dir = resolve_os_downloads_dir(app_handle);
+        let _ = tokio::fs::create_dir_all(&dl_dir).await;
+        crate::logger::log_info(
+            "transfer",
+            format!("Using system Downloads folder: {}", dl_dir.display()),
+        );
+        return (dl_dir, None);
+    }
 
     // Cross-platform path validation & separator normalization (Item #13):
     // Prevent Linux/macOS from creating a literal folder named "C:\StrilenLiu\Temporary"!
@@ -1536,15 +1660,31 @@ async fn handle_file_upload(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let (expected_pin, save_dir_str, auto_apply) = {
+    let (expected_pin, save_dir_str, auto_apply, my_device_id) = {
         let prof = state.profile.read();
         (
             prof.pin_code.clone(),
             prof.save_dir.clone(),
             prof.auto_apply_clipboard,
+            prof.device_id.clone(),
         )
     };
     verify_pin_or_query(&headers, None, &expected_pin)?;
+
+    // Strict target device identity check (Item #6): prevents a file from ever silently landing on the wrong device/instance!
+    if let Some(target_id_hdr) = headers
+        .get("x-target-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if target_id_hdr != my_device_id {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("目标设备 ID 不匹配 (expected {}, got {})", target_id_hdr, my_device_id),
+            ));
+        }
+    }
 
     let sender_id_hdr = headers
         .get("x-sender-id")
@@ -1618,8 +1758,18 @@ async fn handle_file_upload(
         )
     })?;
 
-    let transfer_id = uuid::Uuid::new_v4().to_string();
+    let transfer_id = headers
+        .get("x-transfer-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut ctrl_rx = state.register_control(&transfer_id);
+    state
+        .incoming_progress
+        .write()
+        .insert(transfer_id.clone(), (0, total_bytes, 0, false));
     let mut stream = body.into_data_stream();
     let mut written: u64 = 0;
     let mut hasher = Sha256::new();
@@ -1631,6 +1781,7 @@ async fn handle_file_upload(
             drop(out_file);
             let _ = tokio::fs::remove_file(&part_path).await;
             state.remove_control(&transfer_id);
+            state.incoming_progress.write().remove(&transfer_id);
             let _ = state.app_handle.emit(
                 "p2p://progress",
                 TransferProgressPayload {
@@ -1661,11 +1812,16 @@ async fn handle_file_upload(
                         })?;
                         written += chunk.len() as u64;
 
+                        let elapsed_now = started.elapsed().as_secs_f64().max(0.05);
+                        let speed_now = (written as f64 / elapsed_now) as u64;
+                        state
+                            .incoming_progress
+                            .write()
+                            .insert(transfer_id.clone(), (written, total_bytes, speed_now, false));
+
                         if !is_auto_clip_file && last_emit.elapsed() >= Duration::from_millis(120) {
-                            let elapsed = started.elapsed().as_secs_f64().max(0.05);
-                            let speed_bps = (written as f64 / elapsed) as u64;
                             let percent = if total_bytes > 0 {
-                                (written as f32 / total_bytes as f32 * 100.0).min(100.0)
+                                (written as f32 / total_bytes as f32 * 99.0).min(99.0)
                             } else {
                                 0.0
                             };
@@ -1678,7 +1834,7 @@ async fn handle_file_upload(
                                     transferred_bytes: written,
                                     total_bytes,
                                     percent,
-                                    speed_bps,
+                                    speed_bps: speed_now,
                                     status: "transferring".to_string(),
                                 },
                             );
@@ -1687,6 +1843,7 @@ async fn handle_file_upload(
                     }
                     Some(Err(e)) => {
                         state.remove_control(&transfer_id);
+                        state.incoming_progress.write().remove(&transfer_id);
                         drop(out_file);
                         let _ = tokio::fs::remove_file(&part_path).await;
                         return Err((StatusCode::BAD_REQUEST, format!("Stream interrupted: {}", e)));
@@ -1760,6 +1917,18 @@ async fn handle_file_upload(
         });
     } else {
         let elapsed = started.elapsed().as_secs_f64().max(0.05);
+        let final_speed = (written as f64 / elapsed) as u64;
+        state
+            .incoming_progress
+            .write()
+            .insert(transfer_id.clone(), (written, written.max(total_bytes), final_speed, true));
+        let cleanup_state = state.clone();
+        let cleanup_tid = transfer_id.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            cleanup_state.incoming_progress.write().remove(&cleanup_tid);
+        });
+
         let _ = state.app_handle.emit(
             "p2p://progress",
             TransferProgressPayload {
@@ -1769,7 +1938,7 @@ async fn handle_file_upload(
                 transferred_bytes: written,
                 total_bytes: written.max(total_bytes),
                 percent: 100.0,
-                speed_bps: (written as f64 / elapsed) as u64,
+                speed_bps: final_speed,
                 status: "completed".to_string(),
             },
         );
@@ -1786,6 +1955,7 @@ async fn handle_file_upload(
 
     Ok(Json(serde_json::json!({
         "ok": true,
+        "receiver_id": my_device_id,
         "saved_path": saved_str,
         "bytes": written,
         "notice": fallback_notice
@@ -2405,6 +2575,34 @@ pub async fn send_file_to_peer_inner(
     batch_id: Option<String>,
     target_dir: Option<String>,
 ) -> Result<(), String> {
+    send_file_to_peer_with_target(
+        p2p,
+        ip,
+        port,
+        peer_name,
+        None,
+        file_path,
+        pin_code,
+        is_auto_sync,
+        batch_id,
+        target_dir,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_file_to_peer_with_target(
+    p2p: &Arc<P2pState>,
+    ip: &str,
+    port: u16,
+    peer_name: &str,
+    expected_target_id: Option<&str>,
+    file_path: &str,
+    pin_code: Option<String>,
+    is_auto_sync: bool,
+    batch_id: Option<String>,
+    target_dir: Option<String>,
+) -> Result<(), String> {
     let path = normalize_local_file_path(file_path);
     let raw_bytes = tokio::fs::read(&path)
         .await
@@ -2437,6 +2635,8 @@ pub async fn send_file_to_peer_inner(
     let progress_id = transfer_id.clone();
     let progress_name = file_name.clone();
     let app_handle = p2p.app_handle.clone();
+    let receiver_synced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let receiver_synced_feeder = receiver_synced.clone();
 
     let (chunk_tx, chunk_rx) =
         tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
@@ -2456,7 +2656,7 @@ pub async fn send_file_to_peer_inner(
                     TransferControl::Paused => {
                         if !is_auto_sync {
                             let pct = if total_bytes > 0 {
-                                (sent_bytes as f32 / total_bytes as f32 * 100.0).min(99.5)
+                                (sent_bytes as f32 / total_bytes as f32 * 99.0).min(99.0)
                             } else {
                                 0.0
                             };
@@ -2485,16 +2685,17 @@ pub async fn send_file_to_peer_inner(
                 return;
             }
             sent_bytes += slice.len() as u64;
+            // Only emit local fallback progress if receiver hasn't answered our 1:1 progress poller yet (legacy peer compat)
             if !is_auto_sync
-                && (last_emit.elapsed() >= Duration::from_millis(120) || sent_bytes >= total_bytes)
+                && !receiver_synced_feeder.load(std::sync::atomic::Ordering::Relaxed)
+                && (last_emit.elapsed() >= Duration::from_millis(160) || sent_bytes >= total_bytes)
             {
                 let elapsed = started.elapsed().as_secs_f64().max(0.05);
                 let speed_bps = (sent_bytes as f64 / elapsed) as u64;
                 let percent = if total_bytes > 0 {
-                    // Cap at 96% until receiver finishes disk flush & SHA-256 verification and returns 200 OK
-                    (sent_bytes as f32 / total_bytes as f32 * 96.0).min(96.0)
+                    (sent_bytes as f32 / total_bytes as f32 * 95.0).min(95.0)
                 } else {
-                    96.0
+                    95.0
                 };
                 let _ = app_handle.emit(
                     "p2p://progress",
@@ -2514,6 +2715,64 @@ pub async fn send_file_to_peer_inner(
         }
     });
 
+    // Strict 1:1 Receiver-Driven Progress Poller (Item #4): polls receiver's actual written bytes every 130ms!
+    let (poll_stop_tx, mut poll_stop_rx) = watch::channel(false);
+    if !is_auto_sync {
+        let poll_url = format!("http://{}:{}/api/v1/transfer-progress/{}", ip, port, transfer_id);
+        let poll_app = p2p.app_handle.clone();
+        let poll_tid = transfer_id.clone();
+        let poll_fname = file_name.clone();
+        let poll_synced = receiver_synced.clone();
+        tauri::async_runtime::spawn(async move {
+            let Ok(poll_client) = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(800))
+                .build()
+            else {
+                return;
+            };
+            loop {
+                tokio::select! {
+                    _ = poll_stop_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(130)) => {
+                        if let Ok(r) = poll_client.get(&poll_url).send().await {
+                            if r.status().is_success() {
+                                if let Ok(v) = r.json::<serde_json::Value>().await {
+                                    let written = v.get("written").and_then(|x| x.as_u64()).unwrap_or(0);
+                                    let tot = v.get("total").and_then(|x| x.as_u64()).unwrap_or(total_bytes).max(1);
+                                    let spd = v.get("speed_bps").and_then(|x| x.as_u64()).unwrap_or(0);
+                                    let done = v.get("done").and_then(|x| x.as_bool()).unwrap_or(false);
+                                    poll_synced.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    let pct = if done {
+                                        100.0
+                                    } else {
+                                        (written as f32 / tot as f32 * 99.0).min(99.0)
+                                    };
+                                    let _ = poll_app.emit(
+                                        "p2p://progress",
+                                        TransferProgressPayload {
+                                            transfer_id: poll_tid.clone(),
+                                            file_name: poll_fname.clone(),
+                                            direction: "outgoing".to_string(),
+                                            transferred_bytes: written.min(tot),
+                                            total_bytes: tot,
+                                            percent: pct,
+                                            speed_bps: spd,
+                                            status: if done { "completed".to_string() } else { "transferring".to_string() },
+                                        },
+                                    );
+                                    if done {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     let body_stream = tokio_stream::wrappers::ReceiverStream::new(chunk_rx);
     let url = format!("http://{}:{}/api/v1/file", ip, port);
     let client = reqwest::Client::builder()
@@ -2525,12 +2784,17 @@ pub async fn send_file_to_peer_inner(
         .post(&url)
         .header("x-sender-id", &sender_id)
         .header("x-sender-name", urlencoding::encode(&sender_name).as_ref())
+        .header("x-transfer-id", &transfer_id)
         .header("x-file-name", urlencoding::encode(&file_name).as_ref())
         .header("x-file-size", total_bytes.to_string())
         .header("x-file-sha256", file_sha256)
         .header("x-auto-clipboard", if is_auto_sync { "1" } else { "0" })
         .header("content-length", total_bytes.to_string())
         .body(reqwest::Body::wrap_stream(body_stream));
+
+    if let Some(tid) = expected_target_id.filter(|s| !s.trim().is_empty()) {
+        req = req.header("x-target-id", tid);
+    }
 
     if let Some(ref bid) = batch_id {
         req = req.header("x-batch-id", bid);
@@ -2578,6 +2842,7 @@ pub async fn send_file_to_peer_inner(
         }
     };
 
+    let _ = poll_stop_tx.send(true);
     p2p.remove_control(&transfer_id);
 
     if !resp.status().is_success() {
@@ -2586,13 +2851,26 @@ pub async fn send_file_to_peer_inner(
         return Err(format!("对方拒绝接收文件 ({}): {}", status, text));
     }
 
-    // Surface receiver target-dir fallback notice on the SENDER as well (Item #16)!
-    if let Ok(v) = resp.json::<serde_json::Value>().await {
-        if let Some(notice) = v.get("notice").and_then(|n| n.as_str()) {
-            if !notice.trim().is_empty() {
-                let sender_msg = format!("{}：{}", peer_name, notice);
-                let _ = p2p.app_handle.emit("p2p://notice", sender_msg);
-            }
+    // Strict JSON ACK verification (Item #6): verify ok==true and receiver_id matches expected target!
+    let ack_json = resp
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|_| "接收端未返回有效落盘确认回执".to_string())?;
+    if !ack_json.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Err("接收端文件落盘校验未通过".to_string());
+    }
+    if let (Some(exp_tid), Some(got_tid)) = (
+        expected_target_id.filter(|s| !s.trim().is_empty()),
+        ack_json.get("receiver_id").and_then(|v| v.as_str()),
+    ) {
+        if got_tid != exp_tid {
+            return Err("目标设备身份校验不匹配，已中止本次直连传输".to_string());
+        }
+    }
+    if let Some(notice) = ack_json.get("notice").and_then(|n| n.as_str()) {
+        if !notice.trim().is_empty() {
+            let sender_msg = format!("{}：{}", peer_name, notice);
+            let _ = p2p.app_handle.emit("p2p://notice", sender_msg);
         }
     }
 
@@ -3482,16 +3760,18 @@ pub async fn p2p_send_file(
     ip: String,
     port: u16,
     peer_name: String,
+    target_id: Option<String>,
     file_path: String,
     pin_code: Option<String>,
     batch_id: Option<String>,
     target_dir: Option<String>,
 ) -> Result<(), String> {
-    send_file_to_peer_inner(
+    send_file_to_peer_with_target(
         p2p.inner(),
         &ip,
         port,
         &peer_name,
+        target_id.as_deref(),
         &file_path,
         pin_code,
         false,
@@ -3499,6 +3779,71 @@ pub async fn p2p_send_file(
         target_dir,
     )
     .await
+}
+
+/// Stage mobile file:// paths directly in Rust via streaming fs::copy (ZERO JS RAM / ZERO base64 -> prevents iOS black screen! Item #2)
+#[tauri::command]
+pub async fn stage_mobile_file_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
+    let dir = std::env::temp_dir().join("cineecatch_staged");
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| format!("Create temp dir failed: {}", e))?;
+
+    let mut out = Vec::new();
+    for raw in paths {
+        let src = normalize_local_file_path(&raw);
+        if src.exists() && src.is_file() {
+            let fname = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(sanitize_filename)
+                .unwrap_or_else(|| format!("file_{}.bin", uuid::Uuid::new_v4()));
+            let dest = unique_dest_path(&dir, &fname);
+            if tokio::fs::copy(&src, &dest).await.is_ok() {
+                out.push(dest.to_string_lossy().to_string());
+                continue;
+            }
+            out.push(src.to_string_lossy().to_string());
+        } else {
+            out.push(raw);
+        }
+    }
+    Ok(out)
+}
+
+/// Append a 2MB chunk to a staged temp file so large mobile videos/files never OOM WKWebView! (Item #2)
+#[tauri::command]
+pub async fn stage_temp_upload_chunk(
+    upload_id: String,
+    file_name: String,
+    base64_chunk: String,
+    append: bool,
+) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt;
+    let bytes = decode_base64_bytes_clean(&base64_chunk)?;
+    let dir = std::env::temp_dir().join("cineecatch_staged");
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| format!("Create temp dir failed: {}", e))?;
+    let safe_id: String = upload_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(36)
+        .collect();
+    let safe_name = sanitize_filename(&file_name);
+    let dest = dir.join(format!("{}_{}", safe_id, safe_name));
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .truncate(!append)
+        .open(&dest)
+        .await
+        .map_err(|e| format!("Open staged chunk failed: {}", e))?;
+    file.write_all(&bytes)
+        .await
+        .map_err(|e| format!("Write staged chunk failed: {}", e))?;
+    Ok(dest.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -3603,7 +3948,7 @@ pub fn open_received_file(window: tauri::WebviewWindow, file_path: String) -> Re
 
     #[cfg(target_os = "ios")]
     {
-        // Present native iOS UIActivityViewController ("Open With" / QuickLook / App Chooser) on main thread! (Item #6)
+        // Present native iOS document preview / "Open With" system default app sheet on main thread! (Item #9)
         use objc2::runtime::{AnyObject, Bool};
         use objc2::{class, msg_send};
         use std::ffi::CString;
@@ -3619,6 +3964,60 @@ pub fn open_received_file(window: tauri::WebviewWindow, file_path: String) -> Re
                 if ns_url.is_null() {
                     return;
                 }
+
+                // Resolve active key window safely across iOS 15-26 UIScene lifecycle
+                let app: *mut AnyObject =
+                    msg_send![class!(UIApplication), sharedApplication];
+                let mut root_vc: *mut AnyObject = std::ptr::null_mut();
+                let scenes: *mut AnyObject = msg_send![app, connectedScenes];
+                if !scenes.is_null() {
+                    let all_scenes: *mut AnyObject = msg_send![scenes, allObjects];
+                    let count: usize = msg_send![all_scenes, count];
+                    for i in 0..count {
+                        let scene: *mut AnyObject = msg_send![all_scenes, objectAtIndex: i];
+                        let is_win_scene: Bool =
+                            msg_send![scene, isKindOfClass: class!(UIWindowScene)];
+                        if is_win_scene.as_bool() {
+                            let wins: *mut AnyObject = msg_send![scene, windows];
+                            let wcount: usize = msg_send![wins, count];
+                            for j in 0..wcount {
+                                let w: *mut AnyObject = msg_send![wins, objectAtIndex: j];
+                                let is_key: Bool = msg_send![w, isKeyWindow];
+                                if is_key.as_bool() {
+                                    root_vc = msg_send![w, rootViewController];
+                                    break;
+                                }
+                            }
+                            if root_vc.is_null() && wcount > 0 {
+                                let w: *mut AnyObject = msg_send![wins, objectAtIndex: 0usize];
+                                root_vc = msg_send![w, rootViewController];
+                            }
+                        }
+                        if !root_vc.is_null() {
+                            break;
+                        }
+                    }
+                }
+                if root_vc.is_null() {
+                    let key_win: *mut AnyObject = msg_send![app, keyWindow];
+                    if !key_win.is_null() {
+                        root_vc = msg_send![key_win, rootViewController];
+                    }
+                }
+                if root_vc.is_null() {
+                    return;
+                }
+                // Walk to topmost presented view controller so presentation never fails silently
+                let mut top_vc = root_vc;
+                for _ in 0..8 {
+                    let presented: *mut AnyObject = msg_send![top_vc, presentedViewController];
+                    if presented.is_null() {
+                        break;
+                    }
+                    top_vc = presented;
+                }
+
+                // Present UIActivityViewController with iPad-safe popover anchor (supports QuickLook, Open in Default App, Save to Files, Share)
                 let items: *mut AnyObject =
                     msg_send![class!(NSArray), arrayWithObject: ns_url];
                 let vc_alloc: *mut AnyObject =
@@ -3631,24 +4030,19 @@ pub fn open_received_file(window: tauri::WebviewWindow, file_path: String) -> Re
                 if activity_vc.is_null() {
                     return;
                 }
-                let app: *mut AnyObject =
-                    msg_send![class!(UIApplication), sharedApplication];
-                let key_win: *mut AnyObject = msg_send![app, keyWindow];
-                let root_vc: *mut AnyObject = if !key_win.is_null() {
-                    msg_send![key_win, rootViewController]
-                } else {
-                    std::ptr::null_mut()
-                };
-                if !root_vc.is_null() {
-                    let _: () = msg_send![
-                        root_vc,
-                        presentViewController: activity_vc,
-                        animated: Bool::YES,
-                        completion: std::ptr::null_mut::<AnyObject>()
-                    ];
+                let popover: *mut AnyObject = msg_send![activity_vc, popoverPresentationController];
+                if !popover.is_null() {
+                    let view: *mut AnyObject = msg_send![top_vc, view];
+                    let _: () = msg_send![popover, setSourceView: view];
                 }
+                let _: () = msg_send![
+                    top_vc,
+                    presentViewController: activity_vc,
+                    animated: Bool::YES,
+                    completion: std::ptr::null_mut::<AnyObject>()
+                ];
             })
-            .map_err(|e| format!("无法打开 iOS 应用选择器: {}", e))?;
+            .map_err(|e| format!("无法打开 iOS 系统应用选择器: {}", e))?;
         Ok(())
     }
 

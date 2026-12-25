@@ -308,6 +308,9 @@ body,
 
 .btn-primary {
   background: linear-gradient(135deg, #4f8cff 0%, #6366f1 100%);
+  border: none;
+  background-origin: border-box;
+  background-clip: padding-box;
   color: #ffffff;
   box-shadow: 0 3px 10px var(--accent-glow);
 }
@@ -4378,4 +4381,130 @@ select.mini-select:focus {
   background: #ffffff;
   border: 2px solid #4f8cff;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.38);
+}
+
+/* ===== v0.23.0 Precision Polish ===== */
+
+/* Item #10: Prevent macOS WKWebView native blue drag-selection highlight over overlay canvas/img */
+.overlay-root,
+.overlay-canvas,
+.overlay-bg-img {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  -webkit-user-drag: none !important;
+  touch-action: none !important;
+}
+
+/* Item #12: Adaptive single-line peer cards — widen card first (3 -> 2 -> 1 per row), only wrap if wider than full row */
+.peer-grid {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  justify-content: center !important;
+  gap: 8px !important;
+}
+
+.peer-grid .peer-item {
+  flex: 0 1 auto !important;
+  width: max-content !important;
+  max-width: 100% !important;
+  min-width: 200px !important;
+}
+
+.peer-grid .peer-item .peer-meta {
+  flex: 0 1 auto !important;
+  min-width: 0 !important;
+}
+
+.peer-grid .peer-item .peer-title {
+  flex-wrap: nowrap !important;
+}
+
+.peer-grid .peer-item .peer-title strong {
+  white-space: nowrap !important;
+}
+
+@media (max-width: 520px) {
+  .peer-grid .peer-item .peer-title strong {
+    white-space: normal !important;
+    word-break: break-word;
+  }
+}
+
+/* Item #13: Eliminate 1px transparent-border gradient wrap artifact on blue primary buttons */
+.btn-primary {
+  border: none !important;
+  background-origin: border-box !important;
+  background-clip: padding-box !important;
+}
+
+/* Item #15: Center icon + label as a unit in Desktop Chinese mode sidebar */
+@media (min-width: 769px) {
+  [data-lang="zh"] .app-sidebar .nav-item {
+    justify-content: center !important;
+    text-align: center !important;
+    padding: 7px 12px !important;
+  }
+  [data-lang="zh"] .app-sidebar .nav-item-text {
+    align-items: center !important;
+    text-align: center !important;
+  }
+  [data-lang="zh"] .app-sidebar .sidebar-footer .btn {
+    justify-content: center !important;
+    text-align: center !important;
+    padding: 0 12px !important;
+  }
+}
+
+/* Item #16: Hide redundant empty-state text in Compact Mode (moved to hover tooltips) */
+[data-ui-mode="compact"] .live-clip-empty,
+[data-ui-mode="compact"] .empty-hist {
+  display: none !important;
+}
+
+/* Item #17: Pure custom CSS/Pointer stroke-width slider (zero macOS WKWebView range ghosting!) */
+.custom-stroke-slider {
+  position: relative;
+  width: 96px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  margin: 0 6px;
+}
+
+@media (min-width: 601px) {
+  .wb-unified-controls-row .custom-stroke-slider {
+    width: 118px;
+  }
+}
+
+.custom-stroke-track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.36);
+  overflow: hidden;
+}
+
+.custom-stroke-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #4f8cff, #6366f1);
+}
+
+.custom-stroke-thumb {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid #4f8cff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.38);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
 }

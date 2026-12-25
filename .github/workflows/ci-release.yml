@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # 1. Desktop Matrix: Slim Release (Win .msi / macOS universal.dmg / Raspberry Pi arm64.deb) + Full Suite on demand
+  # 1. Desktop Matrix: Full Multi-Platform Suite (Win .msi/.exe, macOS Universal & Intel .dmg, Linux x64 & RPi ARM64 .deb/.AppImage)
   build-desktop:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
@@ -27,13 +27,19 @@ jobs:
       matrix:
         include:
           - platform: windows-latest
-            args: "--bundles msi"
+            args: ""
             rust_targets: ""
           - platform: macos-15-intel
-            args: "--target universal-apple-darwin --bundles dmg"
+            args: "--target universal-apple-darwin"
             rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+          - platform: macos-15-intel
+            args: "--target x86_64-apple-darwin"
+            rust_targets: "x86_64-apple-darwin"
+          - platform: ubuntu-24.04
+            args: ""
+            rust_targets: ""
           - platform: ubuntu-24.04-arm
-            args: "--bundles deb"
+            args: ""
             rust_targets: ""
 
     runs-on: ${{ matrix.platform }}
@@ -124,9 +130,9 @@ jobs:
             codesign -dv --verbose=2 "$(dirname "$(dirname "$APP_BIN")")" || true
           fi
 
-  # 2. Mobile Build: Android (.apk) — only on full_suite dispatch (Item #10)
+  # 2. Mobile Build: Android (.apk) with Vector SVG Icon & Upload to Release
   build-android:
-    if: github.event_name == 'workflow_dispatch' && inputs.full_suite == true
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -326,7 +332,7 @@ jobs:
               /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "$PLIST" 2>/dev/null || true
               /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :LSSupportsOpeningDocumentsInPlace" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool false" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST" 2>/dev/null || true
               /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST"

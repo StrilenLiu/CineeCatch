@@ -35,7 +35,34 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.22.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.23.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底根治跨设备传送丢文件假成功（目标身份绑定 + 防 ACK 串台）</strong>：确定性传输 ID 纳入目标设备 <code>target_id</code>，局域网探活与 HTTP 上传新增 <code>x-target-id</code> / <code>receiver_id</code> 双重核验，跨网中继与分片回执新增 <code>responder_id</code> 严格匹配，杜绝多设备同时在线或重连时被其他设备回执误判成功、导致目标端无记录的问题。
+                  </li>
+                  <li>
+                    <strong>发送方与接收方进度条严格 1:1 实时同步</strong>：局域网直连新增 <code>/api/v1/transfer-progress/:id</code> 实时落盘字节轮询，发送方进度条直接驱动于接收方实际写入进度；跨网中继新增 0%→50% 上传进度广播（<code>RelayUploadProgress</code>）与 50%→100% 统一字节百分比算法，双端进度严丝合缝。
+                  </li>
+                  <li>
+                    <strong>系统层单实例唯一运行 & Win10 任务栏图标修复</strong>：Windows 通过内核级命名互斥锁（<code>CreateMutexW</code>）+ 本地唤醒 IPC、macOS/Linux 通过本地唯一端口锁彻底禁止多开分身，再次启动自动唤醒已有主窗；Windows 启动显式注入 128×128 与 exe 内嵌 <code>WM_SETICON</code> 图标，修复 Win10 任务栏白图标问题。
+                  </li>
+                  <li>
+                    <strong>新增「Downloads」系统下载目录标签 & iOS iCloud 云盘下载与默认应用打开</strong>：目标保存目录新增内置 <code>Downloads</code> 标签，自动映射各系统默认下载目录（iOS 优先直达 iCloud 云盘下载目录并开启文件 App 可见）；移动端实时剪贴板与收发记录放开「打开」按钮并升级 iOS <code>UIWindowScene</code> 顶层视图调用系统默认应用打开。
+                  </li>
+                  <li>
+                    <strong>iOS 快捷指令一键联动截屏 & 手机选文件防黑屏流式暂存</strong>：iOS 截图工作台新增一键拉起 <code>shortcuts://run-shortcut</code> 快捷指令联动与内置配置指南及剪贴板多次重试读取；移动端选文件改用 Rust 零内存拷贝与 1.5MB 分块流式写入 + 防重入锁，根治 iOS 选大文件黑屏无响应。
+                  </li>
+                  <li>
+                    <strong>macOS 全链路专项修复（录屏权限循环 / 截屏涂鸦蓝屏 / 滑杆残影 / 拖拽命中）</strong>：截屏前先通过 <code>CGPreflightScreenCaptureAccess</code> 单次检测并提供一键「重置录屏权限」（<code>tccutil reset</code>）解除升级签名缓存；截屏画布限制安全显存上限并禁用 WKWebView 原生蓝框拖拽选区；白板笔画粗细改用纯自定义 Pointer 滑杆彻底消除 macOS 残影；修正 Retina 物理坐标优先除 DPR 命中，设备框全区域拖拽精准响应；桌面端不隐藏窗口截屏时亦自动吸附自身窗口且首帧即高亮光标下目标。
+                  </li>
+                  <li>
+                    <strong>界面精修（设备框自适应单行 / 蓝色按钮边缘 / 中文侧栏居中 / 简洁模式去噪）</strong>：设备卡片优先加宽单行展示（3→2→1 自适应换行）；修复主按钮 1px 透明边框渐变错色边缘；Win10 中文模式左侧栏图标与文字整体居中；简洁模式隐藏多余空状态文字并全部收纳入悬浮气球提示。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.22.0</h4>
                 <ul>
                   <li>
                     <strong>铁律级双向互勾隐私安全保护（发送端 + 接收端双重强制拦截）</strong>：彻底移除未勾选设备时的全房间广播兜底；发送端严格仅向双向互勾设备发送（含拖拽至设备框）；接收端在局域网 HTTP 与跨网加密通道均新增 <code>is_sender_allowed</code> 服务端拦截，未勾选设备绝不接收任何文件或剪贴板数据。
@@ -434,7 +461,34 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.22.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.23.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Eliminated Dropped-File False Positives (Target-Bound Transfer IDs & Responder ACK Verification)</strong>: Scoped deterministic transfer UUIDs by <code>target_id</code>, enforced <code>x-target-id</code> / <code>receiver_id</code> verification on LAN HTTP probes and uploads, and validated <code>responder_id</code> on Cloud Relay/Chunk ACKs so another peer&apos;s ACK can never falsely complete a transfer.
+                  </li>
+                  <li>
+                    <strong>Strict 1:1 Sender & Receiver Progress Bar Synchronization</strong>: Added LAN <code>/api/v1/transfer-progress/:id</code> polling so sender progress mirrors receiver disk writes byte-for-byte; added Cloud Phase-1 <code>RelayUploadProgress</code> (0%→50%) mirroring and unified Phase-2 (50%→100%) byte/percentage formulas.
+                  </li>
+                  <li>
+                    <strong>OS-Level Single-Instance Lock & Win10 Taskbar Icon Fix</strong>: Enforced single instance via Win32 Named Mutex + loopback wake IPC (Windows) and local lock/wake IPC (macOS/Linux), focusing the existing window on relaunch; explicitly applied 128×128 & embedded exe <code>WM_SETICON</code> to fix missing Win10 taskbar icon.
+                  </li>
+                  <li>
+                    <strong>Built-in &quot;Downloads&quot; Target Tag, iOS iCloud Drive Downloads & Mobile Default App Open</strong>: Added cross-platform <code>Downloads</code> chip mapping to each OS&apos;s Downloads folder (iCloud Drive Downloads on iOS with Files app visibility); enabled Open button on mobile with iOS <code>UIWindowScene</code> topmost presenter.
+                  </li>
+                  <li>
+                    <strong>iOS Shortcuts Capture Linkage & Crash-Free Mobile File Picker</strong>: Added 1-tap <code>shortcuts://run-shortcut</code> linkage, built-in setup guide, and multi-retry pasteboard pickup; replaced whole-file JS base64 staging with Rust streaming copy + 1.5MB chunked staging and picker re-entrancy guard to prevent iOS black-screen hangs.
+                  </li>
+                  <li>
+                    <strong>macOS Deep Fixes (Screen Permission Loop, Annotation Blue Screen, Slider Ghosting, Drop Hit-Test & Auto-Snap)</strong>: Added <code>CGPreflightScreenCaptureAccess</code> single-prompt guard + 1-click TCC reset button; capped overlay canvas backing pixels & blocked WKWebView native drag-selection; replaced native range slider with custom pointer slider; fixed Retina physical-to-logical drag hit-test; restored desktop auto-snap on frame 1 even when Hide Window is OFF.
+                  </li>
+                  <li>
+                    <strong>UI Polish</strong>: Single-line auto-widening peer cards (3→2→1 per row); removed 1px edge gradient artifact on blue primary buttons; centered Chinese desktop sidebar items; moved remaining compact-mode empty texts into hover tooltips.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.22.0</h4>
                 <ul>
                   <li>
                     <strong>Ironclad Mutual-Check Privacy Guard (Sender + Receiver Double Enforcement)</strong>: Removed all unguarded room-wide broadcast fallbacks; enforced mutual check on both sender UI (including drag-to-peer) and receiver backend (LAN HTTP 403 + Cloud E2EE rejection) so unchecked devices never receive files or clipboard data.

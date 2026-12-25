@@ -227,6 +227,21 @@ export const CaptureOverlayWindow: React.FC = () => {
   useEffect(() => {
     if (!imgEl || !snapshot || revealedRef.current) return;
     revealedRef.current = true;
+    // Immediately highlight auto-snapped window under initial cursor position (Item #5: works without click/move!)
+    if (
+      typeof snapshot.cursor_x === "number" &&
+      typeof snapshot.cursor_y === "number" &&
+      window.innerWidth > 0 &&
+      window.innerHeight > 0
+    ) {
+      const sx = imgEl.naturalWidth / window.innerWidth;
+      const sy = imgEl.naturalHeight / window.innerHeight;
+      const mx = Math.max(0, Math.min(window.innerWidth - 1, snapshot.cursor_x / sx));
+      const my = Math.max(0, Math.min(window.innerHeight - 1, snapshot.cursor_y / sy));
+      setCursorPos({ x: mx, y: my });
+      setHoverSnap(findBestSnapAt(mx, my));
+      setLoupePoint({ x: mx, y: my });
+    }
     const expectedW = Math.round(snapshot.width / (window.devicePixelRatio || snapshot.scale_factor || 1));
     let tries = 0;
     const waitAndReveal = () => {
@@ -342,13 +357,23 @@ export const CaptureOverlayWindow: React.FC = () => {
     };
   };
 
-  // Resize backing canvas ONLY when viewport size / DPR changes — NEVER reallocate 4K/5K GPU buffer on every pointermove! (Item #13)
+  // Compute safe DPR capped to 12M pixels so macOS 5K/multi-display Retina WKWebView Metal IOSurface
+  // NEVER overflows & turns blue during annotation box drawing! (Item #10)
+  const computeSafeOverlayDpr = (vw: number, vh: number): number => {
+    const raw = Math.min(window.devicePixelRatio || 1, 2);
+    const maxPixels = 12_000_000;
+    const area = Math.max(1, vw * vh);
+    const limitDpr = Math.sqrt(maxPixels / area);
+    return Math.max(1, Math.min(raw, limitDpr));
+  };
+
+  // Resize backing canvas ONLY when viewport size / DPR changes — NEVER reallocate GPU buffer on every pointermove! (Item #10)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = computeSafeOverlayDpr(vw, vh);
     const targetW = Math.round(vw * dpr);
     const targetH = Math.round(vh * dpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -365,7 +390,7 @@ export const CaptureOverlayWindow: React.FC = () => {
 
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = computeSafeOverlayDpr(vw, vh);
     const targetW = Math.round(vw * dpr);
     const targetH = Math.round(vh * dpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -608,6 +633,13 @@ export const CaptureOverlayWindow: React.FC = () => {
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    // Prevent macOS WKWebView native blue drag-selection highlight over canvas/img! (Item #10)
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
     if (e.button === 2) {
       if (crop) {
         setCrop(null);
@@ -799,7 +831,14 @@ export const CaptureOverlayWindow: React.FC = () => {
     }
   };
 
-  const handlePointerUp = () => {
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
     if (draftShape) {
       setShapes((prev) => [...prev, draftShape]);
       setDraftShape(null);

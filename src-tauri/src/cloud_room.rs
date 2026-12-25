@@ -8,7 +8,7 @@ use crate::{
     p2p::{
         clean_display_path, list_all_lan_ipv4s, normalize_local_file_path,
         resolve_default_save_dir, resolve_incoming_dest_dir_with_notice, sanitize_filename_pub,
-        send_file_to_peer_inner, unique_dest_path_pub, P2pState, TransferControl,
+        send_file_to_peer_with_target, unique_dest_path_pub, P2pState, TransferControl,
         TransferProgressPayload, TransferRecord,
     },
     settings::SettingsState,
@@ -155,11 +155,17 @@ enum RoomEnvelope {
     ChunkStatus {
         transfer_id: String,
         target_sender_id: String,
+        #[serde(default)]
+        responder_id: String,
         complete: bool,
         #[serde(default)]
         missing_chunks: Vec<u32>,
         #[serde(default)]
         have_chunks: Vec<u32>,
+        #[serde(default)]
+        received_bytes: u64,
+        #[serde(default)]
+        error: Option<String>,
         #[serde(default)]
         notice: Option<String>,
     },
@@ -167,6 +173,18 @@ enum RoomEnvelope {
     ChunkCancel {
         transfer_id: String,
         sender_id: String,
+    },
+    #[serde(rename = "relay_upload_progress")]
+    RelayUploadProgress {
+        transfer_id: String,
+        target_id: Option<String>,
+        sender_id: String,
+        file_name: String,
+        transferred_bytes: u64,
+        total_bytes: u64,
+        percent: f32,
+        speed_bps: u64,
+        status: String,
     },
     #[serde(rename = "relay_file_offer")]
     RelayFileOffer {
@@ -190,6 +208,8 @@ enum RoomEnvelope {
     RelayProgress {
         transfer_id: String,
         target_sender_id: String,
+        #[serde(default)]
+        responder_id: String,
         received_bytes: u64,
         total_bytes: u64,
         done: bool,
@@ -202,6 +222,7 @@ enum RoomEnvelope {
 
 #[derive(Debug, Clone)]
 struct RelayProgressSignal {
+    responder_id: String,
     received_bytes: u64,
     total_bytes: u64,
     done: bool,
@@ -211,9 +232,12 @@ struct RelayProgressSignal {
 
 #[derive(Debug, Clone)]
 struct ChunkStatusSignal {
+    responder_id: String,
     complete: bool,
     missing_chunks: Vec<u32>,
     have_chunks: Vec<u32>,
+    received_bytes: u64,
+    error: Option<String>,
     notice: Option<String>,
 }
 
@@ -488,13 +512,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// resume the exact same `.part` piece-bitmap on disk instead of starting from 0%!
 fn deterministic_transfer_uuid(
     sender_id: &str,
+    target_id: Option<&str>,
     file_name: &str,
     total_bytes: u64,
     payload_sha256: &str,
 ) -> uuid::Uuid {
     let mut h = Sha256::new();
-    h.update(b"cineecatch-resume-v6:");
+    h.update(b"cineecatch-resume-v7:");
     h.update(sender_id.as_bytes());
+    h.update(b":");
+    h.update(target_id.unwrap_or("*").as_bytes());
     h.update(b":");
     h.update(file_name.as_bytes());
     h.update(b":");
@@ -1248,10 +1275,19 @@ impl CloudRoomState {
                     {
                         let probes = ips.into_iter().map(|ip| {
                             let c = probe_client.clone();
+                            let expected_tid = tid.clone();
                             async move {
                                 let url = format!("http://{}:{}/api/v1/info", ip, port);
                                 match c.get(&url).send().await {
-                                    Ok(resp) if resp.status().is_success() => Some(ip),
+                                    Ok(resp) if resp.status().is_success() => {
+                                        // Strictly verify responding peer's device_id == tid (prevents wrong-device LAN hijacking! Item #6)
+                                        if let Ok(v) = resp.json::<serde_json::Value>().await {
+                                            if v.get("device_id").and_then(|x| x.as_str()) == Some(expected_tid.as_str()) {
+                                                return Some(ip);
+                                            }
+                                        }
+                                        None
+                                    }
                                     _ => None,
                                 }
                             }
@@ -1261,7 +1297,7 @@ impl CloudRoomState {
                             log_info(
                                 "transfer",
                                 format!(
-                                    "Direct LAN HTTP upgrade via parallel multi-IP probe {}:{} for {}",
+                                    "Direct LAN HTTP upgrade via verified multi-IP probe {}:{} for {}",
                                     good_ip, port, name
                                 ),
                             );
@@ -1275,11 +1311,12 @@ impl CloudRoomState {
             }
 
             if let Some((ip, port, name)) = candidate {
-                if send_file_to_peer_inner(
+                match send_file_to_peer_with_target(
                     &self.p2p_state,
                     &ip,
                     port,
                     &name,
+                    Some(tid.as_str()),
                     &file_path,
                     None,
                     is_auto_sync,
@@ -1287,9 +1324,18 @@ impl CloudRoomState {
                     target_dir.clone(),
                 )
                 .await
-                .is_ok()
                 {
-                    return Ok(());
+                    Ok(()) => return Ok(()),
+                    Err(lan_err) => {
+                        self.lan_route_cache.write().remove(tid);
+                        if lan_err.contains("停止") || lan_err.contains("未勾选") {
+                            return Err(lan_err);
+                        }
+                        log_warn(
+                            "transfer",
+                            format!("Verified LAN upgrade to {} failed ({}), falling back to E2EE cloud relay", name, lan_err),
+                        );
+                    }
                 }
             }
         }
@@ -1358,9 +1404,15 @@ impl CloudRoomState {
         };
         let sender_uuid =
             uuid::Uuid::parse_str(&my_id).unwrap_or_else(|_| uuid::Uuid::new_v4());
-        // Deterministic BitTorrent/eMule transfer ID so retries/reconnects resume existing disk pieces!
-        let transfer_uuid =
-            deterministic_transfer_uuid(&my_id, &file_name, total_bytes, &payload_sha256);
+        // Deterministic per-(sender, target, file, sha256) transfer ID so retries to the SAME target resume
+        // cleanly while parallel/sequential sends to DIFFERENT targets NEVER collide or steal ACKs! (Item #6)
+        let transfer_uuid = deterministic_transfer_uuid(
+            &my_id,
+            target_id.as_deref(),
+            &file_name,
+            total_bytes,
+            &payload_sha256,
+        );
         let transfer_id = transfer_uuid.to_string();
 
         log_info(
@@ -1460,13 +1512,18 @@ impl CloudRoomState {
                 let prog_app = self.app_handle.clone();
                 let prog_tid = transfer_id.clone();
                 let prog_fname = file_name.clone();
+                let prog_client = client.clone();
+                let prog_topic = topic.clone();
+                let prog_key = cipher_key;
+                let prog_target = target_id.clone();
+                let prog_my_id = my_id.clone();
                 let prog_last = Arc::new(parking_lot::Mutex::new(Instant::now() - Duration::from_secs(1)));
                 let upload_cb: Arc<dyn Fn(u64, u64, &str) + Send + Sync> = Arc::new(move |sent_enc, total_enc, status_str| {
                     if is_auto_sync {
                         return;
                     }
                     let mut guard = prog_last.lock();
-                    if status_str == "transferring" && guard.elapsed() < Duration::from_millis(120) && sent_enc < total_enc {
+                    if status_str == "transferring" && guard.elapsed() < Duration::from_millis(160) && sent_enc < total_enc {
                         return;
                     }
                     *guard = Instant::now();
@@ -1475,7 +1532,7 @@ impl CloudRoomState {
                     } else {
                         0.0
                     };
-                    let pct = (frac * 49.0).clamp(1.0, 49.0);
+                    let pct = (frac * 50.0).clamp(1.0, 50.0);
                     let elapsed = started.elapsed().as_secs_f64().max(0.05);
                     let approx_bytes = ((total_bytes as f64) * (frac as f64) * 0.5) as u64;
                     let spd = if status_str == "paused" { 0 } else { (sent_enc as f64 / elapsed) as u64 };
@@ -1492,6 +1549,25 @@ impl CloudRoomState {
                             status: status_str.to_string(),
                         },
                     );
+                    // Broadcast exact Phase-1 progress (0% -> 50%) to receiver so BOTH progress bars stay 100% in sync! (Item #4)
+                    let up_env = RoomEnvelope::RelayUploadProgress {
+                        transfer_id: prog_tid.clone(),
+                        target_id: prog_target.clone(),
+                        sender_id: prog_my_id.clone(),
+                        file_name: prog_fname.clone(),
+                        transferred_bytes: approx_bytes.min(total_bytes),
+                        total_bytes,
+                        percent: pct,
+                        speed_bps: spd,
+                        status: status_str.to_string(),
+                    };
+                    if let Ok(pkt) = encrypt_envelope(&prog_key, &up_env) {
+                        let c = prog_client.clone();
+                        let t = prog_topic.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = c.publish(&t, QoS::AtMostOnce, false, pkt).await;
+                        });
+                    }
                 });
                 let res = upload_encrypted_blob_https(enc_blob, ctrl_rx.clone(), upload_cb).await;
                 if let Ok(ref u) = res {
@@ -1579,6 +1655,12 @@ impl CloudRoomState {
                                 sig = tokio::time::timeout(Duration::from_millis(2500), rrx.recv()) => {
                                     match sig {
                                         Ok(Some(rp)) => {
+                                            // Strict responder_id check (Item #6): NEVER let another peer's ACK satisfy target_id!
+                                            if let Some(ref exp_tid) = target_id {
+                                                if !rp.responder_id.is_empty() && rp.responder_id != *exp_tid {
+                                                    continue;
+                                                }
+                                            }
                                             idle_ticks = 0;
                                             if let Some(n) = rp.notice {
                                                 relay_notice = Some(n);
@@ -1596,9 +1678,9 @@ impl CloudRoomState {
                                                 let dl_frac = if rp.total_bytes > 0 {
                                                     (rp.received_bytes as f32 / rp.total_bytes as f32).clamp(0.0, 1.0)
                                                 } else {
-                                                    0.5
+                                                    0.0
                                                 };
-                                                let synced_pct = 50.0 + dl_frac * 49.0;
+                                                let synced_pct = (50.0 + dl_frac * 49.5).min(99.5);
                                                 let synced_bytes = (total_bytes / 2) + (rp.received_bytes / 2);
                                                 emit_prog(synced_bytes.min(total_bytes), synced_pct, (synced_bytes as f64 / elapsed) as u64, "transferring");
                                             }
@@ -1897,17 +1979,34 @@ impl CloudRoomState {
                         }
                         msg = tokio::time::timeout(Duration::from_millis(2800), ack_rx.recv()) => {
                             match msg {
-                                Ok(Some(sig)) if sig.complete => {
-                                    if let Some(n) = sig.notice {
-                                        final_receiver_notice = Some(n);
-                                    }
-                                    for i in win_start..win_end {
-                                        already_acked.insert(i as u32);
-                                    }
-                                    window_acked = true;
-                                    break;
-                                }
                                 Ok(Some(sig)) => {
+                                    // Strict responder_id check (Item #6)
+                                    if let Some(ref exp_tid) = target_id {
+                                        if !sig.responder_id.is_empty() && sig.responder_id != *exp_tid {
+                                            continue;
+                                        }
+                                    }
+                                    if let Some(ref err_s) = sig.error {
+                                        self.active_controls.write().remove(&transfer_id);
+                                        self.ack_waiters.write().remove(&transfer_id);
+                                        emit_prog(0, 0.0, 0, "error");
+                                        return Err(err_s.clone());
+                                    }
+                                    if sig.received_bytes > 0 && total_bytes > 0 {
+                                        let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                                        let ack_pct = (sig.received_bytes as f32 / total_bytes as f32 * 99.0).min(99.0);
+                                        emit_prog(sig.received_bytes.min(total_bytes), ack_pct, (sig.received_bytes as f64 / elapsed) as u64, "transferring");
+                                    }
+                                    if sig.complete {
+                                        if let Some(n) = sig.notice {
+                                            final_receiver_notice = Some(n);
+                                        }
+                                        for i in win_start..win_end {
+                                            already_acked.insert(i as u32);
+                                        }
+                                        window_acked = true;
+                                        break;
+                                    }
                                     stall_rounds = 0;
                                     had_loss_in_window = true;
                                     // AIMD backoff on packet loss
@@ -2065,15 +2164,19 @@ async fn try_finalize_assembly_if_complete(
         None => return,
     };
 
+    let my_id = state.p2p_state.profile.read().device_id.clone();
     if !missing.is_empty() {
         if send_nack_if_missing {
             if let Some(asm) = assemblies.get(transfer_id) {
                 let nack = RoomEnvelope::ChunkStatus {
                     transfer_id: transfer_id.to_string(),
                     target_sender_id: asm.sender_id.clone(),
+                    responder_id: my_id,
                     complete: false,
                     missing_chunks: missing.into_iter().take(64).collect(),
                     have_chunks: Vec::new(),
+                    received_bytes: asm.received_bytes,
+                    error: None,
                     notice: None,
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &nack) {
@@ -2107,9 +2210,12 @@ async fn try_finalize_assembly_if_complete(
             let nack = RoomEnvelope::ChunkStatus {
                 transfer_id: transfer_id.to_string(),
                 target_sender_id: sender_id,
+                responder_id: my_id,
                 complete: false,
                 missing_chunks: all_missing,
                 have_chunks: Vec::new(),
+                received_bytes: 0,
+                error: None,
                 notice: None,
             };
             if let Ok(pkt) = encrypt_envelope(cipher_key, &nack) {
@@ -2241,9 +2347,12 @@ async fn try_finalize_assembly_if_complete(
     let ack = RoomEnvelope::ChunkStatus {
         transfer_id: transfer_id.to_string(),
         target_sender_id: asm.sender_id.clone(),
+        responder_id: my_id,
         complete: true,
         missing_chunks: Vec::new(),
         have_chunks: Vec::new(),
+        received_bytes: full_data.len() as u64,
+        error: None,
         notice: fallback_notice,
     };
     if let Ok(pkt) = encrypt_envelope(cipher_key, &ack) {
@@ -2603,6 +2712,20 @@ async fn handle_decrypted_envelope(
                     "privacy",
                     format!("Rejected chunked file '{}' from unchecked peer '{}'", file_name, sender_name),
                 );
+                let rej = RoomEnvelope::ChunkStatus {
+                    transfer_id: transfer_id.clone(),
+                    target_sender_id: sender_id,
+                    responder_id: my_id.clone(),
+                    complete: false,
+                    missing_chunks: Vec::new(),
+                    have_chunks: Vec::new(),
+                    received_bytes: 0,
+                    error: Some("对方未勾选本设备，已拒绝接收".to_string()),
+                    notice: None,
+                };
+                if let Ok(pkt) = encrypt_envelope(cipher_key, &rej) {
+                    let _ = client.publish(topic, QoS::AtMostOnce, false, pkt).await;
+                }
                 return;
             }
             // Load any previously cached pieces from disk for true BitTorrent/eMule breakpoint resume!
@@ -2638,12 +2761,19 @@ async fn handle_decrypted_envelope(
                 have_list
             };
             if !existing_chunks.is_empty() {
+                let resume_bytes = assemblies
+                    .get(&transfer_id)
+                    .map(|a| a.received_bytes)
+                    .unwrap_or(0);
                 let resume_ack = RoomEnvelope::ChunkStatus {
                     transfer_id: transfer_id.clone(),
                     target_sender_id: sender_id,
+                    responder_id: my_id.clone(),
                     complete: existing_chunks.len() == total_chunks as usize,
                     missing_chunks: Vec::new(),
                     have_chunks: existing_chunks,
+                    received_bytes: resume_bytes,
+                    error: None,
                     notice: None,
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &resume_ack) {
@@ -2708,9 +2838,12 @@ async fn handle_decrypted_envelope(
                 let resp = RoomEnvelope::ChunkStatus {
                     transfer_id,
                     target_sender_id: asm.sender_id.clone(),
+                    responder_id: my_id.clone(),
                     complete: missing.is_empty(),
                     missing_chunks: missing,
                     have_chunks: Vec::new(),
+                    received_bytes: asm.received_bytes,
+                    error: None,
                     notice: None,
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &resp) {
@@ -2781,9 +2914,12 @@ async fn handle_decrypted_envelope(
         RoomEnvelope::ChunkStatus {
             transfer_id,
             target_sender_id,
+            responder_id,
             complete,
             missing_chunks,
             have_chunks,
+            received_bytes,
+            error,
             notice,
         } => {
             if target_sender_id != my_id {
@@ -2791,17 +2927,56 @@ async fn handle_decrypted_envelope(
             }
             if let Some(tx) = state.ack_waiters.read().get(&transfer_id) {
                 let _ = tx.send(ChunkStatusSignal {
+                    responder_id,
                     complete,
                     missing_chunks,
                     have_chunks,
+                    received_bytes,
+                    error,
                     notice,
                 });
             }
         }
 
+        RoomEnvelope::RelayUploadProgress {
+            transfer_id,
+            target_id,
+            sender_id,
+            file_name,
+            transferred_bytes,
+            total_bytes,
+            percent,
+            speed_bps,
+            status,
+        } => {
+            if sender_id == my_id {
+                return;
+            }
+            if let Some(ref tid) = target_id {
+                if tid != &my_id {
+                    return;
+                }
+            }
+            // Mirror sender's exact Phase-1 (0% -> 50%) upload progress on receiver! (Item #4)
+            let _ = state.app_handle.emit(
+                "p2p://progress",
+                TransferProgressPayload {
+                    transfer_id,
+                    file_name,
+                    direction: "incoming".to_string(),
+                    transferred_bytes,
+                    total_bytes,
+                    percent: percent.clamp(0.0, 50.0),
+                    speed_bps,
+                    status,
+                },
+            );
+        }
+
         RoomEnvelope::RelayProgress {
             transfer_id,
             target_sender_id,
+            responder_id,
             received_bytes,
             total_bytes,
             done,
@@ -2813,6 +2988,7 @@ async fn handle_decrypted_envelope(
             }
             if let Some(tx) = state.relay_waiters.read().get(&transfer_id) {
                 let _ = tx.send(RelayProgressSignal {
+                    responder_id,
                     received_bytes,
                     total_bytes,
                     done,
@@ -2852,6 +3028,7 @@ async fn handle_decrypted_envelope(
                 let reject_env = RoomEnvelope::RelayProgress {
                     transfer_id,
                     target_sender_id: sender_id,
+                    responder_id: my_id.clone(),
                     received_bytes: 0,
                     total_bytes,
                     done: false,
@@ -2902,10 +3079,12 @@ async fn handle_decrypted_envelope(
                 let mut last_sync = Instant::now();
                 let mut last_disk_flush = Instant::now();
 
+                let responder_id_owned = my_id.clone();
                 let send_rp = |rec: u64, done: bool, err: Option<String>, notice: Option<String>| {
                     let env = RoomEnvelope::RelayProgress {
                         transfer_id: transfer_id.clone(),
                         target_sender_id: sender_id.clone(),
+                        responder_id: responder_id_owned.clone(),
                         received_bytes: rec,
                         total_bytes,
                         done,
@@ -2954,7 +3133,8 @@ async fn handle_decrypted_envelope(
                 } else {
                     0.0
                 };
-                emit_in(init_rec.max(total_bytes / 2), 50.0 + init_frac * 49.0, 0, "transferring");
+                let init_synced_bytes = (total_bytes / 2) + (init_rec / 2);
+                emit_in(init_synced_bytes.min(total_bytes), (50.0 + init_frac * 49.5).min(99.5), 0, "transferring");
                 send_rp(init_rec, false, None, None).await;
 
                 // Pooled HTTPS client + 5-attempt HTTP Range Breakpoint-Resumable Download with 14s stall watchdog & instant receiver Stop!
@@ -3016,9 +3196,11 @@ async fn handle_decrypted_envelope(
                                             let frac = if total_bytes > 0 {
                                                 (rec as f32 / total_bytes as f32).clamp(0.0, 1.0)
                                             } else {
-                                                0.5
+                                                0.0
                                             };
-                                            emit_in(rec, 50.0 + frac * 49.0, spd, "transferring");
+                                            let synced_bytes = (total_bytes / 2) + (rec / 2);
+                                            let synced_pct = (50.0 + frac * 49.5).min(99.5);
+                                            emit_in(synced_bytes.min(total_bytes), synced_pct, spd, "transferring");
                                             send_rp(rec, false, None, None).await;
                                         }
                                     }

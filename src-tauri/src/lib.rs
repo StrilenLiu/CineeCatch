@@ -112,6 +112,73 @@ pub mod intake {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const SINGLE_INSTANCE_PORT: u16 = 47291;
+
+/// System-level single-instance enforcement (Item #7):
+/// - Windows: Kernel Named Mutex (`Local\CineeCatch_SingleInstance_Mutex_v1`) + loopback wake IPC
+/// - macOS / Linux: Loopback TCP single-instance lock + wake IPC
+/// If another CineeCatch instance is already running, wakes its main window, forwards any CLI files, and exits immediately!
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn acquire_single_instance_or_exit(cli_paths: &[String]) -> Option<std::net::TcpListener> {
+    use std::io::Write;
+
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateMutexW(
+                lp_mutex_attributes: *const std::ffi::c_void,
+                b_initial_owner: i32,
+                lp_name: *const u16,
+            ) -> *mut std::ffi::c_void;
+            fn GetLastError() -> u32;
+        }
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        let name_wide: Vec<u16> = "Local\\CineeCatch_SingleInstance_Mutex_v1\0"
+            .encode_utf16()
+            .collect();
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, name_wide.as_ptr());
+            if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+                if let Ok(mut stream) = std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from(([127, 0, 0, 1], SINGLE_INSTANCE_PORT)),
+                    std::time::Duration::from_millis(400),
+                ) {
+                    let payload = if cli_paths.is_empty() {
+                        "WAKE\n".to_string()
+                    } else {
+                        format!("WAKE\n{}\n", cli_paths.join("\n"))
+                    };
+                    let _ = stream.write_all(payload.as_bytes());
+                }
+                std::process::exit(0);
+            }
+            // Intentionally keep mutex handle open for the entire process lifetime
+            let _ = handle;
+        }
+    }
+
+    match std::net::TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
+        Ok(listener) => Some(listener),
+        Err(_) => {
+            if let Ok(mut stream) = std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], SINGLE_INSTANCE_PORT)),
+                std::time::Duration::from_millis(400),
+            ) {
+                let payload = if cli_paths.is_empty() {
+                    "WAKE\n".to_string()
+                } else {
+                    format!("WAKE\n{}\n", cli_paths.join("\n"))
+                };
+                let _ = stream.write_all(payload.as_bytes());
+                std::process::exit(0);
+            }
+            None
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let pending_files = Arc::new(PendingSharedFiles(RwLock::new(Vec::new())));
@@ -119,15 +186,17 @@ pub fn run() {
 
     // Capture any file paths passed via CLI / "Open With" on Windows/Linux
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
+    let single_instance_listener = {
         let cli_paths: Vec<String> = std::env::args()
             .skip(1)
             .filter(|a| !a.starts_with('-') && std::path::Path::new(a).exists())
             .collect();
+        let listener = acquire_single_instance_or_exit(&cli_paths);
         if !cli_paths.is_empty() {
             pending_files.0.write().extend(cli_paths);
         }
-    }
+        listener
+    };
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -182,9 +251,103 @@ pub fn run() {
                 setup_desktop_features(app, cap_state, &initial_cfg.capture_shortcut)?;
                 if let Some(main_win) = app.get_webview_window("main") {
                     let _ = main_win.set_title(&format!("CineeCatch v{}", env!("CARGO_PKG_VERSION")));
+                    // Explicitly apply crisp 128x128 app icon to main window & Windows 10 taskbar (Item #14)
+                    if let Ok(icon_img) =
+                        tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))
+                    {
+                        let _ = main_win.set_icon(icon_img);
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        if let Ok(hwnd) = main_win.hwnd() {
+                            #[link(name = "user32")]
+                            extern "system" {
+                                fn LoadImageW(
+                                    hinst: *mut std::ffi::c_void,
+                                    name: *const u16,
+                                    r#type: u32,
+                                    cx: i32,
+                                    cy: i32,
+                                    fuload: u32,
+                                ) -> *mut std::ffi::c_void;
+                                fn SendMessageW(
+                                    hwnd: *mut std::ffi::c_void,
+                                    msg: u32,
+                                    wparam: usize,
+                                    lparam: isize,
+                                ) -> isize;
+                            }
+                            #[link(name = "kernel32")]
+                            extern "system" {
+                                fn GetModuleHandleW(lp_module_name: *const u16) -> *mut std::ffi::c_void;
+                            }
+                            const IMAGE_ICON: u32 = 1;
+                            const LR_DEFAULTSIZE: u32 = 0x0040;
+                            const LR_SHARED: u32 = 0x8000;
+                            const WM_SETICON: u32 = 0x0080;
+                            const ICON_SMALL: usize = 0;
+                            const ICON_BIG: usize = 1;
+                            unsafe {
+                                let hmod = GetModuleHandleW(std::ptr::null());
+                                // Tauri embeds icon.ico at resource ID 32512
+                                let hicon_big = LoadImageW(
+                                    hmod,
+                                    32512usize as *const u16,
+                                    IMAGE_ICON,
+                                    0,
+                                    0,
+                                    LR_DEFAULTSIZE | LR_SHARED,
+                                );
+                                if !hicon_big.is_null() {
+                                    SendMessageW(
+                                        hwnd.0 as *mut std::ffi::c_void,
+                                        WM_SETICON,
+                                        ICON_BIG,
+                                        hicon_big as isize,
+                                    );
+                                    SendMessageW(
+                                        hwnd.0 as *mut std::ffi::c_void,
+                                        WM_SETICON,
+                                        ICON_SMALL,
+                                        hicon_big as isize,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     if initial_cfg.start_minimized {
                         let _ = main_win.hide();
                     }
+                }
+
+                // Single-instance wake listener: brings existing window to foreground when a second instance is launched (Item #7)
+                if let Some(listener) = single_instance_listener {
+                    let wake_handle = app.handle().clone();
+                    let wake_pending = pending_for_setup.clone();
+                    std::thread::spawn(move || {
+                        use std::io::Read;
+                        for stream in listener.incoming().flatten() {
+                            let mut s = stream;
+                            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+                            let mut buf = String::new();
+                            let _ = s.read_to_string(&mut buf);
+                            let incoming_paths: Vec<String> = buf
+                                .lines()
+                                .skip(1)
+                                .map(|l| l.trim().to_string())
+                                .filter(|l| !l.is_empty() && std::path::Path::new(l).exists())
+                                .collect();
+                            if !incoming_paths.is_empty() {
+                                wake_pending.0.write().extend(incoming_paths.clone());
+                                let _ = wake_handle.emit("app://incoming-shared-files", incoming_paths);
+                            }
+                            if let Some(win) = wake_handle.get_webview_window("main") {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                    });
                 }
             }
 
@@ -201,6 +364,7 @@ pub fn run() {
             capture::get_latest_capture_snapshot,
             capture::overlay_ready_show,
             capture::finish_region_capture,
+            capture::macos_reset_screen_capture_permission,
             capture::copy_image_to_clipboard,
             capture::read_image_from_clipboard,
             capture::copy_text_to_clipboard,
@@ -227,6 +391,8 @@ pub fn run() {
             p2p::p2p_send_clipboard,
             p2p::p2p_send_file,
             p2p::stage_temp_upload_file,
+            p2p::stage_mobile_file_paths,
+            p2p::stage_temp_upload_chunk,
             p2p::pause_active_transfer,
             p2p::resume_active_transfer,
             p2p::cancel_active_transfer,
