@@ -859,14 +859,28 @@ impl P2pState {
             }
         };
         let _ = self.app_handle.emit("p2p://transfer", &emitted);
-        // Enqueue non-blocking OS system notification if enabled in Settings (Item #14)
-        if self.settings_state.get().enable_system_notifications {
-            let title = if direction == "incoming" {
+        // Enqueue non-blocking OS system notification if enabled in Settings (Item #3: full zh/en localization!)
+        let cfg_now = self.settings_state.get();
+        if cfg_now.enable_system_notifications {
+            let is_en = cfg_now.language.eq_ignore_ascii_case("en");
+            let title = if is_en {
+                if direction == "incoming" {
+                    "CineeCatch · File Received"
+                } else {
+                    "CineeCatch · File Sent"
+                }
+            } else if direction == "incoming" {
                 "CineeCatch 妙捕 · 文件接收完成"
             } else {
                 "CineeCatch 妙捕 · 文件发送完成"
             };
-            let body = if direction == "incoming" {
+            let body = if is_en {
+                if direction == "incoming" {
+                    format!("Received from {}: {}", peer_name, emitted.summary)
+                } else {
+                    format!("Sent to {}: {}", peer_name, emitted.summary)
+                }
+            } else if direction == "incoming" {
                 format!("已收到来自「{}」的文件：{}", peer_name, emitted.summary)
             } else {
                 format!("已发送至「{}」：{}", peer_name, emitted.summary)
@@ -1468,11 +1482,384 @@ pub fn ios_offer_icloud_downloads_export(app_handle: &AppHandle, file_path: &Pat
     });
 }
 
-/// Resolve OS-specific Downloads directory (Item #8 & #11):
+/// Persistent iOS Security-Scoped Folder Bookmarks store (`app_config_dir/ios_bookmarks.json`) (Items #2, #4, #6)
+fn ios_bookmarks_file(app_handle: &AppHandle) -> PathBuf {
+    let dir = app_handle
+        .path()
+        .app_config_dir()
+        .or_else(|_| app_handle.path().app_data_dir())
+        .unwrap_or_else(|_| std::env::temp_dir().join("cineecatch_cfg"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("ios_bookmarks.json")
+}
+
+fn load_ios_bookmarks(app_handle: &AppHandle) -> HashMap<String, (String, String)> {
+    std::fs::read_to_string(ios_bookmarks_file(app_handle))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_ios_bookmark(app_handle: &AppHandle, purpose: &str, path: &str, b64: &str) {
+    let mut map = load_ios_bookmarks(app_handle);
+    map.insert(purpose.to_string(), (path.to_string(), b64.to_string()));
+    if let Ok(json) = serde_json::to_string_pretty(&map) {
+        let _ = std::fs::write(ios_bookmarks_file(app_handle), json);
+    }
+}
+
+/// Write a file atomically while activating any matching iOS Security-Scoped Folder Bookmark (for silent iCloud Drive writes!)
+pub async fn write_file_with_ios_bookmark_support(
+    app_handle: &AppHandle,
+    dest: &Path,
+    data: &[u8],
+    is_downloads: bool,
+) -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        use objc2::runtime::{AnyObject, Bool};
+        use objc2::{class, msg_send};
+
+        let bookmarks = load_ios_bookmarks(app_handle);
+        let key_to_try = if is_downloads && bookmarks.contains_key("icloud_downloads") {
+            Some("icloud_downloads")
+        } else if bookmarks.contains_key("save_dir") {
+            Some("save_dir")
+        } else {
+            None
+        };
+
+        if let Some(key) = key_to_try {
+            if let Some((_, b64)) = bookmarks.get(key) {
+                if let Ok(bm_bytes) = decode_base64_bytes_clean(b64) {
+                    let dest_owned = dest.to_path_buf();
+                    let data_owned = data.to_vec();
+                    let ok = unsafe {
+                        let ns_data: *mut AnyObject = msg_send![
+                            class!(NSData),
+                            dataWithBytes: bm_bytes.as_ptr() as *const std::ffi::c_void,
+                            length: bm_bytes.len()
+                        ];
+                        if !ns_data.is_null() {
+                            let mut is_stale = Bool::NO;
+                            let mut err: *mut AnyObject = std::ptr::null_mut();
+                            let url: *mut AnyObject = msg_send![
+                                class!(NSURL),
+                                URLByResolvingBookmarkData: ns_data,
+                                options: 0usize,
+                                relativeToURL: std::ptr::null_mut::<AnyObject>(),
+                                bookmarkDataIsStale: &mut is_stale as *mut Bool,
+                                error: &mut err as *mut *mut AnyObject
+                            ];
+                            if !url.is_null() {
+                                let started: Bool =
+                                    msg_send![url, startAccessingSecurityScopedResource];
+                                let parent = dest_owned.parent().unwrap_or(&dest_owned);
+                                let _ = std::fs::create_dir_all(parent);
+                                let part = parent.join(format!(
+                                    ".{}.cineecatch_part",
+                                    uuid::Uuid::new_v4()
+                                ));
+                                let wrote = std::fs::write(&part, &data_owned).is_ok()
+                                    && std::fs::rename(&part, &dest_owned).is_ok();
+                                if !wrote {
+                                    let _ = std::fs::remove_file(&part);
+                                }
+                                if started.as_bool() {
+                                    let _: () =
+                                        msg_send![url, stopAccessingSecurityScopedResource];
+                                }
+                                wrote
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if ok {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    let part_dir = dest.parent().unwrap_or(dest);
+    let _ = tokio::fs::create_dir_all(part_dir).await;
+    let part_path = part_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
+    let ok = tokio::fs::write(&part_path, data).await.is_ok()
+        && tokio::fs::rename(&part_path, dest).await.is_ok();
+    if !ok {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return false;
+    }
+
+    #[cfg(target_os = "ios")]
+    if is_downloads {
+        let (_, used_fallback) = resolve_os_downloads_dir_with_flag(app_handle);
+        if used_fallback {
+            ios_offer_icloud_downloads_export(app_handle, dest);
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = (app_handle, is_downloads);
+
+    true
+}
+
+#[tauri::command]
+pub fn ios_get_icloud_downloads_bookmark(app_handle: AppHandle) -> Option<String> {
+    load_ios_bookmarks(&app_handle)
+        .get("icloud_downloads")
+        .map(|(p, _)| p.clone())
+}
+
+/// Present native iOS Files / iCloud Drive folder browser (UIDocumentPickerViewController)
+/// and persist a Security-Scoped Bookmark so future writes work silently! (Items #2, #4, #6)
+#[tauri::command]
+pub async fn ios_pick_folder_with_bookmark(
+    app_handle: AppHandle,
+    window: tauri::WebviewWindow,
+    purpose: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "ios")]
+    {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+        use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+        use objc2::{class, msg_send};
+        use std::ffi::{CStr, CString};
+        use std::sync::Mutex;
+
+        static PICKER_TX: std::sync::OnceLock<
+            Mutex<Option<tokio::sync::oneshot::Sender<Option<(String, String)>>>>,
+        > = std::sync::OnceLock::new();
+        static ACTIVE_DELEGATE: std::sync::atomic::AtomicPtr<AnyObject> =
+            std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<(String, String)>>();
+        {
+            let slot = PICKER_TX.get_or_init(|| Mutex::new(None));
+            *slot.lock().unwrap() = Some(tx);
+        }
+
+        window
+            .run_on_main_thread(move || unsafe {
+                let del_cls: &AnyClass =
+                    if let Some(c) = AnyClass::get(c"CineeCatchFolderPickerDelegate") {
+                        c
+                    } else {
+                        let mut b = ClassBuilder::new(
+                            c"CineeCatchFolderPickerDelegate",
+                            class!(NSObject),
+                        )
+                        .expect("register CineeCatchFolderPickerDelegate");
+
+                        unsafe extern "C-unwind" fn did_pick(
+                            _this: *mut AnyObject,
+                            _cmd: Sel,
+                            _controller: *mut AnyObject,
+                            urls: *mut AnyObject,
+                        ) {
+                            let mut picked: Option<(String, String)> = None;
+                            if !urls.is_null() {
+                                let count: usize = msg_send![urls, count];
+                                if count > 0 {
+                                    let url: *mut AnyObject = msg_send![urls, objectAtIndex: 0usize];
+                                    if !url.is_null() {
+                                        let started: Bool =
+                                            msg_send![url, startAccessingSecurityScopedResource];
+                                        let path_ns: *mut AnyObject = msg_send![url, path];
+                                        let path_str = if !path_ns.is_null() {
+                                            let ptr: *const std::ffi::c_char =
+                                                msg_send![path_ns, UTF8String];
+                                            if !ptr.is_null() {
+                                                CStr::from_ptr(ptr)
+                                                    .to_string_lossy()
+                                                    .to_string()
+                                            } else {
+                                                String::new()
+                                            }
+                                        } else {
+                                            String::new()
+                                        };
+                                        let mut err: *mut AnyObject = std::ptr::null_mut();
+                                        let bm_data: *mut AnyObject = msg_send![
+                                            url,
+                                            bookmarkDataWithOptions: 0usize,
+                                            includingResourceValuesForKeys: std::ptr::null_mut::<AnyObject>(),
+                                            relativeToURL: std::ptr::null_mut::<AnyObject>(),
+                                            error: &mut err as *mut *mut AnyObject
+                                        ];
+                                        let b64 = if !bm_data.is_null() {
+                                            let len: usize = msg_send![bm_data, length];
+                                            let bytes_ptr: *const u8 = msg_send![bm_data, bytes];
+                                            if len > 0 && !bytes_ptr.is_null() {
+                                                let slice = std::slice::from_raw_parts(bytes_ptr, len);
+                                                BASE64.encode(slice)
+                                            } else {
+                                                String::new()
+                                            }
+                                        } else {
+                                            String::new()
+                                        };
+                                        if started.as_bool() {
+                                            let _: () =
+                                                msg_send![url, stopAccessingSecurityScopedResource];
+                                        }
+                                        if !path_str.is_empty() {
+                                            picked = Some((path_str, b64));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(slot) = PICKER_TX.get() {
+                                if let Some(sender) = slot.lock().unwrap().take() {
+                                    let _ = sender.send(picked);
+                                }
+                            }
+                        }
+
+                        unsafe extern "C-unwind" fn did_cancel(
+                            _this: *mut AnyObject,
+                            _cmd: Sel,
+                            _controller: *mut AnyObject,
+                        ) {
+                            if let Some(slot) = PICKER_TX.get() {
+                                if let Some(sender) = slot.lock().unwrap().take() {
+                                    let _ = sender.send(None);
+                                }
+                            }
+                        }
+
+                        b.add_method(
+                            objc2::sel!(documentPicker:didPickDocumentsAtURLs:),
+                            did_pick as unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+                        );
+                        b.add_method(
+                            objc2::sel!(documentPickerWasCancelled:),
+                            did_cancel as unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+                        );
+                        b.register()
+                    };
+
+                // Build folder picker using public.folder UTI (compatible with iOS 13..26)
+                let folder_cstr = CString::new("public.folder").unwrap();
+                let folder_ns: *mut AnyObject =
+                    msg_send![class!(NSString), stringWithUTF8String: folder_cstr.as_ptr()];
+                let types_arr: *mut AnyObject =
+                    msg_send![class!(NSArray), arrayWithObject: folder_ns];
+                let picker_alloc: *mut AnyObject =
+                    msg_send![class!(UIDocumentPickerViewController), alloc];
+                // UIDocumentPickerModeOpen = 1 -> grants persistent read/write access to picked folder!
+                let picker: *mut AnyObject = msg_send![
+                    picker_alloc,
+                    initWithDocumentTypes: types_arr,
+                    inMode: 1usize
+                ];
+                if picker.is_null() {
+                    if let Some(slot) = PICKER_TX.get() {
+                        if let Some(sender) = slot.lock().unwrap().take() {
+                            let _ = sender.send(None);
+                        }
+                    }
+                    return;
+                }
+
+                let del_alloc: *mut AnyObject = msg_send![del_cls, alloc];
+                let delegate: *mut AnyObject = msg_send![del_alloc, init];
+                let prev = ACTIVE_DELEGATE.swap(delegate, std::sync::atomic::Ordering::SeqCst);
+                if !prev.is_null() {
+                    let _: () = msg_send![prev, release];
+                }
+                let _: () = msg_send![picker, setDelegate: delegate];
+
+                let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
+                let mut root_vc: *mut AnyObject = std::ptr::null_mut();
+                let scenes: *mut AnyObject = msg_send![app, connectedScenes];
+                if !scenes.is_null() {
+                    let all_scenes: *mut AnyObject = msg_send![scenes, allObjects];
+                    let count: usize = msg_send![all_scenes, count];
+                    for i in 0..count {
+                        let scene: *mut AnyObject = msg_send![all_scenes, objectAtIndex: i];
+                        let is_win_scene: Bool =
+                            msg_send![scene, isKindOfClass: class!(UIWindowScene)];
+                        if is_win_scene.as_bool() {
+                            let wins: *mut AnyObject = msg_send![scene, windows];
+                            let wcount: usize = msg_send![wins, count];
+                            for j in 0..wcount {
+                                let w: *mut AnyObject = msg_send![wins, objectAtIndex: j];
+                                let is_key: Bool = msg_send![w, isKeyWindow];
+                                if is_key.as_bool() {
+                                    root_vc = msg_send![w, rootViewController];
+                                    break;
+                                }
+                            }
+                            if root_vc.is_null() && wcount > 0 {
+                                let w: *mut AnyObject = msg_send![wins, objectAtIndex: 0usize];
+                                root_vc = msg_send![w, rootViewController];
+                            }
+                        }
+                        if !root_vc.is_null() {
+                            break;
+                        }
+                    }
+                }
+                if root_vc.is_null() {
+                    let key_win: *mut AnyObject = msg_send![app, keyWindow];
+                    if !key_win.is_null() {
+                        root_vc = msg_send![key_win, rootViewController];
+                    }
+                }
+                if root_vc.is_null() {
+                    return;
+                }
+                let mut top_vc = root_vc;
+                for _ in 0..8 {
+                    let presented: *mut AnyObject = msg_send![top_vc, presentedViewController];
+                    if presented.is_null() {
+                        break;
+                    }
+                    top_vc = presented;
+                }
+                let _: () = msg_send![
+                    top_vc,
+                    presentViewController: picker,
+                    animated: Bool::YES,
+                    completion: std::ptr::null_mut::<AnyObject>()
+                ];
+            })
+            .map_err(|e| format!("无法打开 iOS 目录浏览器: {}", e))?;
+
+        match rx.await {
+            Ok(Some((path_str, b64))) => {
+                if !b64.is_empty() {
+                    save_ios_bookmark(&app_handle, &purpose, &path_str, &b64);
+                }
+                Ok(path_str)
+            }
+            _ => Err("CANCELLED".to_string()),
+        }
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (app_handle, window, purpose);
+        Err("NOT_IOS".to_string())
+    }
+}
+
+/// Resolve OS-specific Downloads directory (Item #2, #6):
 /// Returns `(dir_path, used_ios_sandbox_fallback)` so iOS knows if iCloud export picker should be offered!
 pub fn resolve_os_downloads_dir_with_flag(app_handle: &AppHandle) -> (PathBuf, bool) {
     #[cfg(target_os = "ios")]
     {
+        // 0. Check user-authorized iCloud Drive Downloads Security-Scoped Bookmark FIRST! (Items #2 & #6)
+        if let Some((bm_path, _)) = load_ios_bookmarks(app_handle).get("icloud_downloads") {
+            if !bm_path.trim().is_empty() {
+                return (PathBuf::from(bm_path), false);
+            }
+        }
         use objc2::runtime::AnyObject;
         use objc2::{class, msg_send};
         use std::ffi::CStr;
@@ -1617,36 +2004,56 @@ pub async fn resolve_incoming_dest_dir_with_notice(
 
     #[cfg(not(target_os = "windows"))]
     if is_windows_drive_path {
-        let msg = format!(
-            "目标目录「{}」为 Windows 路径，已自动保存至默认目录",
-            raw
-        );
+        let is_en = app_handle
+            .try_state::<Arc<SettingsState>>()
+            .map(|s| s.get().language.eq_ignore_ascii_case("en"))
+            .unwrap_or(false);
+        let msg = if is_en {
+            format!("Target folder '{}' is a Windows path; saved to default folder instead", raw)
+        } else {
+            format!("目标目录「{}」为 Windows 路径，已自动保存至默认目录", raw)
+        };
         crate::logger::log_warn("transfer", &msg);
         let _ = app_handle.emit("p2p://notice", msg.clone());
         let notify_enabled = app_handle
             .try_state::<Arc<SettingsState>>()
             .map(|s| s.get().enable_system_notifications)
-            .unwrap_or(true);
+            .unwrap_or(false);
         if notify_enabled {
-            enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg.clone());
+            let title = if is_en {
+                "CineeCatch · Save Folder Notice"
+            } else {
+                "CineeCatch 妙捕 · 保存目录回退提示"
+            };
+            enqueue_system_notification(title.to_string(), msg.clone());
         }
         return (fallback, Some(msg));
     }
 
     #[cfg(target_os = "windows")]
     if is_unix_root_path {
-        let msg = format!(
-            "目标目录「{}」为 Unix 路径，已自动保存至默认目录",
-            raw
-        );
+        let is_en = app_handle
+            .try_state::<Arc<SettingsState>>()
+            .map(|s| s.get().language.eq_ignore_ascii_case("en"))
+            .unwrap_or(false);
+        let msg = if is_en {
+            format!("Target folder '{}' is a Unix path; saved to default folder instead", raw)
+        } else {
+            format!("目标目录「{}」为 Unix 路径，已自动保存至默认目录", raw)
+        };
         crate::logger::log_warn("transfer", &msg);
         let _ = app_handle.emit("p2p://notice", msg.clone());
         let notify_enabled = app_handle
             .try_state::<Arc<SettingsState>>()
             .map(|s| s.get().enable_system_notifications)
-            .unwrap_or(true);
+            .unwrap_or(false);
         if notify_enabled {
-            enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg.clone());
+            let title = if is_en {
+                "CineeCatch · Save Folder Notice"
+            } else {
+                "CineeCatch 妙捕 · 保存目录回退提示"
+            };
+            enqueue_system_notification(title.to_string(), msg.clone());
         }
         return (fallback, Some(msg));
     }
@@ -1678,18 +2085,28 @@ pub async fn resolve_incoming_dest_dir_with_notice(
         }
     }
 
-    let msg = format!(
-        "目标目录「{}」无法创建或无写入权限，已自动保存至默认目录",
-        raw
-    );
+    let is_en = app_handle
+        .try_state::<Arc<SettingsState>>()
+        .map(|s| s.get().language.eq_ignore_ascii_case("en"))
+        .unwrap_or(false);
+    let msg = if is_en {
+        format!("Target folder '{}' is unavailable or not writable; saved to default folder instead", raw)
+    } else {
+        format!("目标目录「{}」无法创建或无写入权限，已自动保存至默认目录", raw)
+    };
     crate::logger::log_warn("transfer", &msg);
     let _ = app_handle.emit("p2p://notice", msg.clone());
     let notify_enabled = app_handle
         .try_state::<Arc<SettingsState>>()
         .map(|s| s.get().enable_system_notifications)
-        .unwrap_or(true);
+        .unwrap_or(false);
     if notify_enabled {
-        enqueue_system_notification("CineeCatch 妙捕 · 保存目录回退提示".to_string(), msg.clone());
+        let title = if is_en {
+            "CineeCatch · Save Folder Notice"
+        } else {
+            "CineeCatch 妙捕 · 保存目录回退提示"
+        };
+        enqueue_system_notification(title.to_string(), msg.clone());
     }
     (fallback, Some(msg))
 }
@@ -2976,9 +3393,10 @@ pub async fn send_file_to_peer_with_target(
                 return;
             }
             sent_bytes += slice.len() as u64;
-            // Only emit local fallback progress if receiver hasn't answered our 1:1 progress poller yet (legacy peer compat)
+            // Only emit local fallback progress if receiver hasn't answered our 1:1 progress poller after 320ms (legacy peer compat)
             if !is_auto_sync
                 && !receiver_synced_feeder.load(std::sync::atomic::Ordering::Relaxed)
+                && started.elapsed() >= Duration::from_millis(320)
                 && (last_emit.elapsed() >= Duration::from_millis(160) || sent_bytes >= total_bytes)
             {
                 let elapsed = started.elapsed().as_secs_f64().max(0.05);

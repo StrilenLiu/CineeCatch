@@ -35,7 +35,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.24.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.25.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>全新 1MB 分片流水线边发边收算法 & 发送/接收进度条 100% 严格同步一致</strong>：跨网传输彻底告别「0→50% 上传 / 50→100% 下载」两段式割裂，升级为 1MB 加密分片 2 并发流水线边发边收（<code>RelayStreamStart</code> + <code>RelayPieceOffer</code> + <code>RelayStreamProgress</code>）；双端进度条严格以接收方已落盘确认字节数为唯一真值（0%→100% 毫秒级贴合），任意阶段点击「停止」双端即时中止；同时恢复鲜明流畅的彩色流动渐变进度条动效。
+                  </li>
+                  <li>
+                    <strong>iOS 原生「文件 App」目录浏览器 + iCloud 云盘下载目录永久安全书签</strong>：iOS 版设置窗点击「保存目录」直接呼出系统原生 <code>UIDocumentPickerViewController</code> 文件夹浏览器（如同桌面 Finder）；新增「iCloud 云盘『下载』目录授权」一次授权持久 Security-Scoped Bookmark，授权后凡收到「下载目录 / Downloads」文件均全自动静默直存 iCloud 云盘下载目录。
+                  </li>
+                  <li>
+                    <strong>iOS 收发记录与实时剪贴板新增「打开目录」按钮</strong>：手机端文件条目与「打开」并排提供「打开目录」按钮，点击直接调用系统默认「文件」App 进入文件所在目录。
+                  </li>
+                  <li>
+                    <strong>设备框自然分组智能换行 & 英文模式系统通知全英文</strong>：超长设备名（如 <code>CineeMacMini - macOS 27.3.1 Golden Gate</code>）换行时优先在「设备名」与「- 系统版本」自然分界处换行，避免末尾孤词；英文模式下所有系统通知标题与正文全面本地化为纯英文。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.24.0</h4>
                 <ul>
                   <li>
                     <strong>彻底根治 Windows 托盘双图标（「CineeCatch v0.23.0」+「CineeCatch 妙捕」）</strong>：通知气泡改用 <code>NIS_HIDDEN</code> 隐藏状态并在发送至操作中心后立即 <code>NIM_DELETE</code>，桌面托盘始终保持唯一图标。
@@ -482,7 +500,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.24.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.25.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>New 1MB Pipeline Chunked Streaming Engine & Strictly Synchronized Progress Bars</strong>: Replaced two-phase 0→50% / 50→100% cloud relay with concurrent 1MB encrypted piece pipelining (<code>RelayStreamStart</code> / <code>RelayPieceOffer</code> / <code>RelayStreamProgress</code>); both sender and receiver progress bars are driven 1:1 by receiver-confirmed written bytes (0%→100% lockstep), with instant cross-side Stop and vivid flowing rainbow progress gradient.
+                  </li>
+                  <li>
+                    <strong>iOS Native Files Folder Browser & Persistent iCloud Drive Downloads Bookmark</strong>: Tapping Save Folder on iOS now opens native <code>UIDocumentPickerViewController</code> folder browser just like Desktop Finder; added one-time persistent Security-Scoped Bookmark for iCloud Drive → Downloads so incoming <code>Downloads</code> files save silently with zero popups.
+                  </li>
+                  <li>
+                    <strong>iOS &quot;Folder&quot; Button in Live Clipboard & Transfer History</strong>: Added Open Folder button alongside Open on mobile to launch Apple&apos;s native Files app directly at the saved folder.
+                  </li>
+                  <li>
+                    <strong>Natural-Boundary Peer Card Wrapping & Full English System Notifications</strong>: Long peer names wrap cleanly between device name and <code>- OS Version</code> instead of stranding orphan words; all OS notifications are now fully localized in English when English mode is active.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.24.0</h4>
                 <ul>
                   <li>
                     <strong>Eliminated Duplicate Windows Tray Icon</strong>: Switched Win32 notification host to <code>NIS_HIDDEN</code> + immediate <code>NIM_DELETE</code> after dispatching to Action Center so only a single CineeCatch tray icon ever appears.

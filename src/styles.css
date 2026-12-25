@@ -4417,20 +4417,49 @@ select.mini-select:focus {
 }
 
 .peer-grid.peer-grid-uniform .peer-item .peer-title {
-  flex-wrap: nowrap !important;
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: baseline !important;
+  column-gap: 5px !important;
+  row-gap: 1px !important;
 }
 
-.peer-grid.peer-grid-uniform .peer-item .peer-title strong {
+.peer-grid.peer-grid-uniform .peer-item .peer-name-part,
+.peer-grid.peer-grid-uniform .peer-item .peer-os-part {
   white-space: nowrap !important;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
-@media (max-width: 520px) {
-  .peer-grid.peer-grid-uniform .peer-item .peer-title strong {
+@media (max-width: 440px) {
+  .peer-grid.peer-grid-uniform .peer-item .peer-os-part {
     white-space: normal !important;
     word-break: break-word;
   }
+}
+
+/* Item #9 (v0.25.0): Vivid unmistakable continuous flowing colorful gradient on ALL progress bars */
+@keyframes progFlowStreamV25 {
+  from {
+    background-position: 0px 0px;
+  }
+  to {
+    background-position: 160px 0px;
+  }
+}
+
+.prog-fill,
+.prog-fill-flowing,
+.prog-fill-batch {
+  background: repeating-linear-gradient(
+    90deg,
+    #38bdf8 0px,
+    #4f8cff 40px,
+    #8b5cf6 80px,
+    #ec4899 120px,
+    #38bdf8 160px
+  ) !important;
+  background-size: 160px 100% !important;
+  animation: progFlowStreamV25 1.15s linear infinite !important;
 }
 
 /* Item #13: Eliminate 1px transparent-border gradient wrap artifact on blue primary buttons */

@@ -882,6 +882,28 @@ export async function iosBeginBackgroundKeepalive(): Promise<void> {
   }
 }
 
+export async function iosPickFolderWithBookmark(
+  purpose: "save_dir" | "icloud_downloads"
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string>("ios_pick_folder_with_bookmark", { purpose });
+  } catch (err) {
+    const msg = String(err);
+    if (msg.includes("CANCELLED")) return null;
+    throw err;
+  }
+}
+
+export async function iosGetIcloudDownloadsBookmark(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string | null>("ios_get_icloud_downloads_bookmark");
+  } catch {
+    return null;
+  }
+}
+
 export async function cloudPingPresence(): Promise<void> {
   if (!isTauriRuntime()) return;
   try {

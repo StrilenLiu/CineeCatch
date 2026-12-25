@@ -206,18 +206,24 @@ function formatPrettyOsLabel(rawOs: string): string {
   return s;
 }
 
-function formatPeerDisplayName(deviceName: string, os: string): string {
+function splitPeerDisplayName(
+  deviceName: string,
+  os: string
+): { namePart: string; osPart: string } {
   let clean = (deviceName || "").trim();
   clean = clean
     .replace(/\s*\((windows|macos|ios|android|linux)\)\s*$/i, "")
     .replace(/\s*-\s*(windows|macos|ios|android|linux)\s*$/i, "")
     .trim();
   const prettyOs = formatPrettyOsLabel(os);
-  if (!prettyOs) return clean || "Device";
-  if (clean.toLowerCase().endsWith(`- ${prettyOs.toLowerCase()}`)) {
-    return clean;
-  }
-  return `${clean} - ${prettyOs}`;
+  const namePart = clean || "Device";
+  if (!prettyOs) return { namePart, osPart: "" };
+  return { namePart, osPart: `- ${prettyOs}` };
+}
+
+function formatPeerDisplayName(deviceName: string, os: string): string {
+  const { namePart, osPart } = splitPeerDisplayName(deviceName, os);
+  return osPart ? `${namePart} ${osPart}` : namePart;
 }
 
 function loadTargetDirTags(): string[] {
@@ -1674,7 +1680,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               const waitingForPeer = isSelected && !peerCheckedMe;
               const osLc = mp.os.toLowerCase();
               const isMobile = osLc.includes("android") || osLc.includes("ios");
-              const displayTitle = formatPeerDisplayName(mp.device_name, mp.os);
+              const { namePart, osPart } = splitPeerDisplayName(mp.device_name, mp.os);
               const dropId = mp.lanPeer?.device_id || mp.cloudPeer?.device_id || mp.key;
               const dropKind = mp.lanPeer ? "lan" : "cloud";
               const isDropTarget =
@@ -1736,7 +1742,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   </div>
                   <div className="peer-meta">
                     <div className="peer-title">
-                      <strong>{displayTitle}</strong>
+                      <strong className="peer-name-part">{namePart}</strong>
+                      {osPart && <strong className="peer-os-part">{osPart}</strong>}
                       {mp.lanPeer?.pin_required && (
                         <Lock size={12} className="warn-icon" />
                       )}
@@ -2295,22 +2302,20 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       >
                         <ExternalLink size={13} /> {t.sync.openFile}
                       </button>
-                      {!platform.is_mobile && (
-                        <button
-                          className="btn btn-sm btn-outline btn-pill"
-                          onClick={(e) => {
-                            if (liveClip.file_paths.length > 1) {
-                              openBatchMenuAt(e, "folder", liveClip.file_paths);
-                            } else {
-                              openFileFolder(liveClip.file_paths[0]).catch(
-                                (err) => onToast(String(err), "error")
-                              );
-                            }
-                          }}
-                        >
-                          <FolderOpen size={13} /> {t.sync.openFolder}
-                        </button>
-                      )}
+                      <button
+                        className="btn btn-sm btn-outline btn-pill"
+                        onClick={(e) => {
+                          if (liveClip.file_paths.length > 1) {
+                            openBatchMenuAt(e, "folder", liveClip.file_paths);
+                          } else {
+                            openFileFolder(liveClip.file_paths[0]).catch(
+                              (err) => onToast(String(err), "error")
+                            );
+                          }
+                        }}
+                      >
+                        <FolderOpen size={13} /> {t.sync.openFolder}
+                      </button>
                     </div>
                   )}
                 </div>
@@ -2807,22 +2812,20 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                           >
                             <ExternalLink size={13} /> {t.sync.openFile}
                           </button>
-                          {!platform.is_mobile && (
-                            <button
-                              className="btn btn-sm btn-outline btn-pill"
-                              onClick={(e) => {
-                                if (isMulti) {
-                                  openBatchMenuAt(e, "folder", allPaths);
-                                } else {
-                                  openFileFolder(allPaths[0]).catch((err) =>
-                                    onToast(String(err), "error")
-                                  );
-                                }
-                              }}
-                            >
-                              <FolderOpen size={14} /> {t.sync.openFolder}
-                            </button>
-                          )}
+                          <button
+                            className="btn btn-sm btn-outline btn-pill"
+                            onClick={(e) => {
+                              if (isMulti) {
+                                openBatchMenuAt(e, "folder", allPaths);
+                              } else {
+                                openFileFolder(allPaths[0]).catch((err) =>
+                                  onToast(String(err), "error")
+                                );
+                              }
+                            }}
+                          >
+                            <FolderOpen size={14} /> {t.sync.openFolder}
+                          </button>
                           {item.direction === "outgoing" && (
                             <button
                               className="btn btn-sm btn-outline btn-pill"

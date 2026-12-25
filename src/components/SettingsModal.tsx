@@ -55,6 +55,8 @@ import {
   exportAppLogsText,
   getAppLogs,
   getOcrCapabilities,
+  iosGetIcloudDownloadsBookmark,
+  iosPickFolderWithBookmark,
   listMobileSaveDirs,
   listMonitors,
   ocrTestAiConnection,
@@ -146,6 +148,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     Array<{ name: string; path: string }>
   >([]);
   const [newSubdirName, setNewSubdirName] = useState("");
+  const [iosIcloudDownloadsPath, setIosIcloudDownloadsPath] = useState<string | null>(null);
 
   // Diagnostic Logs Viewer modal (Item #4)
   const [showLogsModal, setShowLogsModal] = useState(false);
@@ -246,6 +249,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (platform.supports_screen_capture) {
       listMonitors()
         .then((ms) => setMonitors(ms))
+        .catch(() => {});
+    }
+    if (platform.os === "ios") {
+      iosGetIcloudDownloadsBookmark()
+        .then((p) => setIosIcloudDownloadsPath(p))
         .catch(() => {});
     }
     // Live subscribe to cloud://status so "连接节点中..." immediately updates to "已连接 · 实时检测中"! (Item #17)
@@ -401,6 +409,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (d) setSaveDir(d);
       return;
     }
+    // On iOS, open native Files / iCloud Drive folder browser (just like Desktop Finder!) with persistent Security-Scoped Bookmark (Item #4)
+    if (platform.os === "ios") {
+      try {
+        const picked = await iosPickFolderWithBookmark("save_dir");
+        if (picked) {
+          setSaveDir(picked);
+          onToast(
+            form.language === "zh"
+              ? `已选择目录并授权访问（点击「保存并生效」后生效）`
+              : `Folder selected & authorized (tap Save to apply)`,
+            "success"
+          );
+        }
+        return;
+      } catch (err) {
+        onToast(String(err), "error");
+      }
+    }
     try {
       const dirs = await listMobileSaveDirs();
       setMobileDirs(dirs);
@@ -408,6 +434,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setShowMobileDirPicker(true);
     } catch {
       setShowMobileDirPicker(true);
+    }
+  };
+
+  const handleBindIosIcloudDownloads = async () => {
+    try {
+      const picked = await iosPickFolderWithBookmark("icloud_downloads");
+      if (picked) {
+        setIosIcloudDownloadsPath(picked);
+        onToast(
+          form.language === "zh"
+            ? "已永久授权 iCloud 云盘下载目录，后续收到「下载目录」文件将自动静默直存！"
+            : "Authorized iCloud Downloads folder — future Downloads transfers will save silently!",
+          "success"
+        );
+      }
+    } catch (err) {
+      onToast(String(err), "error");
     }
   };
 
@@ -478,7 +521,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.24.0)
+            (v0.25.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -1048,6 +1091,54 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </span>
               )}
             </label>
+
+            {/* iOS One-Time Security-Scoped Bookmark for Silent iCloud Drive -> Downloads writes (Items #2 & #6) */}
+            {platform.os === "ios" && (
+              <div
+                style={{
+                  marginTop: 10,
+                  padding: "8px 10px",
+                  borderRadius: 9,
+                  background: "var(--bg-sunken)",
+                  border: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ flex: 1, minWidth: 160 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                    {form.language === "zh"
+                      ? "iCloud 云盘「下载」目录授权"
+                      : "iCloud Drive Downloads Access"}
+                  </div>
+                  <div className="field-hint-mini" style={{ marginTop: 2 }}>
+                    {iosIcloudDownloadsPath
+                      ? form.language === "zh"
+                        ? `已授权：${iosIcloudDownloadsPath}`
+                        : `Authorized: ${iosIcloudDownloadsPath}`
+                      : form.language === "zh"
+                      ? "点击右侧按钮选择一次「iCloud 云盘 → 下载」，后续收到「下载目录」文件将全自动静默存入"
+                      : "Pick iCloud Drive → Downloads once for automatic silent saving"}
+                  </div>
+                </div>
+                <button
+                  className="btn btn-sm btn-primary btn-pill"
+                  onClick={handleBindIosIcloudDownloads}
+                >
+                  <FolderOpen size={13} />{" "}
+                  {iosIcloudDownloadsPath
+                    ? form.language === "zh"
+                      ? "重新选择"
+                      : "Change"
+                    : form.language === "zh"
+                    ? "绑定 iCloud 下载"
+                    : "Bind iCloud Downloads"}
+                </button>
+              </div>
+            )}
 
             <div className="toggle-stack" style={{ marginTop: 10 }}>
               <label className="checkbox-pill">
