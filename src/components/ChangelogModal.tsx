@@ -35,7 +35,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.26.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.27.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底重写跨网连接底层，根治连接不稳定与掉线死锁</strong>：将 <code>rumqttc</code> 事件循环改造为 100% 非阻塞异步调度（所有订阅、发布与磁盘落盘全部脱离事件循环线程，彻底消除信道自死锁）；保活心跳精准调整为 20s 保持路由器/移动 NAT 映射常活，并支持同集群 <code>MQTTS (8883) ↔ WSS (8084)</code> 连续 3 次失败自动故障切换，连接稳如磐石。
+                  </li>
+                  <li>
+                    <strong>彻底移除旧版 0→50% / 50→100% 两段式中转，升级极速自适应 1MB 分片流水线</strong>：修复原流水线主循环 <code>up_err_rx</code> 关闭后 100% CPU 空转死循环的致命缺陷；新增 4 节点 <strong>EWMA 实时测速 + 故障/限流 60 秒自动惩罚</strong>调度引擎（5s 极速建连、22s 单片超时、12 连接持久复用池），自动锁定本网络最快健康节点并彻底绕开慢/卡顿节点；支持 3 并发上传 + 4 并发下载边发边收，丢包/单片出错自动零重传补发或换节点自愈，传送速度大幅跃升。
+                  </li>
+                  <li>
+                    <strong>发送端与接收端进度条 100% 严格同步一致（0%→100%）</strong>：完全取消任何先传后收的两段式估算，双端进度条（字节数、百分比与实时速率）严格由接收端已落盘确认的单一真值毫秒级同步驱动（≤2MB 文件自动按 512KB 起步流水线、&gt;2MB 按 1MB 流水线），完成回执支持双发冗余与断点状态缓存，确保双端严丝合缝走完 0%→100%。
+                  </li>
+                  <li>
+                    <strong>全新实时在线监控好友式设备列表（在线彩色自动点亮 / 离线灰色显示）</strong>：持久化记住同密码通道内的已知设备（<code>known_room_peers.json</code>），6s 周期实时心跳 + 3s 状态看门狗（24s 未响应自动变灰、退出软件立即发送离线通知）；同口令通道内任意设备上线瞬间自动彩色点亮并排至前列，离线自动转为灰色「离线」卡片（保留勾选记忆、右键可移除旧设备），刷新按钮回归手动强行重连刷新。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.26.0</h4>
                 <ul>
                   <li>
                     <strong>彻底修复设备频繁掉线 & 强化「刷新」一键重连节点</strong>：MQTT 保活时间由 15s 提升至 45s、跨网设备离线宽限由 35s 延长至 95s、局域网设备宽限由 25s 延长至 70s，彻底告别高负载传输或短暂波动时的误掉线；快传区「刷新」按钮升级为完整重连节点（<code>cloud_reconnect_room</code>），带「刷新中...」动效与在线节点数回执。
@@ -518,7 +536,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.26.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.27.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Rebuilt Rock-Solid Non-Blocking MQTT Engine with Same-Cluster Failover</strong>: Eliminated all <code>rumqttc</code> eventloop publish/subscribe self-deadlocks by moving every outbound publish, subscribe, and disk I/O off the poll loop; tuned keepalive to 20s to keep NAT mappings warm and added automatic 3-strike same-cluster <code>MQTTS:8883 ↔ WSS:8084</code> failover.
+                  </li>
+                  <li>
+                    <strong>Removed Legacy 0→50% / 50→100% Relay &amp; Upgraded Adaptive High-Speed 1MB Pipeline</strong>: Fixed the 100% CPU spin-loop in the pipeline coordinator; added EWMA real-time latency scoring + 60s failure/429 host penalty (5s connect / 22s piece timeout, 12-conn keep-alive pool) so slow or blocked hosts never stall transfers; runs 3-worker upload + 4-worker download send-while-receive streaming with zero-reupload QoS-0 re-offer and single-piece self-healing.
+                  </li>
+                  <li>
+                    <strong>Strict 1:1 Sender &amp; Receiver Progress Synchronization (0%→100%)</strong>: Both sender and receiver progress bars (bytes, percentage, and speed) are driven solely by receiver-confirmed bytes in real time (512KB pieces for ≤2MB files, 1MB pieces for larger files), with redundant completion ACK caching so both sides glide smoothly in lockstep from 0% to 100%.
+                  </li>
+                  <li>
+                    <strong>Real-Time Online (Color) / Offline (Gray) Friend-List Peer Roster</strong>: Persistently tracks known devices per passphrase room (<code>known_room_peers.json</code>) with 6s live heartbeats, 3s offline watchdog (24s threshold), and instant <code>Leave</code> broadcast on exit; online peers auto-appear and light up in vibrant color at the top while offline peers dim to gray &quot;Offline&quot; cards (preserving check preferences; right-click to remove).
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.26.0</h4>
                 <ul>
                   <li>
                     <strong>Fixed Frequent Peer Disconnects & Full Reconnect Refresh Button</strong>: Increased MQTT keepalive (15s→45s), Cloud peer liveness (35s→95s), and LAN peer liveness (25s→70s) to stop spurious disconnects; upgraded AirSync Refresh button to full room reconnect with spinning Refreshing state and online peer count feedback.

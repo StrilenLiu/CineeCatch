@@ -47,6 +47,7 @@ import {
   cancelActiveTransfer,
   cloudGetStatus,
   cloudReconnectRoom,
+  cloudRemoveKnownPeer,
   cloudSendClipboard,
   cloudSendFile,
   copyFilesToClipboard,
@@ -368,6 +369,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const [refreshing, setRefreshing] = useState(false);
   const [iosIcloudBound, setIosIcloudBound] = useState<string | null>(null);
   const [progCtxMenu, setProgCtxMenu] = useState<{ x: number; y: number } | null>(null);
+  const [peerCtxMenu, setPeerCtxMenu] = useState<{
+    x: number;
+    y: number;
+    deviceId: string;
+    deviceName: string;
+  } | null>(null);
   const [pickMenuOpen, setPickMenuOpen] = useState(false);
   const relPathMapRef = useRef<Map<string, string>>(new Map());
   const peerGridRef = useRef<HTMLDivElement | null>(null);
@@ -608,7 +615,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       }
     }
     for (const cp of cloudStatus.peers) {
-      if (!selectedCloudIds.includes(cp.device_id)) {
+      if (cp.online !== false && !selectedCloudIds.includes(cp.device_id)) {
         blocked.add(cp.device_id);
         blocked.add(`${cp.device_name.trim().toLowerCase()}::${cp.os.trim().toLowerCase()}`);
       }
@@ -643,11 +650,20 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     try {
       await cloudReconnectRoom();
       await refreshStatus();
-      const onlineNow = peersRef.current.length + cloudStatusRef.current.peers.length;
+      const onlineKeys = new Set<string>();
+      for (const p of peersRef.current) {
+        onlineKeys.add(p.device_name.trim().toLowerCase());
+      }
+      for (const cp of cloudStatusRef.current.peers) {
+        if (cp.online !== false) {
+          onlineKeys.add(cp.device_name.trim().toLowerCase());
+        }
+      }
+      const onlineNow = onlineKeys.size;
       onToast(
         lang === "zh"
-          ? `刷新完成（当前发现 ${onlineNow} 个在线节点）`
-          : `Refreshed (${onlineNow} online node(s) found)`,
+          ? `刷新完成（当前在线 ${onlineNow} 台设备）`
+          : `Refreshed (${onlineNow} online device(s))`,
         "success"
       );
     } catch (err) {
@@ -708,42 +724,42 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
     subscribeTauriEvent<TransferProgressPayload>("p2p://progress", (prog) => {
       if (prog.status === "cancelled" || prog.status === "error") {
+        if (prog.status === "cancelled") {
+          resumeFloorByFileRef.current.delete(prog.transfer_id);
+        }
         if (prog.direction === "incoming" && prog.status === "error") {
           setIncomingInterrupted({
             fileName: prog.file_name,
             percent: Math.max(
               prog.percent,
-              resumeFloorByFileRef.current.get(prog.file_name) || 0
+              resumeFloorByFileRef.current.get(prog.transfer_id) || 0
             ),
           });
         }
         setTimeout(() => setActiveProgress(null), 900);
       } else if (prog.status === "completed" || prog.percent >= 100) {
-        resumeFloorByFileRef.current.delete(prog.file_name);
+        resumeFloorByFileRef.current.delete(prog.transfer_id);
         setIncomingInterrupted(null);
         setActiveProgress(prog);
         setTimeout(() => setActiveProgress(null), 900);
       } else {
         setIncomingInterrupted(null);
         setActiveProgress((prev) => {
-          // Strict monotonic guard per file_name so retries & breakpoint resumes NEVER jump back to 0%!
-          const prevFloor = resumeFloorByFileRef.current.get(prog.file_name) || 0;
+          // Strict monotonic guard keyed by transfer_id so brand-new transfers always start strictly at 0.0%
+          // in 1:1 lockstep while breakpoint resumes on the same transfer_id never jump backward!
+          const prevFloor = resumeFloorByFileRef.current.get(prog.transfer_id) || 0;
           const samePrev =
-            prev &&
-            (prev.transfer_id === prog.transfer_id ||
-              prev.file_name === prog.file_name)
-              ? prev.percent
-              : 0;
+            prev && prev.transfer_id === prog.transfer_id ? prev.percent : 0;
           const nextPct =
             prog.status === "transferring"
               ? Math.max(prog.percent, prevFloor, samePrev)
               : prog.percent;
-          resumeFloorByFileRef.current.set(prog.file_name, nextPct);
+          resumeFloorByFileRef.current.set(prog.transfer_id, nextPct);
           return {
             ...prog,
             percent: nextPct,
             transferred_bytes:
-              prev && prev.file_name === prog.file_name
+              prev && prev.transfer_id === prog.transfer_id
                 ? Math.max(prev.transferred_bytes, prog.transferred_bytes)
                 : prog.transferred_bytes,
           };
@@ -879,6 +895,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               (x) => x.device_id === peerId
             );
             if (cp) {
+              if (cp.online === false) {
+                onToast(
+                  lang === "zh"
+                    ? `「${cp.device_name}」当前离线，待上线后再传送`
+                    : `${cp.device_name} is currently offline`,
+                  "info"
+                );
+                return;
+              }
               await executeSendFilePaths(expanded, {
                 kind: "cloud",
                 deviceId: cp.device_id,
@@ -955,12 +980,13 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   }, [incomingSharedFiles]);
 
   useEffect(() => {
-    if (!histCtxMenu && !batchMenu && !liveClipCtxMenu && !progCtxMenu) return;
+    if (!histCtxMenu && !batchMenu && !liveClipCtxMenu && !progCtxMenu && !peerCtxMenu) return;
     const close = () => {
       setHistCtxMenu(null);
       setBatchMenu(null);
       setLiveClipCtxMenu(null);
       setProgCtxMenu(null);
+      setPeerCtxMenu(null);
     };
     // NEVER close floating menus when scrolling INSIDE the menu itself! (Item #4)
     const closeOnScroll = (e: Event) => {
@@ -975,7 +1001,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       window.removeEventListener("click", close);
       window.removeEventListener("scroll", closeOnScroll, true);
     };
-  }, [histCtxMenu, batchMenu, liveClipCtxMenu, progCtxMenu]);
+  }, [histCtxMenu, batchMenu, liveClipCtxMenu, progCtxMenu, peerCtxMenu]);
 
   const openHistMenuAt = (clientX: number, clientY: number, id: string) => {
     const x = Math.min(clientX, window.innerWidth - 176);
@@ -1126,7 +1152,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       .filter((p) => selectedLanIds.includes(p.device_id) && p.peer_checked_me !== false)
       .map((p) => p.device_id);
     const mutualCloud = cloudStatus.peers
-      .filter((cp) => selectedCloudIds.includes(cp.device_id) && cp.peer_checked_me !== false)
+      .filter(
+        (cp) =>
+          cp.online !== false &&
+          selectedCloudIds.includes(cp.device_id) &&
+          cp.peer_checked_me !== false
+      )
       .map((cp) => cp.device_id);
     if (mutualLan.length === 0 && mutualCloud.length === 0) {
       onToast(
@@ -1175,7 +1206,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       );
       const cloudTargets = cloudStatus.peers.filter(
         (cp) =>
-          selectedCloudIds.includes(cp.device_id) && cp.peer_checked_me !== false
+          cp.online !== false &&
+          selectedCloudIds.includes(cp.device_id) &&
+          cp.peer_checked_me !== false
       );
 
       let sentCount = 0;
@@ -1237,7 +1270,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       );
       const cloudTargets = cloudStatus.peers.filter(
         (cp) =>
-          selectedCloudIds.includes(cp.device_id) && cp.peer_checked_me !== false
+          cp.online !== false &&
+          selectedCloudIds.includes(cp.device_id) &&
+          cp.peer_checked_me !== false
       );
 
       let sentCount = 0;
@@ -1315,13 +1350,17 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       ? directTarget.kind === "cloud"
         ? currentCloud.peers.filter(
             (cp) =>
+              cp.online !== false &&
               cp.device_id === directTarget.deviceId &&
               selCloud.includes(cp.device_id) &&
               cp.peer_checked_me !== false
           )
         : []
       : currentCloud.peers.filter(
-          (cp) => selCloud.includes(cp.device_id) && cp.peer_checked_me !== false
+          (cp) =>
+            cp.online !== false &&
+            selCloud.includes(cp.device_id) &&
+            cp.peer_checked_me !== false
         );
 
     if (lanTargets.length === 0 && cloudTargets.length === 0) {
@@ -1580,7 +1619,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   };
 
   // Strictly deduplicate physical devices across LAN + Cloud by device_id & device_name
-  // (Prevents Raspberry Pi appearing twice as "Debian GNU/Linux 13" and "Linux"! Item #14)
+  // Real-time friend-list logic: Online peers first (vibrant color), Offline peers after (dimmed grayscale)!
   const mergedPeers = useMemo(() => {
     const map = new Map<
       string,
@@ -1588,12 +1627,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         key: string;
         device_name: string;
         os: string;
+        online: boolean;
         lanPeer?: PeerDevice;
         cloudPeer?: {
           device_id: string;
           device_name: string;
           os: string;
           peer_checked_me?: boolean;
+          online?: boolean;
         };
       }
     >();
@@ -1611,17 +1652,20 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       const existing = map.get(key);
       if (existing) {
         existing.lanPeer = p;
+        existing.online = true;
         existing.os = pickRicherOs(existing.os, p.os);
       } else {
         map.set(key, {
           key,
           device_name: p.device_name,
           os: p.os,
+          online: true,
           lanPeer: p,
         });
       }
     }
     for (const cp of cloudStatus.peers) {
+      const cpOnline = cp.online !== false;
       const key = cp.device_name.trim().toLowerCase();
       const existing =
         map.get(key) ||
@@ -1632,22 +1676,26 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         );
       if (existing) {
         existing.cloudPeer = cp;
+        existing.online = existing.online || cpOnline;
         existing.os = pickRicherOs(existing.os, cp.os);
       } else {
         map.set(key, {
           key,
           device_name: cp.device_name,
           os: cp.os,
+          online: cpOnline,
           cloudPeer: cp,
         });
       }
     }
-    return Array.from(map.values()).sort((a, b) =>
-      a.device_name.localeCompare(b.device_name)
-    );
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.device_name.localeCompare(b.device_name);
+    });
   }, [peers, cloudStatus.peers]);
 
-  const totalOnlineCount = mergedPeers.length;
+  const totalPeerCount = mergedPeers.length;
+  const onlinePeerCount = mergedPeers.filter((m) => m.online).length;
 
   // Measure longest peer card width so ALL device cards share strictly equal width & height,
   // then decide 3 -> 2 -> 1 columns per row based on container width! (Item #4)
@@ -1725,7 +1773,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         <div className="card-header-bar" style={{ marginBottom: 6 }}>
           <h3 title={t.sync.peersSyncHint}>
             <Wifi size={16} className="accent-icon" /> {t.sync.peersTitle} (
-            {totalOnlineCount})
+            {totalPeerCount > onlinePeerCount
+              ? lang === "zh"
+                ? `${onlinePeerCount} 在线 / ${totalPeerCount}`
+                : `${onlinePeerCount} online / ${totalPeerCount}`
+              : onlinePeerCount}
+            )
           </h3>
           <button
             className="btn btn-sm btn-outline btn-pill btn-header-refresh"
@@ -1746,7 +1799,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </button>
         </div>
 
-        {totalOnlineCount === 0 ? (
+        {totalPeerCount === 0 ? (
           <div className="empty-peers-inline" title={t.sync.noPeersHint}>
             <strong>{t.sync.noPeersTitle}</strong>
             <button
@@ -1769,34 +1822,43 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             }
           >
             {mergedPeers.map((mp) => {
+              const isOnline = mp.online;
               const lanSel = mp.lanPeer
                 ? selectedLanIds.includes(mp.lanPeer.device_id)
                 : false;
               const cloudSel = mp.cloudPeer
                 ? selectedCloudIds.includes(mp.cloudPeer.device_id)
                 : false;
-              const isSelected = lanSel || cloudSel;
+              const isSelected = isOnline && (lanSel || cloudSel);
               const peerCheckedMe =
-                (mp.lanPeer ? mp.lanPeer.peer_checked_me !== false : false) ||
-                (mp.cloudPeer ? mp.cloudPeer.peer_checked_me !== false : false);
-              const isMutualActive = isSelected && peerCheckedMe;
-              const peerWantsMe = !isSelected && peerCheckedMe;
-              const waitingForPeer = isSelected && !peerCheckedMe;
+                isOnline &&
+                ((mp.lanPeer ? mp.lanPeer.peer_checked_me !== false : false) ||
+                  (mp.cloudPeer ? mp.cloudPeer.peer_checked_me !== false : false));
+              const isMutualActive = isOnline && isSelected && peerCheckedMe;
+              const peerWantsMe = isOnline && !isSelected && peerCheckedMe;
+              const waitingForPeer = isOnline && isSelected && !peerCheckedMe;
               const osLc = mp.os.toLowerCase();
               const isMobile = osLc.includes("android") || osLc.includes("ios");
               const { namePart, osPart } = splitPeerDisplayName(mp.device_name, mp.os);
               const dropId = mp.lanPeer?.device_id || mp.cloudPeer?.device_id || mp.key;
               const dropKind = mp.lanPeer ? "lan" : "cloud";
               const isDropTarget =
-                dropHover?.kind === "peer" && dropHover.peerId === dropId;
-              const channelTip =
-                mp.lanPeer && mp.cloudPeer
-                  ? `${t.sync.lanTag} (${mp.lanPeer.ip}:${mp.lanPeer.http_port}) + ${t.sync.cloudTag} AES-256`
-                  : mp.lanPeer
-                  ? `${t.sync.lanTag} · ${mp.lanPeer.ip}:${mp.lanPeer.http_port}`
-                  : `${t.sync.cloudTag} · AES-256`;
+                isOnline &&
+                dropHover?.kind === "peer" &&
+                dropHover.peerId === dropId;
+              const channelTip = !isOnline
+                ? lang === "zh"
+                  ? "离线 · 设备上线后将自动点亮彩色显示（右键可移除）"
+                  : "Offline — will automatically light up in color when online (right-click to remove)"
+                : mp.lanPeer && mp.cloudPeer
+                ? `${t.sync.lanTag} (${mp.lanPeer.ip}:${mp.lanPeer.http_port}) + ${t.sync.cloudTag} AES-256`
+                : mp.lanPeer
+                ? `${t.sync.lanTag} · ${mp.lanPeer.ip}:${mp.lanPeer.http_port}`
+                : `${t.sync.cloudTag} · AES-256`;
 
-              const statusClass = isMutualActive
+              const statusClass = !isOnline
+                ? "peer-offline"
+                : isMutualActive
                 ? "selected mutual-flowing"
                 : peerWantsMe
                 ? "unchecked peer-invited"
@@ -1809,33 +1871,57 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   key={mp.key}
                   data-drop-peer-id={dropId}
                   data-drop-peer-kind={dropKind}
-                  title={`${channelTip} · ${mp.os.toUpperCase()} · ${
-                    isMutualActive
-                      ? lang === "zh"
-                        ? "双方已互相勾选，可实时互传"
-                        : "Mutually checked & active"
-                      : peerWantsMe
-                      ? lang === "zh"
-                        ? "对方已勾选您，点击勾选即可同意互传"
-                        : "Peer checked you — click to accept & sync"
-                      : waitingForPeer
-                      ? lang === "zh"
-                        ? "您已勾选对方，等待对方勾选后即可互传"
-                        : "Waiting for peer to check you back"
-                      : t.sync.peersSyncHint
-                  }`}
+                  title={
+                    !isOnline
+                      ? channelTip
+                      : `${channelTip} · ${mp.os.toUpperCase()} · ${
+                          isMutualActive
+                            ? lang === "zh"
+                              ? "双方已互相勾选，可实时互传"
+                              : "Mutually checked & active"
+                            : peerWantsMe
+                            ? lang === "zh"
+                              ? "对方已勾选您，点击勾选即可同意互传"
+                              : "Peer checked you — click to accept & sync"
+                            : waitingForPeer
+                            ? lang === "zh"
+                              ? "您已勾选对方，等待对方勾选后即可互传"
+                              : "Waiting for peer to check you back"
+                            : t.sync.peersSyncHint
+                        }`
+                  }
                   className={`peer-item ${
                     mp.cloudPeer && !mp.lanPeer ? "cloud-peer" : ""
                   } compact-peer ${statusClass} ${
                     isDropTarget ? "drop-active" : ""
                   }`}
-                  onClick={() =>
+                  onClick={() => {
+                    if (!isOnline) {
+                      onToast(
+                        lang === "zh"
+                          ? `「${mp.device_name}」当前离线，待对方上线后将自动点亮`
+                          : `${mp.device_name} is offline — will light up automatically when online`,
+                        "info"
+                      );
+                      return;
+                    }
                     toggleMergedPeer(
                       mp.lanPeer?.device_id,
                       mp.cloudPeer?.device_id,
                       isSelected
-                    )
-                  }
+                    );
+                  }}
+                  onContextMenu={(e) => {
+                    if (isOnline || !mp.cloudPeer) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setPeerCtxMenu({
+                      x: Math.max(8, Math.min(e.clientX, window.innerWidth - 180)),
+                      y: Math.max(8, Math.min(e.clientY, window.innerHeight - 80)),
+                      deviceId: mp.cloudPeer.device_id,
+                      deviceName: mp.device_name,
+                    });
+                  }}
                 >
                   <div
                     className={`peer-icon ${
@@ -1848,11 +1934,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     <div className="peer-title">
                       <strong className="peer-name-part">{namePart}</strong>
                       {osPart && <strong className="peer-os-part">{osPart}</strong>}
-                      {mp.lanPeer?.pin_required && (
+                      {mp.lanPeer?.pin_required && isOnline && (
                         <Lock size={12} className="warn-icon" />
                       )}
                     </div>
-                    {isDropTarget ? (
+                    {!isOnline ? (
+                      <span className="peer-consent-badge offline">
+                        {lang === "zh" ? "离线" : "Offline"}
+                      </span>
+                    ) : isDropTarget ? (
                       <span>{t.sync.dropPeerHint}</span>
                     ) : peerWantsMe ? (
                       <span className="peer-consent-badge invite">
@@ -1864,7 +1954,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       </span>
                     ) : null}
                   </div>
-                  <input type="checkbox" checked={isSelected} readOnly />
+                  <input
+                    type="checkbox"
+                    checked={isSelected}
+                    disabled={!isOnline}
+                    readOnly
+                  />
                 </div>
               );
             })}
@@ -3485,6 +3580,34 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             }}
           >
             <RefreshCw size={14} /> {lang === "zh" ? "刷新重连" : "Refresh & Reconnect"}
+          </button>
+        </div>
+      )}
+
+      {/* Offline Peer Right-Click Context Menu */}
+      {peerCtxMenu && (
+        <div
+          className="floating-context-menu"
+          style={{ left: peerCtxMenu.x, top: peerCtxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="ctx-menu-item danger"
+            onClick={async () => {
+              const target = peerCtxMenu;
+              setPeerCtxMenu(null);
+              const nextStatus = await cloudRemoveKnownPeer(target.deviceId);
+              if (nextStatus) setCloudStatus(nextStatus);
+              onToast(
+                lang === "zh"
+                  ? `已移除离线设备「${target.deviceName}」`
+                  : `Removed offline device "${target.deviceName}"`,
+                "info"
+              );
+            }}
+          >
+            <Trash2 size={14} />{" "}
+            {lang === "zh" ? "移除离线设备" : "Remove Offline Device"}
           </button>
         </div>
       )}

@@ -913,6 +913,19 @@ export async function cloudPingPresence(): Promise<void> {
   }
 }
 
+export async function cloudRemoveKnownPeer(
+  deviceId: string
+): Promise<CloudRoomStatus | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<CloudRoomStatus>("cloud_remove_known_peer", {
+      deviceId,
+    });
+  } catch {
+    return null;
+  }
+}
+
 export async function cloudReconnectRoom(): Promise<CloudRoomStatus | null> {
   if (!isTauriRuntime()) return null;
   try {

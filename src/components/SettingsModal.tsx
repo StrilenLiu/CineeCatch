@@ -521,7 +521,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.26.0)
+            (v0.27.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -544,7 +544,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <strong style={{ fontSize: 13 }}>{t.sync.roomTitle}</strong>
                 {cloudStatus.connected ? (
                   <span className="status-pill online">
-                    ● {t.sync.connectedBadge} {cloudStatus.peers.length}
+                    ● {t.sync.connectedBadge}{" "}
+                    {cloudStatus.peers.filter((p) => p.online !== false).length}
                   </span>
                 ) : cloudStatus.connecting ? (
                   <span className="status-pill wait">

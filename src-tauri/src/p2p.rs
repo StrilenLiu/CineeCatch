@@ -737,8 +737,8 @@ impl P2pState {
     pub fn list_peers(&self) -> Vec<PeerDevice> {
         let now = Instant::now();
         let mut peers = self.peers.write();
-        // Generous 70s LAN peer liveness window so busy transfers / brief Wi-Fi dips never drop peers! (Item #8)
-        peers.retain(|_, p| p.manual || now.duration_since(p.last_seen) < Duration::from_secs(70));
+        // 25s LAN peer liveness window (8 missed 3s UDP beacons) -> fast real-time offline detection!
+        peers.retain(|_, p| p.manual || now.duration_since(p.last_seen) < Duration::from_secs(25));
 
         // Strictly deduplicate same-name+OS devices, keeping only the freshest entry;
         // ALWAYS keep peers visible with `peer_checked_me` flag so mutual consent is never deadlocked!
@@ -2765,6 +2765,21 @@ async fn start_discovery_service(state: Arc<P2pState>) {
         }
     });
 
+    // Real-time LAN offline watchdog: emits `p2p://peers-updated` the instant a LAN peer times out!
+    let wd_state = state.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(4));
+        let mut last_count = 0usize;
+        loop {
+            interval.tick().await;
+            let now_list = wd_state.list_peers();
+            if now_list.len() != last_count {
+                last_count = now_list.len();
+                let _ = wd_state.app_handle.emit("p2p://peers-updated", now_list);
+            }
+        }
+    });
+
     let mut buf = vec![0u8; 4096];
     loop {
         if let Ok((len, remote)) = sock.recv_from(&mut buf).await {
@@ -2862,7 +2877,7 @@ async fn start_clipboard_auto_sync(
                 cloud_status
                     .peers
                     .into_iter()
-                    .filter(|cp| selected_ids.contains(&cp.device_id) && cp.peer_checked_me)
+                    .filter(|cp| cp.online && selected_ids.contains(&cp.device_id) && cp.peer_checked_me)
                     .map(|cp| cp.device_id)
                     .collect()
             } else {
@@ -2968,7 +2983,7 @@ pub async fn p2p_sync_clipboard_once(
         cloud_status
             .peers
             .into_iter()
-            .filter(|cp| selected_ids.contains(&cp.device_id) && cp.peer_checked_me)
+            .filter(|cp| cp.online && selected_ids.contains(&cp.device_id) && cp.peer_checked_me)
             .map(|cp| cp.device_id)
             .collect()
     } else {

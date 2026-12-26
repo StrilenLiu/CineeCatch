@@ -3602,6 +3602,47 @@ select.mini-select:focus {
   color: var(--text-muted);
 }
 
+.peer-consent-badge.offline {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-muted);
+}
+
+/* v0.27.0 Real-Time Friend-List Roster: Online = Vibrant Color, Offline = Dimmed Grayscale */
+.peer-item {
+  transition: filter 0.25s ease, opacity 0.25s ease, border-color 0.25s ease, background 0.25s ease;
+}
+
+.peer-item.peer-offline {
+  filter: grayscale(1) !important;
+  opacity: 0.56 !important;
+  background: var(--bg-sunken) !important;
+  border: 1px dashed var(--border-subtle) !important;
+  color: var(--text-muted) !important;
+  box-shadow: none !important;
+  cursor: default !important;
+}
+
+.peer-item.peer-offline .peer-title strong {
+  color: var(--text-muted) !important;
+  font-weight: 500 !important;
+}
+
+.peer-item.peer-offline .peer-icon {
+  background: var(--bg-elevated) !important;
+  color: var(--text-muted) !important;
+  opacity: 0.7;
+}
+
+.peer-item.peer-offline input[type="checkbox"] {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.peer-item.peer-offline:hover {
+  opacity: 0.72 !important;
+  border-color: var(--border-strong) !important;
+}
+
 /* ===== v0.16.0 Precision Polish ===== */
 
 /* Item #16: Exact 1px crisp bright blue-purple flowing border (never rounds to 2px on HiDPI!) */

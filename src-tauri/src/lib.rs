@@ -412,6 +412,7 @@ pub fn run() {
             p2p::start_native_file_drag,
             cloud_room::cloud_get_status,
             cloud_room::cloud_ping_presence,
+            cloud_room::cloud_remove_known_peer,
             cloud_room::cloud_reconnect_room,
             cloud_room::cloud_join_room,
             cloud_room::cloud_leave_room,
@@ -428,6 +429,11 @@ pub fn run() {
         .expect("error while building CineeCatch application");
 
     app.run(move |app_handle, event| {
+        if let tauri::RunEvent::Exit = &event {
+            if let Some(cs) = app_handle.try_state::<Arc<CloudRoomState>>() {
+                cs.send_leave_sync();
+            }
+        }
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         if let tauri::RunEvent::Opened { urls } = event {
             let mut staged_paths = Vec::new();
@@ -649,6 +655,9 @@ fn setup_desktop_features(
                         show_main();
                     }
                     "quit" => {
+                        if let Some(cs) = app_handle.try_state::<Arc<CloudRoomState>>() {
+                            cs.send_leave_sync();
+                        }
                         app_handle.exit(0);
                     }
                     _ => {}

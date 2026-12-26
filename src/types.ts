@@ -53,6 +53,7 @@ export interface CloudPeer {
   os: string;
   last_seen_secs: number;
   peer_checked_me?: boolean;
+  online?: boolean;
 }
 
 export interface CloudRoomStatus {
