@@ -16,6 +16,7 @@ import {
   History,
   Images,
   Laptop,
+  Loader2,
   Lock,
   Palette,
   Pause,
@@ -45,6 +46,7 @@ import type {
 import {
   cancelActiveTransfer,
   cloudGetStatus,
+  cloudReconnectRoom,
   cloudSendClipboard,
   cloudSendFile,
   copyFilesToClipboard,
@@ -53,6 +55,8 @@ import {
   copyTextToClipboard,
   expandPathsRecursive,
   expandPathsWithRel,
+  iosGetIcloudDownloadsBookmark,
+  iosPickFolderWithBookmark,
   isTauriRuntime,
   openFileFolder,
   openMultipleFiles,
@@ -133,6 +137,41 @@ function formatSpeed(bps?: number): string {
 
 function baseName(p: string): string {
   return p.split(/[\\/]/).pop() || p;
+}
+
+/** Extract ONLY top-level selected files/folders from a batch of paths (never listing leaf subfiles/subfolders! Item #3) */
+function extractTopLevelFolderItems(
+  paths: string[]
+): Array<{ label: string; openPath: string }> {
+  if (paths.length === 0) return [];
+  if (paths.length === 1) {
+    return [{ label: baseName(paths[0]), openPath: paths[0] }];
+  }
+  const splitParts = paths.map((p) => p.replace(/\\/g, "/").split("/"));
+  const parentParts = splitParts.map((arr) => arr.slice(0, -1));
+  let commonLen = parentParts[0].length;
+  for (let i = 1; i < parentParts.length; i++) {
+    let k = 0;
+    while (k < commonLen && k < parentParts[i].length && parentParts[i][k] === parentParts[0][k]) {
+      k++;
+    }
+    commonLen = k;
+  }
+  // Check if all files are nested inside ONE single top-level folder (i.e. all share same folder under commonLen)
+  const seen = new Map<string, { label: string; openPath: string }>();
+  const sep = paths[0].includes("\\") ? "\\" : "/";
+  for (let i = 0; i < paths.length; i++) {
+    const parts = splitParts[i];
+    const topSeg = parts[commonLen] || baseName(paths[i]);
+    if (!seen.has(topSeg)) {
+      const isFolder = parts.length > commonLen + 1;
+      const openPath = isFolder
+        ? parts.slice(0, commonLen + 1).join(sep)
+        : paths[i];
+      seen.set(topSeg, { label: topSeg, openPath });
+    }
+  }
+  return Array.from(seen.values());
 }
 
 function hitTestDropElement(
@@ -326,6 +365,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const t = getText(lang);
 
   const [peers, setPeers] = useState<PeerDevice[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
+  const [iosIcloudBound, setIosIcloudBound] = useState<string | null>(null);
+  const [progCtxMenu, setProgCtxMenu] = useState<{ x: number; y: number } | null>(null);
   const [pickMenuOpen, setPickMenuOpen] = useState(false);
   const relPathMapRef = useRef<Map<string, string>>(new Map());
   const peerGridRef = useRef<HTMLDivElement | null>(null);
@@ -474,11 +516,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   useEffect(() => {
     if (!dirTagCtxMenu) return;
     const close = () => setDirTagCtxMenu(null);
+    const closeOnScroll = (e: Event) => {
+      if ((e.target as HTMLElement | null)?.closest?.(".floating-context-menu")) return;
+      setDirTagCtxMenu(null);
+    };
     window.addEventListener("click", close);
-    window.addEventListener("scroll", close, true);
+    window.addEventListener("scroll", closeOnScroll, true);
     return () => {
       window.removeEventListener("click", close);
-      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("scroll", closeOnScroll, true);
     };
   }, [dirTagCtxMenu]);
 
@@ -590,6 +636,34 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       // ignore
     }
   };
+
+  const handleFullRefreshReconnect = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await cloudReconnectRoom();
+      await refreshStatus();
+      const onlineNow = peersRef.current.length + cloudStatusRef.current.peers.length;
+      onToast(
+        lang === "zh"
+          ? `刷新完成（当前发现 ${onlineNow} 个在线节点）`
+          : `Refreshed (${onlineNow} online node(s) found)`,
+        "success"
+      );
+    } catch (err) {
+      onToast(String(err), "error");
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (platform.os === "ios") {
+      iosGetIcloudDownloadsBookmark()
+        .then((p) => setIosIcloudBound(p))
+        .catch(() => {});
+    }
+  }, [platform.os]);
 
   useEffect(() => {
     refreshStatus().then(() => {});
@@ -814,7 +888,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             }
           }
 
-          // Zone 3: Dropped onto Send Photos/Files button or anywhere else -> send to checked peers!
+          // Zone 3: Dropped onto "选择文件 文件夹" button -> stage into cache (same as clicking to select! Item #12)
+          if (zone === "send-files") {
+            stageFilesIntoCache(expanded);
+            onToast(
+              lang === "zh"
+                ? `已载入 ${expanded.length} 个文件至待推送区，点击「推送文件」发送`
+                : `Staged ${expanded.length} file(s) — click Push Files to send`,
+              "success"
+            );
+            return;
+          }
+
+          // Anywhere else -> send to checked peers
           await executeSendFilePaths(expanded);
         }
       })
@@ -869,19 +955,27 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   }, [incomingSharedFiles]);
 
   useEffect(() => {
-    if (!histCtxMenu && !batchMenu && !liveClipCtxMenu) return;
+    if (!histCtxMenu && !batchMenu && !liveClipCtxMenu && !progCtxMenu) return;
     const close = () => {
       setHistCtxMenu(null);
       setBatchMenu(null);
       setLiveClipCtxMenu(null);
+      setProgCtxMenu(null);
+    };
+    // NEVER close floating menus when scrolling INSIDE the menu itself! (Item #4)
+    const closeOnScroll = (e: Event) => {
+      if ((e.target as HTMLElement | null)?.closest?.(".floating-context-menu")) {
+        return;
+      }
+      close();
     };
     window.addEventListener("click", close);
-    window.addEventListener("scroll", close, true);
+    window.addEventListener("scroll", closeOnScroll, true);
     return () => {
       window.removeEventListener("click", close);
-      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("scroll", closeOnScroll, true);
     };
-  }, [histCtxMenu, batchMenu, liveClipCtxMenu]);
+  }, [histCtxMenu, batchMenu, liveClipCtxMenu, progCtxMenu]);
 
   const openHistMenuAt = (clientX: number, clientY: number, id: string) => {
     const x = Math.min(clientX, window.innerWidth - 176);
@@ -1636,9 +1730,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           <button
             className="btn btn-sm btn-outline btn-pill btn-header-refresh"
             title={t.sync.refreshBtn}
-            onClick={refreshStatus}
+            disabled={refreshing}
+            onClick={handleFullRefreshReconnect}
           >
-            <RefreshCw size={13} /> {t.sync.refreshBtn}
+            {refreshing ? (
+              <>
+                <Loader2 size={13} className="spin" />{" "}
+                {lang === "zh" ? "刷新中..." : "Refreshing..."}
+              </>
+            ) : (
+              <>
+                <RefreshCw size={13} /> {t.sync.refreshBtn}
+              </>
+            )}
           </button>
         </div>
 
@@ -1820,6 +1924,42 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           >
             {lang === "zh" ? "下载目录" : "Downloads"}
           </button>
+          {platform.os === "ios" && (
+            <button
+              className="dir-tag-chip"
+              title={
+                iosIcloudBound
+                  ? `iCloud: ${iosIcloudBound}`
+                  : lang === "zh"
+                  ? "授权一次「iCloud 云盘 → 下载」目录，后续收到下载目录文件将全自动直存"
+                  : "Authorize iCloud Drive → Downloads once for silent auto-save"
+              }
+              onClick={async () => {
+                try {
+                  const p = await iosPickFolderWithBookmark("icloud_downloads");
+                  if (p) {
+                    setIosIcloudBound(p);
+                    onToast(
+                      lang === "zh"
+                        ? "已绑定 iCloud 云盘下载目录，后续收到文件将自动直存！"
+                        : "Bound iCloud Drive Downloads folder!",
+                      "success"
+                    );
+                  }
+                } catch (err) {
+                  onToast(String(err), "error");
+                }
+              }}
+            >
+              {iosIcloudBound
+                ? lang === "zh"
+                  ? "iCloud 下载已授权 ✓"
+                  : "iCloud Downloads ✓"
+                : lang === "zh"
+                ? "授权 iCloud 下载目录"
+                : "Bind iCloud Downloads"}
+            </button>
+          )}
           {targetDirTags.map((dir) => (
             <div
               key={dir}
@@ -1904,12 +2044,23 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         )}
       </section>
 
-      {/* Live File Streaming Progress Bar with Flowing Border, Centered Pill Controls & Dual Bars (Items #7, #9) */}
+      {/* Live File Streaming Progress Bar with Flowing Border, Right-Click Control Menu & Dual Bars (Items #1, #11) */}
       {activeProgress && (
         <div
           className={`glass-card transfer-progress-banner flowing-active-border ${
             activeProgress.status === "stalled" ? "stalled" : ""
           }`}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setHistCtxMenu(null);
+            setBatchMenu(null);
+            setLiveClipCtxMenu(null);
+            setProgCtxMenu({
+              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 186)),
+              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 220)),
+            });
+          }}
         >
           <div className="prog-info">
             <span className="prog-filename">
@@ -2397,9 +2548,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 <FileUp size={16} />
                 <span>
                   {dropHover?.kind === "send-files"
-                    ? t.sync.dropSendHint
+                    ? lang === "zh"
+                      ? "松开即可载入待推送区"
+                      : "Release to stage files"
                     : lang === "zh"
-                    ? "选择文件 / 文件夹"
+                    ? "选择文件 文件夹"
                     : "Select Files / Folders"}
                 </span>
               </button>
@@ -2815,10 +2968,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                           <button
                             className="btn btn-sm btn-outline btn-pill"
                             onClick={(e) => {
-                              if (isMulti) {
-                                openBatchMenuAt(e, "folder", allPaths);
-                              } else {
-                                openFileFolder(allPaths[0]).catch((err) =>
+                              const topFolders = extractTopLevelFolderItems(allPaths);
+                              if (topFolders.length > 1) {
+                                openBatchMenuAt(
+                                  e,
+                                  "folder",
+                                  topFolders.map((it) => it.openPath)
+                                );
+                              } else if (topFolders.length === 1) {
+                                openFileFolder(topFolders[0].openPath).catch((err) =>
                                   onToast(String(err), "error")
                                 );
                               }
@@ -3193,18 +3351,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       className="ctx-menu-item"
                       onClick={() => {
                         setHistCtxMenu(null);
-                        if (platform.is_mobile) {
-                          onToast(
-                            lang === "zh"
-                              ? `文件已保存在系统「文件 App → CineeCatch」：${baseName(recPaths[0])}`
-                              : `Saved in Files App → CineeCatch: ${baseName(recPaths[0])}`,
-                            "info"
+                        if (recPaths.length === 1) {
+                          openReceivedFile(recPaths[0]).catch((e) =>
+                            onToast(String(e), "error")
                           );
-                          return;
+                        } else {
+                          openMultipleFiles(recPaths).catch((e) =>
+                            onToast(String(e), "error")
+                          );
                         }
-                        openMultipleFiles(recPaths).catch((e) =>
-                          onToast(String(e), "error")
-                        );
                       }}
                     >
                       <ExternalLink size={14} /> {t.sync.openFile}
@@ -3213,19 +3368,16 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       className="ctx-menu-item"
                       onClick={() => {
                         setHistCtxMenu(null);
-                        if (platform.is_mobile) {
-                          copyTextToClipboard(recPaths[0]).catch(() => {});
-                          onToast(
-                            lang === "zh"
-                              ? "请在 iOS「文件 App → 我的 iPhone → CineeCatch」查看（路径已复制）"
-                              : "Open iOS Files App → On My iPhone → CineeCatch (path copied)",
-                            "info"
+                        const topFolders = extractTopLevelFolderItems(recPaths);
+                        if (topFolders.length === 1) {
+                          openFileFolder(topFolders[0].openPath).catch((e) =>
+                            onToast(String(e), "error")
                           );
-                          return;
+                        } else if (topFolders.length > 1) {
+                          openMultipleFolders(
+                            topFolders.map((it) => it.openPath)
+                          ).catch((e) => onToast(String(e), "error"));
                         }
-                        openMultipleFolders(recPaths).catch((e) =>
-                          onToast(String(e), "error")
-                        );
                       }}
                     >
                       <FolderOpen size={14} /> {t.sync.openFolder}
@@ -3260,7 +3412,84 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         );
       })()}
 
-      {/* Batch Multi-File Open / Open Folder Popup Menu (Item #8) */}
+      {/* Transfer Progress Bar Right-Click Context Menu (Item #11) */}
+      {progCtxMenu && activeProgress && (
+        <div
+          className="floating-context-menu"
+          style={{ left: progCtxMenu.x, top: progCtxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {activeProgress.direction === "outgoing" && (
+            activeProgress.status === "paused" ? (
+              <button
+                className="ctx-menu-item"
+                onClick={() => {
+                  setProgCtxMenu(null);
+                  handleResumeCurrentTransfer();
+                }}
+              >
+                <Play size={14} /> {t.sync.resumeBtn}
+              </button>
+            ) : (
+              <button
+                className="ctx-menu-item"
+                onClick={() => {
+                  setProgCtxMenu(null);
+                  handlePauseCurrentTransfer();
+                }}
+              >
+                <Pause size={14} /> {t.sync.pauseBtn}
+              </button>
+            )
+          )}
+          {activeProgress.direction === "outgoing" && lastFileBatch && (
+            <>
+              <button
+                className="ctx-menu-item"
+                onClick={() => {
+                  setProgCtxMenu(null);
+                  handleRetryStalledTransfer();
+                }}
+              >
+                <RotateCcw size={14} /> {t.sync.retryBtn}
+              </button>
+              <button
+                className="ctx-menu-item"
+                onClick={() => {
+                  setProgCtxMenu(null);
+                  executeSendFilePaths(
+                    lastFileBatch.filePaths,
+                    lastFileBatch.directTarget
+                  );
+                }}
+              >
+                <Send size={14} /> {t.sync.resendBtn}
+              </button>
+            </>
+          )}
+          <button
+            className="ctx-menu-item danger"
+            onClick={() => {
+              setProgCtxMenu(null);
+              handleStopCurrentTransfer();
+            }}
+          >
+            <Square size={14} /> {t.sync.stopBtn}
+          </button>
+          <div className="ctx-menu-divider" />
+          <button
+            className="ctx-menu-item"
+            onClick={() => {
+              setProgCtxMenu(null);
+              handleFullRefreshReconnect();
+            }}
+          >
+            <RefreshCw size={14} /> {lang === "zh" ? "刷新重连" : "Refresh & Reconnect"}
+          </button>
+        </div>
+      )}
+
+      {/* Batch Multi-File Open / Open Folder Popup Menu (Item #3 & #4) */}
       {batchMenu && (
         <div
           className="floating-context-menu batch-files-menu"

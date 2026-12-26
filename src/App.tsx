@@ -128,7 +128,7 @@ export const App: React.FC = () => {
   // Keep OS window title strictly "CineeCatch v0.24.0" & expose data-lang for CSS layout centering (Item #15)
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.25.0";
+      document.title = "CineeCatch v0.26.0";
       document.documentElement.dataset.lang = lang;
     }
   }, [isCaptureOverlay, lang]);
@@ -201,13 +201,19 @@ export const App: React.FC = () => {
       });
     };
     const closeMenu = () => setGlobalCtxMenu(null);
+    const closeOnScroll = (e: Event) => {
+      if ((e.target as HTMLElement | null)?.closest?.(".floating-context-menu")) {
+        return;
+      }
+      setGlobalCtxMenu(null);
+    };
     window.addEventListener("contextmenu", onContextMenu);
     window.addEventListener("click", closeMenu);
-    window.addEventListener("scroll", closeMenu, true);
+    window.addEventListener("scroll", closeOnScroll, true);
     return () => {
       window.removeEventListener("contextmenu", onContextMenu);
       window.removeEventListener("click", closeMenu);
-      window.removeEventListener("scroll", closeMenu, true);
+      window.removeEventListener("scroll", closeOnScroll, true);
     };
   }, [isCaptureOverlay]);
 

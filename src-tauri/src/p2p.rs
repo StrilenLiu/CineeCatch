@@ -737,7 +737,8 @@ impl P2pState {
     pub fn list_peers(&self) -> Vec<PeerDevice> {
         let now = Instant::now();
         let mut peers = self.peers.write();
-        peers.retain(|_, p| p.manual || now.duration_since(p.last_seen) < Duration::from_secs(25));
+        // Generous 70s LAN peer liveness window so busy transfers / brief Wi-Fi dips never drop peers! (Item #8)
+        peers.retain(|_, p| p.manual || now.duration_since(p.last_seen) < Duration::from_secs(70));
 
         // Strictly deduplicate same-name+OS devices, keeping only the freshest entry;
         // ALWAYS keep peers visible with `peer_checked_me` flag so mutual consent is never deadlocked!
@@ -859,7 +860,7 @@ impl P2pState {
             }
         };
         let _ = self.app_handle.emit("p2p://transfer", &emitted);
-        // Enqueue non-blocking OS system notification if enabled in Settings (Item #3: full zh/en localization!)
+        // Enqueue non-blocking OS system notification if enabled in Settings (Item #2: 1 coalesced notification per batch!)
         let cfg_now = self.settings_state.get();
         if cfg_now.enable_system_notifications {
             let is_en = cfg_now.language.eq_ignore_ascii_case("en");
@@ -885,7 +886,39 @@ impl P2pState {
             } else {
                 format!("已发送至「{}」：{}", peer_name, emitted.summary)
             };
-            enqueue_system_notification(title.to_string(), body);
+
+            if let Some(ref bid) = emitted.batch_id {
+                // Coalesce multi-file / folder batches into ONE single notification after 1.6s quiet window (Item #2)
+                static BATCH_NOTIFY_SEQ: std::sync::OnceLock<
+                    parking_lot::Mutex<HashMap<String, (u64, String, String)>>,
+                > = std::sync::OnceLock::new();
+                let map = BATCH_NOTIFY_SEQ.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+                let key = format!("{}::{}", direction, bid);
+                let next_seq = {
+                    let mut g = map.lock();
+                    let seq = g.get(&key).map(|(s, _, _)| s + 1).unwrap_or(1);
+                    g.insert(key.clone(), (seq, title.to_string(), body));
+                    seq
+                };
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1600)).await;
+                    if let Some(m) = BATCH_NOTIFY_SEQ.get() {
+                        let maybe_fire = {
+                            let mut g = m.lock();
+                            if g.get(&key).map(|(s, _, _)| *s == next_seq).unwrap_or(false) {
+                                g.remove(&key).map(|(_, t, b)| (t, b))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((t, b)) = maybe_fire {
+                            enqueue_system_notification(t, b);
+                        }
+                    }
+                });
+            } else {
+                enqueue_system_notification(title.to_string(), body);
+            }
         }
     }
 
@@ -3344,7 +3377,9 @@ pub async fn send_file_to_peer_with_target(
     let progress_name = file_name.clone();
     let app_handle = p2p.app_handle.clone();
     let receiver_synced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let receiver_legacy_404 = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let receiver_synced_feeder = receiver_synced.clone();
+    let receiver_legacy_feeder = receiver_legacy_404.clone();
 
     let (chunk_tx, chunk_rx) =
         tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
@@ -3393,10 +3428,11 @@ pub async fn send_file_to_peer_with_target(
                 return;
             }
             sent_bytes += slice.len() as u64;
-            // Only emit local fallback progress if receiver hasn't answered our 1:1 progress poller after 320ms (legacy peer compat)
+            // Only emit local fallback progress if receiver explicitly returned 404 (ancient pre-v0.23 peer)!
+            // On all v0.23+ peers, ONLY receiver's actual written bytes drive BOTH progress bars 1:1! (Item #9)
             if !is_auto_sync
+                && receiver_legacy_feeder.load(std::sync::atomic::Ordering::Relaxed)
                 && !receiver_synced_feeder.load(std::sync::atomic::Ordering::Relaxed)
-                && started.elapsed() >= Duration::from_millis(320)
                 && (last_emit.elapsed() >= Duration::from_millis(160) || sent_bytes >= total_bytes)
             {
                 let elapsed = started.elapsed().as_secs_f64().max(0.05);
@@ -3424,7 +3460,7 @@ pub async fn send_file_to_peer_with_target(
         }
     });
 
-    // Strict 1:1 Receiver-Driven Progress Poller (Item #4): polls receiver's actual written bytes every 130ms!
+    // Strict 1:1 Receiver-Driven Progress Poller (Item #9): polls receiver's actual written bytes every 80ms!
     let (poll_stop_tx, mut poll_stop_rx) = watch::channel(false);
     if !is_auto_sync {
         let poll_url = format!("http://{}:{}/api/v1/transfer-progress/{}", ip, port, transfer_id);
@@ -3432,20 +3468,27 @@ pub async fn send_file_to_peer_with_target(
         let poll_tid = transfer_id.clone();
         let poll_fname = file_name.clone();
         let poll_synced = receiver_synced.clone();
+        let poll_legacy = receiver_legacy_404.clone();
         tauri::async_runtime::spawn(async move {
             let Ok(poll_client) = reqwest::Client::builder()
                 .no_proxy()
-                .timeout(Duration::from_millis(800))
+                .timeout(Duration::from_millis(600))
                 .build()
             else {
                 return;
             };
+            let mut not_found_count = 0u32;
             loop {
                 tokio::select! {
                     _ = poll_stop_rx.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(130)) => {
+                    _ = tokio::time::sleep(Duration::from_millis(80)) => {
                         if let Ok(r) = poll_client.get(&poll_url).send().await {
-                            if r.status().is_success() {
+                            if r.status() == reqwest::StatusCode::NOT_FOUND {
+                                not_found_count += 1;
+                                if not_found_count >= 5 {
+                                    poll_legacy.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            } else if r.status().is_success() {
                                 if let Ok(v) = r.json::<serde_json::Value>().await {
                                     let written = v.get("written").and_then(|x| x.as_u64()).unwrap_or(0);
                                     let tot = v.get("total").and_then(|x| x.as_u64()).unwrap_or(total_bytes).max(1);
@@ -5044,8 +5087,12 @@ fn open_ios_files_app_folder(
     use objc2::{class, msg_send};
     use std::ffi::CString;
 
-    // `shareddocuments://<path>` launches Apple's native Files App directly at the folder! (Item #6)
-    let encoded_segments: Vec<String> = dir_path
+    // Normalize `/private/var/...` -> `/var/...` so Apple's Files App opens the EXACT subfolder
+    // (including iCloud Drive -> Downloads!) instead of bouncing to the root iCloud Drive view! (Item #6)
+    let normalized = dir_path
+        .strip_prefix("/private")
+        .unwrap_or(dir_path);
+    let encoded_segments: Vec<String> = normalized
         .split('/')
         .map(|seg| urlencoding::encode(seg).into_owned())
         .collect();

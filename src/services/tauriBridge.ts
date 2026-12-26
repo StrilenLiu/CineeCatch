@@ -913,6 +913,15 @@ export async function cloudPingPresence(): Promise<void> {
   }
 }
 
+export async function cloudReconnectRoom(): Promise<CloudRoomStatus | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<CloudRoomStatus>("cloud_reconnect_room");
+  } catch {
+    return null;
+  }
+}
+
 export async function subscribeTauriEvent<T>(
   eventName: string,
   handler: (payload: T) => void

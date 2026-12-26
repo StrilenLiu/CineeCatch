@@ -412,6 +412,7 @@ pub fn run() {
             p2p::start_native_file_drag,
             cloud_room::cloud_get_status,
             cloud_room::cloud_ping_presence,
+            cloud_room::cloud_reconnect_room,
             cloud_room::cloud_join_room,
             cloud_room::cloud_leave_room,
             cloud_room::cloud_send_clipboard,

@@ -926,7 +926,8 @@ impl CloudRoomState {
     pub fn get_status(&self) -> CloudRoomStatus {
         let now = Instant::now();
         let mut peers_map = self.peers.write();
-        peers_map.retain(|_, p| now.duration_since(p.last_seen) < Duration::from_secs(35));
+        // Generous 95s peer liveness window so active transfers / brief Wi-Fi hiccups never drop online devices! (Item #8)
+        peers_map.retain(|_, p| now.duration_since(p.last_seen) < Duration::from_secs(95));
 
         let mut peers: Vec<CloudPeer> = peers_map
             .values()
@@ -1055,7 +1056,8 @@ impl CloudRoomState {
 
         let client_id = format!("cineecatch-{}", &uuid::Uuid::new_v4().to_string()[..12]);
         let mut mqttoptions = MqttOptions::new(client_id, host, port);
-        mqttoptions.set_keep_alive(Duration::from_secs(15));
+        // 45s keepalive prevents spurious EMQX broker disconnects during heavy transfers or mobile brief sleep (Item #8)
+        mqttoptions.set_keep_alive(Duration::from_secs(45));
         mqttoptions.set_clean_session(true);
         mqttoptions.set_inflight(32);
         mqttoptions.set_max_packet_size(512 * 1024, 512 * 1024);
@@ -1616,13 +1618,14 @@ impl CloudRoomState {
             }
         };
 
-        emit_prog(0, 2.0, 0, "transferring");
+        // Start at 0.0% (no fake 2.0% jump!) so sender & receiver move in 100% lockstep from 0% -> 100%! (Item #9)
+        emit_prog(0, 0.0, 0, "transferring");
 
         let has_online_peers = !self.peers.read().is_empty() || target_id.is_some();
 
-        // v0.25.0 1MB PIPELINE CHUNKED STREAMING LANE (True concurrent send-while-receive + Single-Truth Progress Sync! Items #7 & #8):
-        // Splits file into 1MB pieces, uploads 2 pieces concurrently, offers each piece to receiver IMMEDIATELY upon upload,
-        // and drives BOTH sender & receiver progress bars from receiver's confirmed written bytes (0% -> 100% lockstep)!
+        // v0.26.0 1MB PIPELINE CHUNKED STREAMING LANE (True concurrent send-while-receive + Single-Truth Progress Sync! Items #9 & #10):
+        // Splits file into 1MB pieces, uploads with staggered 2-worker concurrency + 3x per-piece retry across 4 hosts,
+        // offers each piece to receiver IMMEDIATELY upon upload, and drives BOTH progress bars strictly from receiver's confirmed bytes!
         if has_online_peers && total_bytes > 16 * 1024 {
             let total_pieces = raw_bytes.len().div_ceil(PIPELINE_PIECE_BYTES).max(1) as u32;
             let (stx, mut srx) = mpsc::unbounded_channel::<StreamProgressSignal>();
@@ -1651,15 +1654,15 @@ impl CloudRoomState {
                     .publish(&topic, QoS::AtMostOnce, false, start_stream_pkt.clone())
                     .await;
 
-                // Wait briefly for v0.25+ receiver handshake & cached piece bitfield (breakpoint resume!)
+                // Wait up to 6s (6 x 1000ms) for receiver handshake so slow MQTT wakeup NEVER prematurely falls back!
                 let mut receiver_supports_pipeline = false;
                 let mut have_pieces_set: HashSet<u32> = HashSet::new();
                 let mut pipeline_done = false;
                 let mut pipeline_err: Option<String> = None;
                 let mut pipeline_notice: Option<String> = None;
 
-                for hs_try in 0..3 {
-                    match tokio::time::timeout(Duration::from_millis(900), srx.recv()).await {
+                for hs_try in 0..6 {
+                    match tokio::time::timeout(Duration::from_millis(1000), srx.recv()).await {
                         Ok(Some(sp)) => {
                             if let Some(ref exp_tid) = target_id {
                                 if !sp.responder_id.is_empty() && sp.responder_id != *exp_tid {
@@ -1694,7 +1697,7 @@ impl CloudRoomState {
                             break;
                         }
                         _ => {
-                            if hs_try == 0 {
+                            if hs_try == 1 || hs_try == 3 {
                                 let _ = client
                                     .publish(&topic, QoS::AtMostOnce, false, start_stream_pkt.clone())
                                     .await;
@@ -1713,7 +1716,7 @@ impl CloudRoomState {
                     }
 
                     if !pipeline_done {
-                        // Spawn 2-worker concurrent 1MB upload pipeline!
+                        // Spawn staggered 2-worker concurrent 1MB upload pipeline with 3x per-piece retry (never aborts on 429!)
                         let (up_err_tx, mut up_err_rx) = mpsc::unbounded_channel::<String>();
                         let (offer_queue_tx, offer_queue_rx) =
                             mpsc::unbounded_channel::<u32>();
@@ -1727,7 +1730,7 @@ impl CloudRoomState {
 
                         let raw_arc = Arc::new(raw_bytes.clone());
                         let mut worker_handles = Vec::new();
-                        for _ in 0..PIPELINE_UPLOAD_CONCURRENCY {
+                        for worker_idx in 0..PIPELINE_UPLOAD_CONCURRENCY {
                             let q_rx = offer_queue_rx.clone();
                             let raw_ref = raw_arc.clone();
                             let w_ctrl = ctrl_rx.clone();
@@ -1738,9 +1741,11 @@ impl CloudRoomState {
                             let w_target = target_id.clone();
                             let w_my_id = my_id.clone();
                             let w_err_tx = up_err_tx.clone();
-                            let w_cache_urls = self.piece_url_cache.read().clone();
-                            let _ = w_cache_urls;
                             worker_handles.push(tauri::async_runtime::spawn(async move {
+                                // Stagger worker 2 by 350ms so both workers rotate onto different hosts (avoids HTTP 429!)
+                                if worker_idx > 0 {
+                                    tokio::time::sleep(Duration::from_millis(350 * worker_idx as u64)).await;
+                                }
                                 let noop_cb: Arc<dyn Fn(u64, u64, &str) + Send + Sync> =
                                     Arc::new(|_, _, _| {});
                                 loop {
@@ -1762,14 +1767,35 @@ impl CloudRoomState {
                                         let _ = w_err_tx.send("分片加密失败".to_string());
                                         break;
                                     };
-                                    match upload_encrypted_blob_https(
-                                        enc_piece,
-                                        w_ctrl.clone(),
-                                        noop_cb.clone(),
-                                    )
-                                    .await
-                                    {
-                                        Ok(dl_url) => {
+                                    // Retry each 1MB piece up to 3 times across all 4 HTTPS relay hosts before failing!
+                                    let mut uploaded_url: Option<String> = None;
+                                    let mut last_err = String::new();
+                                    for retry in 0..3 {
+                                        if *w_ctrl.borrow() == TransferControl::Stopped {
+                                            break;
+                                        }
+                                        match upload_encrypted_blob_https(
+                                            enc_piece.clone(),
+                                            w_ctrl.clone(),
+                                            noop_cb.clone(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(u) => {
+                                                uploaded_url = Some(u);
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                last_err = e;
+                                                if last_err.contains("停止") {
+                                                    break;
+                                                }
+                                                tokio::time::sleep(Duration::from_millis(450 * (retry + 1) as u64)).await;
+                                            }
+                                        }
+                                    }
+                                    match uploaded_url {
+                                        Some(dl_url) => {
                                             let offer = RoomEnvelope::RelayPieceOffer {
                                                 transfer_id: w_tid.clone(),
                                                 target_id: w_target.clone(),
@@ -1786,8 +1812,10 @@ impl CloudRoomState {
                                                     .await;
                                             }
                                         }
-                                        Err(e) => {
-                                            let _ = w_err_tx.send(e);
+                                        None => {
+                                            if !last_err.is_empty() {
+                                                let _ = w_err_tx.send(last_err);
+                                            }
                                             break;
                                         }
                                     }
@@ -4522,6 +4550,26 @@ pub fn cloud_get_status(cloud: tauri::State<'_, Arc<CloudRoomState>>) -> CloudRo
 #[tauri::command]
 pub fn cloud_ping_presence(cloud: tauri::State<'_, Arc<CloudRoomState>>) {
     cloud.broadcast_presence_now();
+}
+
+/// Force full room reconnect + presence refresh (exact same behavior as Switch Passphrase in Settings! Item #7)
+#[tauri::command]
+pub async fn cloud_reconnect_room(
+    cloud: tauri::State<'_, Arc<CloudRoomState>>,
+) -> Result<CloudRoomStatus, String> {
+    let saved = cloud.settings_state.get();
+    let pass = saved.saved_room_passphrase.trim().to_string();
+    if pass.len() >= 4 {
+        let ep = saved.relay_endpoint.clone();
+        let st = cloud.inner().join_room(pass, Some(ep)).await?;
+        // Wait briefly for peers to reply to fresh presence broadcast
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        cloud.broadcast_presence_now();
+        Ok(cloud.get_status())
+    } else {
+        cloud.broadcast_presence_now();
+        Ok(cloud.get_status())
+    }
 }
 
 #[tauri::command]

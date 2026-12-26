@@ -35,7 +35,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.25.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.26.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底修复设备频繁掉线 & 强化「刷新」一键重连节点</strong>：MQTT 保活时间由 15s 提升至 45s、跨网设备离线宽限由 35s 延长至 95s、局域网设备宽限由 25s 延长至 70s，彻底告别高负载传输或短暂波动时的误掉线；快传区「刷新」按钮升级为完整重连节点（<code>cloud_reconnect_room</code>），带「刷新中...」动效与在线节点数回执。
+                  </li>
+                  <li>
+                    <strong>强化 1MB 分片流水线稳定性 & 双端进度条 100% 严格同步一致</strong>：1MB 流水线握手等待放宽至 6 秒、双并发上传错峰 350ms 防限流且单片支持 3 次多节点重试，取消发送端 2% 预跳；局域网直连每 80ms 轮询接收方实际落盘字节，双端进度条严格由接收方已落盘字节驱动 0%→100% 严丝合缝；进度条流动渐变改为更舒缓柔和的宽幅蓝紫渐变，并新增进度条右键菜单（暂停/继续、重试、重传、停止、刷新重连）。
+                  </li>
+                  <li>
+                    <strong>批量/文件夹任务系统通知合并为单条 & 顶层目录精准打开</strong>：同批次多文件或整文件夹传送仅在静默合并后推送 1 条系统通知，不再刷屏；收发记录「打开目录」自动收敛至本次选中的顶层文件/文件夹（不再罗列全部子文件），单文件或单文件夹直接打开所在目录，多项目时展示「打开所有目录」与对应顶层项。
+                  </li>
+                  <li>
+                    <strong>修复浮动菜单滚动即消失 & iOS 长按菜单 / iCloud 下载目录直达</strong>：修复全局 <code>scroll</code> 捕获监听误关闭滚动菜单的问题；iOS 长按菜单中的「打开 / 打开目录」与按钮功能完全一致；修正 iOS <code>shareddocuments://</code> 剥离 <code>/private</code> 前缀直达具体子目录，并在快传区目标目录栏新增一键「授权 iCloud 下载目录」快捷标签；「选择文件 文件夹」按钮支持直接拖入文件/文件夹暂存。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.25.0</h4>
                 <ul>
                   <li>
                     <strong>全新 1MB 分片流水线边发边收算法 & 发送/接收进度条 100% 严格同步一致</strong>：跨网传输彻底告别「0→50% 上传 / 50→100% 下载」两段式割裂，升级为 1MB 加密分片 2 并发流水线边发边收（<code>RelayStreamStart</code> + <code>RelayPieceOffer</code> + <code>RelayStreamProgress</code>）；双端进度条严格以接收方已落盘确认字节数为唯一真值（0%→100% 毫秒级贴合），任意阶段点击「停止」双端即时中止；同时恢复鲜明流畅的彩色流动渐变进度条动效。
@@ -500,7 +518,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.25.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.26.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Fixed Frequent Peer Disconnects & Full Reconnect Refresh Button</strong>: Increased MQTT keepalive (15s→45s), Cloud peer liveness (35s→95s), and LAN peer liveness (25s→70s) to stop spurious disconnects; upgraded AirSync Refresh button to full room reconnect with spinning Refreshing state and online peer count feedback.
+                  </li>
+                  <li>
+                    <strong>Hardened 1MB Pipeline Streaming & Strict 1:1 Progress Sync</strong>: Extended pipeline handshake to 6s, staggered 2-worker uploads by 350ms with 3x per-piece multi-host retry, removed premature 2% jump, and tightened LAN progress polling to 80ms strictly driven by receiver written bytes; softened flowing progress bar to a calm wide blue-violet gradient and added right-click control menu (Pause/Resume, Retry, Resend, Stop, Refresh).
+                  </li>
+                  <li>
+                    <strong>Single Coalesced Notification per Batch & Top-Level Open Folder Menu</strong>: Multi-file/folder transfers now emit only ONE system notification per batch; Open Folder menu deduplicates to top-level selected items instead of listing every nested subfile.
+                  </li>
+                  <li>
+                    <strong>Fixed Scrollable Menus, iOS Long-Press Parity, iCloud Folder URL & Drag-to-Stage</strong>: Prevented scroll events inside floating menus from closing them; unified iOS long-press Open/Open Folder with action buttons; stripped <code>/private</code> prefix in iOS <code>shareddocuments://</code> URLs + added 1-tap iCloud Downloads bind chip; dragging onto Select Files / Folders stages items into the cache box.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.25.0</h4>
                 <ul>
                   <li>
                     <strong>New 1MB Pipeline Chunked Streaming Engine & Strictly Synchronized Progress Bars</strong>: Replaced two-phase 0→50% / 50→100% cloud relay with concurrent 1MB encrypted piece pipelining (<code>RelayStreamStart</code> / <code>RelayPieceOffer</code> / <code>RelayStreamProgress</code>); both sender and receiver progress bars are driven 1:1 by receiver-confirmed written bytes (0%→100% lockstep), with instant cross-side Stop and vivid flowing rainbow progress gradient.

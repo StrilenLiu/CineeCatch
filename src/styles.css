@@ -4437,13 +4437,13 @@ select.mini-select:focus {
   }
 }
 
-/* Item #9 (v0.25.0): Vivid unmistakable continuous flowing colorful gradient on ALL progress bars */
+/* Item #1 (v0.26.0): Smooth, calm wide blue-indigo-violet flowing gradient on ALL progress bars (not too short/busy!) */
 @keyframes progFlowStreamV25 {
   from {
     background-position: 0px 0px;
   }
   to {
-    background-position: 160px 0px;
+    background-position: 360px 0px;
   }
 }
 
@@ -4453,13 +4453,13 @@ select.mini-select:focus {
   background: repeating-linear-gradient(
     90deg,
     #38bdf8 0px,
-    #4f8cff 40px,
-    #8b5cf6 80px,
-    #ec4899 120px,
-    #38bdf8 160px
+    #4f8cff 90px,
+    #6366f1 180px,
+    #8b5cf6 270px,
+    #38bdf8 360px
   ) !important;
-  background-size: 160px 100% !important;
-  animation: progFlowStreamV25 1.15s linear infinite !important;
+  background-size: 360px 100% !important;
+  animation: progFlowStreamV25 2.4s linear infinite !important;
 }
 
 /* Item #13: Eliminate 1px transparent-border gradient wrap artifact on blue primary buttons */
