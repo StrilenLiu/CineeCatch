@@ -35,7 +35,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.27.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.28.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底根治「发送方瞬时 100% 落记录、接收方卡 1%」的同步缺陷</strong>：每次发送生成全新随机 <code>transfer_id</code>（彻底消除重发/重试同一文件误命中旧完成缓存的问题），移除 MQTT 回退中跳过 ACK 的分支；发送方强制校验接收方返回匹配的 <code>transfer_id + responder_id + confirmed_bytes == total_bytes + final_sha256</code> 落盘完成信号，未收到接收方真实落盘确认前绝不跳 100%、绝不写入收发记录！
+                  </li>
+                  <li>
+                    <strong>新增「双向局域网满速直连（正向推送 + 反向局域网拉取）」</strong>：除发送端主动直连外，新增 <code>/api/v1/lan-pull/:id</code> 一次性令牌反向拉取通道——当 Windows 防火墙拦截入站连接导致 Mac/iOS 无法直推 Win10 时，接收端自动出站反向直连发送端满速拉取（30–100 MB/s），并实时回传落盘进度 0%→100% 严格同步！
+                  </li>
+                  <li>
+                    <strong>实测修复国内跨网中转瓶颈，大幅提升跨网真实传输速度</strong>：实测定位并修复 <code>temp.sh</code> 使用 GET 下载误返回 HTML 导致解密全败的致命问题（升级为协议 v2 <code>POST</code> 原生二进制拉取，单路实测 600+ KB/s），移除已永久停服的 <code>0x0.st</code>；升级 <strong>4 并发上传 + 4 并发下载</strong>（≤8MB 自动 512KB 起步、&gt;8MB 标准 1MB 分片，≤128KB 小文件直走 0.3s 极速严格确认通道）。
+                  </li>
+                  <li>
+                    <strong>优化 macOS 云端构建稳定性</strong>：CI 切换至高可用 <code>macos-15</code> Runner 双架构构建 <code>universal.dmg</code>，确保四端同步快速出包。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.27.0</h4>
                 <ul>
                   <li>
                     <strong>彻底重写跨网连接底层，根治连接不稳定与掉线死锁</strong>：将 <code>rumqttc</code> 事件循环改造为 100% 非阻塞异步调度（所有订阅、发布与磁盘落盘全部脱离事件循环线程，彻底消除信道自死锁）；保活心跳精准调整为 20s 保持路由器/移动 NAT 映射常活，并支持同集群 <code>MQTTS (8883) ↔ WSS (8084)</code> 连续 3 次失败自动故障切换，连接稳如磐石。
@@ -536,7 +554,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.27.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.28.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Eliminated False Instant 100% &amp; Unconfirmed Sender History Records</strong>: Generated a fresh random <code>transfer_id</code> per send (preventing stale completion cache hits on resends/retries) and removed all ACK-bypass paths; sender now strictly verifies receiver-signed <code>done: true</code> with matching <code>responder_id</code>, <code>confirmed_bytes == total_bytes</code>, and <code>final_sha256</code> before ever reaching 100% or writing a history record.
+                  </li>
+                  <li>
+                    <strong>Bidirectional Gigabit LAN Direct Transfer (Forward Push + Reverse LAN Pull)</strong>: Added token-authenticated <code>/api/v1/lan-pull/:id</code> reverse pull so receivers behind inbound firewalls (e.g., Windows Defender Firewall on Win10) pull outbound directly from sender at 30–100 MB/s while syncing 0%→100% progress in real time.
+                  </li>
+                  <li>
+                    <strong>Fixed Cross-Network Relay Speed Bottlenecks</strong>: Fixed <code>temp.sh</code> downloads to use <code>POST</code> (GET returned an HTML page causing 100% decrypt failures), removed permanently disabled <code>0x0.st</code>, upgraded to 4-upload / 4-download concurrent 512KB/1MB pipelining, and raised fast direct-MQTT threshold to 128KB with strict disk-save ACK.
+                  </li>
+                  <li>
+                    <strong>Reliable macOS Universal CI Builds</strong>: Switched macOS Universal CI runner from congested <code>macos-15-intel</code> to <code>macos-15</code> for fast, reliable 4-platform releases.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.27.0</h4>
                 <ul>
                   <li>
                     <strong>Rebuilt Rock-Solid Non-Blocking MQTT Engine with Same-Cluster Failover</strong>: Eliminated all <code>rumqttc</code> eventloop publish/subscribe self-deadlocks by moving every outbound publish, subscribe, and disk I/O off the poll loop; tuned keepalive to 20s to keep NAT mappings warm and added automatic 3-strike same-cluster <code>MQTTS:8883 ↔ WSS:8084</code> failover.

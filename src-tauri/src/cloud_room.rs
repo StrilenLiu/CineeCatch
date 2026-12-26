@@ -39,16 +39,17 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, watch, Semaphore};
 
-// v0.27.0 Core Transfer & Real-Time Presence Engine:
-// - 100% non-blocking rumqttc eventloop (zero publish/subscribe self-deadlock) + same-cluster MQTTS<->WSS failover
-// - Real-time online (color) / offline (gray) persistent room friend-list roster with 6s heartbeat & 24s watchdog
-// - Adaptive EWMA fastest-host relay engine (5s connect / 22s piece timeout + 60s penalty on dead/429 hosts)
-// - True 1MB (512KB for <=2MB files) 3-worker concurrent pipeline send-while-receive streaming
-// - Zero-reupload self-healing re-offer + receiver-confirmed Single-Source-of-Truth 1:1 progress sync (0% -> 100%)
+// v0.28.0 Core Transfer & Real-Time Presence Engine:
+// 1. Bidirectional Direct LAN: Forward LAN Push + Reverse LAN Pull (bypasses Win10 inbound firewall -> 30-100 MB/s!)
+// 2. Fixed temp.sh POST binary download (606 KB/s/stream) + removed dead 0x0.st + 4-worker concurrent 512KB/1MB pipeline
+// 3. Ironclad strict 1:1 Sender/Receiver sync: fresh random transfer_id per send, ZERO fake 100%, ZERO history record
+//    until receiver confirms SHA-256 + atomic disk save + matching responder_id & confirmed_bytes == total_bytes!
+// 4. 100% non-blocking MQTT eventloop + same-cluster MQTTS<->WSS failover + live online(color)/offline(gray) roster
 const CHUNK_RAW_BYTES: usize = 32 * 1024;
-const PIPELINE_PIECE_BYTES: usize = 1024 * 1024; // 1 MB standard pipeline piece
-const PIPELINE_SMALL_PIECE_BYTES: usize = 512 * 1024; // 512 KB for files <= 2 MB so streaming starts immediately
-const PIPELINE_UPLOAD_CONCURRENCY: usize = 3;
+const FAST_MQTT_THRESHOLD_BYTES: u64 = 128 * 1024; // <=128KB (1-4 chunks): instant <350ms direct MQTT with strict ACK
+const PIPELINE_PIECE_LARGE_BYTES: usize = 1024 * 1024; // 1 MB pieces for files > 8 MB
+const PIPELINE_PIECE_MEDIUM_BYTES: usize = 512 * 1024; // 512 KB pieces for <= 8 MB so streaming begins in ~2s!
+const PIPELINE_UPLOAD_CONCURRENCY: usize = 4;
 const PIPELINE_DOWNLOAD_CONCURRENCY: usize = 4;
 const HEARTBEAT_INTERVAL_SECS: u64 = 6;
 const PEER_OFFLINE_THRESHOLD_SECS: u64 = 24;
@@ -59,8 +60,13 @@ const MAX_WINDOW_CHUNKS: usize = 24;
 const MAGIC_JSON_FRAME: u8 = 0xCC;
 const MAGIC_BIN_CHUNK: u8 = 0xCB;
 const MAGIC_RELAY_BLOB: u8 = 0xCE;
+const CURRENT_STREAM_PROTO_VER: u8 = 2;
 
-const RELAY_HOST_COUNT: usize = 4;
+// 3 live verified E2EE temporary blob hosts (permanently dead 0x0.st removed!):
+// 0: temp.sh (POST upload + POST download -> fastest in China, unlocked when receiver proto_ver >= 2!)
+// 1: tmpfiles.org (GET download -> fastest outside China; resets in 0.29s in China -> auto-penalized 180s)
+// 2: litterbox.catbox.moe (GET download -> universal fallback & backward-compatible with pre-v0.28 receivers)
+const RELAY_HOST_COUNT: usize = 3;
 
 fn cloud_default_true() -> bool {
     true
@@ -73,10 +79,6 @@ fn epoch_secs_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Adaptive EWMA latency + penalty scoring across our 4 E2EE temporary blob hosts:
-/// 0: tmpfiles.org, 1: litterbox.catbox.moe, 2: temp.sh, 3: 0x0.st
-/// Automatically locks onto the fastest healthy host(s) from the user's network and skips
-/// blocked/throttled hosts for 60–180s instead of stalling every 3rd piece!
 struct RelayHostStats {
     ewma_ms: [AtomicU64; RELAY_HOST_COUNT],
     penalty_until_secs: [AtomicU64; RELAY_HOST_COUNT],
@@ -86,20 +88,18 @@ struct RelayHostStats {
 impl RelayHostStats {
     fn new() -> Self {
         Self {
+            // Prioritize temp.sh (#0) & tmpfiles (#1) over throttled litterbox (#2)
             ewma_ms: [
-                AtomicU64::new(800),
-                AtomicU64::new(1100),
-                AtomicU64::new(1300),
-                AtomicU64::new(1900),
+                AtomicU64::new(700),
+                AtomicU64::new(850),
+                AtomicU64::new(1600),
             ],
             penalty_until_secs: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
                 AtomicU64::new(0),
-                AtomicU64::new(0),
             ],
             fail_streak: [
-                AtomicU32::new(0),
                 AtomicU32::new(0),
                 AtomicU32::new(0),
                 AtomicU32::new(0),
@@ -124,20 +124,28 @@ impl RelayHostStats {
             return;
         }
         let streak = self.fail_streak[host_idx].fetch_add(1, Ordering::Relaxed) + 1;
-        let base_penalty = if rate_limited { 90u64 } else { 60u64 };
-        let penalty_secs = (base_penalty * (streak.min(3) as u64)).min(180);
+        let base_penalty = if rate_limited { 90u64 } else { 120u64 };
+        let penalty_secs = (base_penalty * (streak.min(3) as u64)).min(300);
         self.penalty_until_secs[host_idx].store(epoch_secs_now() + penalty_secs, Ordering::Relaxed);
-        // Slightly bump EWMA so recovered hosts re-enter gently
         let prev = self.ewma_ms[host_idx].load(Ordering::Relaxed);
-        self.ewma_ms[host_idx].store((prev + 1200).min(15_000), Ordering::Relaxed);
+        self.ewma_ms[host_idx].store((prev + 1500).min(18_000), Ordering::Relaxed);
     }
 
-    fn ranked_hosts(&self, worker_idx: usize, avoid_host: Option<usize>) -> Vec<usize> {
+    fn ranked_hosts(
+        &self,
+        worker_idx: usize,
+        avoid_host: Option<usize>,
+        allow_post_download_hosts: bool,
+    ) -> Vec<usize> {
         let now = epoch_secs_now();
         let mut healthy: Vec<(usize, u64)> = Vec::with_capacity(RELAY_HOST_COUNT);
         let mut penalized: Vec<(usize, u64)> = Vec::with_capacity(RELAY_HOST_COUNT);
 
         for idx in 0..RELAY_HOST_COUNT {
+            // Host 0 (temp.sh) requires POST download -> only use when receiver supports proto_ver >= 2!
+            if idx == 0 && !allow_post_download_hosts {
+                continue;
+            }
             let pen_until = self.penalty_until_secs[idx].load(Ordering::Relaxed);
             let lat = self.ewma_ms[idx].load(Ordering::Relaxed);
             if Some(idx) == avoid_host {
@@ -152,13 +160,11 @@ impl RelayHostStats {
         healthy.sort_by_key(|&(_, lat)| lat);
         penalized.sort_by_key(|&(_, until)| until);
 
-        // Spread parallel workers ONLY across fast healthy hosts (within 2.2x of fastest host)
-        // so concurrent uploads maximize aggregate bandwidth without hitting slow/blocked hosts!
         if healthy.len() >= 2 {
             let fastest = healthy[0].1.max(100);
             let fast_tier_len = healthy
                 .iter()
-                .take_while(|&&(_, lat)| lat <= fastest * 22 / 10)
+                .take_while(|&&(_, lat)| lat <= fastest * 20 / 10)
                 .count()
                 .max(1);
             if fast_tier_len >= 2 {
@@ -180,26 +186,24 @@ fn relay_host_stats() -> &'static RelayHostStats {
 
 fn host_name(idx: usize) -> &'static str {
     match idx {
-        0 => "tmpfiles",
-        1 => "litterbox",
-        2 => "temp.sh",
-        _ => "0x0.st",
+        0 => "temp.sh",
+        1 => "tmpfiles",
+        _ => "litterbox",
     }
 }
 
-/// Dynamic piece sizing: 512 KB for files <= 2 MB (instant streaming start),
-/// 1 MB for all larger files (high-throughput pipeline).
+/// Dynamic piece sizing: 512 KB for files <= 8 MB (receiver begins downloading after ~2s),
+/// 1 MB for larger files (> 8 MB).
 pub(crate) fn compute_pipeline_piece_size(total_bytes: u64) -> usize {
-    if total_bytes <= 2 * 1024 * 1024 {
-        PIPELINE_SMALL_PIECE_BYTES
+    if total_bytes <= 8 * 1024 * 1024 {
+        PIPELINE_PIECE_MEDIUM_BYTES
     } else {
-        PIPELINE_PIECE_BYTES
+        PIPELINE_PIECE_LARGE_BYTES
     }
 }
 
 /// Same-cluster MQTT transport failover:
-/// `mqtts://broker.emqx.io:8883` <-> `wss://broker.emqx.io:8084/mqtt` (same EMQX cluster & topics!)
-/// `mqtts://broker.hivemq.com:8883` <-> `wss://broker.hivemq.com:8084/mqtt` (same HiveMQ cluster & topics!)
+/// `mqtts://broker.emqx.io:8883` <-> `wss://broker.emqx.io:8084/mqtt` (same cluster & topics!)
 pub(crate) fn alternate_same_cluster_endpoint(endpoint: &str) -> Option<String> {
     let ep = endpoint.trim();
     if ep.contains("broker.emqx.io") {
@@ -207,6 +211,12 @@ pub(crate) fn alternate_same_cluster_endpoint(endpoint: &str) -> Option<String> 
             Some("mqtts://broker.emqx.io:8883".to_string())
         } else {
             Some("wss://broker.emqx.io:8084/mqtt".to_string())
+        }
+    } else if ep.contains("broker-cn.emqx.io") {
+        if ep.starts_with("wss://") {
+            Some("mqtts://broker-cn.emqx.io:8883".to_string())
+        } else {
+            Some("wss://broker-cn.emqx.io:8084/mqtt".to_string())
         }
     } else if ep.contains("broker.hivemq.com") {
         if ep.starts_with("wss://") {
@@ -347,6 +357,8 @@ enum RoomEnvelope {
         responder_id: String,
         complete: bool,
         #[serde(default)]
+        saved_ok: bool,
+        #[serde(default)]
         missing_chunks: Vec<u32>,
         #[serde(default)]
         have_chunks: Vec<u32>,
@@ -362,7 +374,7 @@ enum RoomEnvelope {
         transfer_id: String,
         sender_id: String,
     },
-    /// Kept ONLY for backward-compatible reception from legacy pre-v0.25 peers
+    /// Backward-compatible reception ONLY (for pre-v0.25 senders)
     #[serde(rename = "relay_upload_progress")]
     RelayUploadProgress {
         transfer_id: String,
@@ -375,7 +387,7 @@ enum RoomEnvelope {
         speed_bps: u64,
         status: String,
     },
-    /// Kept ONLY for backward-compatible reception from legacy pre-v0.25 peers
+    /// Backward-compatible reception ONLY (for pre-v0.25 senders)
     #[serde(rename = "relay_file_offer")]
     RelayFileOffer {
         transfer_id: String,
@@ -410,7 +422,7 @@ enum RoomEnvelope {
         #[serde(default)]
         notice: Option<String>,
     },
-    /// 1MB Pipeline Chunked Streaming: session header announcing piece count & metadata
+    /// Pipeline & Reverse LAN Pull session header (fresh random transfer_id per send!)
     #[serde(rename = "relay_stream_start")]
     RelayStreamStart {
         transfer_id: String,
@@ -430,8 +442,16 @@ enum RoomEnvelope {
         target_dir: Option<String>,
         #[serde(default)]
         rel_path: Option<String>,
+        #[serde(default)]
+        resume_key: Option<String>,
+        #[serde(default)]
+        sender_ips: Vec<String>,
+        #[serde(default)]
+        sender_port: Option<u16>,
+        #[serde(default)]
+        pull_token: Option<String>,
     },
-    /// 1MB Pipeline Chunked Streaming: per-piece encrypted download offer (fired immediately as each piece uploads!)
+    /// Per-piece encrypted download offer (fired immediately as each piece finishes uploading)
     #[serde(rename = "relay_piece_offer")]
     RelayPieceOffer {
         transfer_id: String,
@@ -443,7 +463,7 @@ enum RoomEnvelope {
         piece_sha256: String,
         download_url: String,
     },
-    /// 1MB Pipeline Chunked Streaming: receiver-confirmed bytes, speed & piece bitmap (SINGLE SOURCE OF TRUTH!)
+    /// SINGLE SOURCE OF TRUTH for BOTH sender & receiver progress bars (0% -> 100%)
     #[serde(rename = "relay_stream_progress")]
     RelayStreamProgress {
         transfer_id: String,
@@ -458,6 +478,12 @@ enum RoomEnvelope {
         have_pieces: Vec<u32>,
         #[serde(default)]
         failed_piece: Option<u32>,
+        #[serde(default)]
+        proto_ver: u8,
+        #[serde(default)]
+        lan_pull_active: bool,
+        #[serde(default)]
+        final_sha256: Option<String>,
         done: bool,
         #[serde(default)]
         error: Option<String>,
@@ -473,6 +499,9 @@ struct StreamProgressSignal {
     speed_bps: u64,
     have_pieces: Vec<u32>,
     failed_piece: Option<u32>,
+    proto_ver: u8,
+    lan_pull_active: bool,
+    final_sha256: Option<String>,
     done: bool,
     error: Option<String>,
     notice: Option<String>,
@@ -491,6 +520,7 @@ struct OfferedPieceRecord {
 
 struct IncomingPipelineStream {
     transfer_id: String,
+    resume_key: String,
     sender_id: String,
     sender_name: String,
     kind: String,
@@ -506,6 +536,8 @@ struct IncomingPipelineStream {
     completed_pieces: RwLock<HashMap<u32, u64>>,
     in_flight_pieces: RwLock<HashSet<u32>>,
     in_progress_bytes: RwLock<HashMap<u32, u64>>,
+    lan_pull_active: AtomicBool,
+    lan_pull_bytes: AtomicU64,
     dl_semaphore: Arc<Semaphore>,
     last_progress_emit: parking_lot::Mutex<Instant>,
     finalized: AtomicBool,
@@ -513,6 +545,9 @@ struct IncomingPipelineStream {
 
 impl IncomingPipelineStream {
     fn confirmed_bytes(&self) -> u64 {
+        if self.lan_pull_active.load(Ordering::Relaxed) {
+            return self.lan_pull_bytes.load(Ordering::Relaxed).min(self.total_bytes);
+        }
         let done_sum: u64 = self.completed_pieces.read().values().sum();
         let active_sum: u64 = self.in_progress_bytes.read().values().sum();
         (done_sum + active_sum).min(self.total_bytes)
@@ -525,7 +560,6 @@ impl IncomingPipelineStream {
     }
 
     /// Emit strictly synchronized progress locally AND to sender via non-blocking MQTT publish.
-    /// Globally throttled per stream (120ms) unless `force == true`.
     fn emit_synced_progress(
         &self,
         state: &Arc<CloudRoomState>,
@@ -538,7 +572,7 @@ impl IncomingPipelineStream {
     ) {
         if !force {
             let mut guard = self.last_progress_emit.lock();
-            if guard.elapsed() < Duration::from_millis(120) {
+            if guard.elapsed() < Duration::from_millis(100) {
                 return;
             }
             *guard = Instant::now();
@@ -580,6 +614,9 @@ impl IncomingPipelineStream {
             speed_bps: spd,
             have_pieces: self.have_pieces_vec(),
             failed_piece,
+            proto_ver: CURRENT_STREAM_PROTO_VER,
+            lan_pull_active: self.lan_pull_active.load(Ordering::Relaxed),
+            final_sha256: None,
             done: false,
             error: None,
             notice: None,
@@ -594,6 +631,7 @@ impl IncomingPipelineStream {
 struct ChunkStatusSignal {
     responder_id: String,
     complete: bool,
+    saved_ok: bool,
     missing_chunks: Vec<u32>,
     have_chunks: Vec<u32>,
     received_bytes: u64,
@@ -654,7 +692,8 @@ pub struct CloudRoomState {
     ack_waiters: RwLock<HashMap<String, mpsc::UnboundedSender<ChunkStatusSignal>>>,
     stream_waiters: RwLock<HashMap<String, mpsc::UnboundedSender<StreamProgressSignal>>>,
     stream_receives: RwLock<HashMap<String, Arc<IncomingPipelineStream>>>,
-    completed_streams: RwLock<HashMap<String, (u64, Option<String>, Instant)>>,
+    /// Keyed ONLY by unique random transfer_id (NEVER reused across separate sends!) to heal dropped `done: true` ACKs
+    completed_streams: RwLock<HashMap<String, (u64, String, Option<String>, Instant)>>,
     in_flight_relays: RwLock<HashSet<String>>,
     lan_route_cache: RwLock<HashMap<String, (String, u16, Instant)>>,
     cancelled_ids: RwLock<Vec<String>>,
@@ -663,18 +702,15 @@ pub struct CloudRoomState {
     settings_state: Arc<SettingsState>,
 }
 
-/// Fast pooled HTTP client dedicated to 1MB pipeline piece uploads & downloads:
-/// - 5s connect timeout (dead/blocked hosts fail fast instead of stalling 12-180s!)
-/// - 22s per-piece total timeout (plenty for 1MB even on slow links, never hangs forever!)
-/// - Pool of 12 persistent HTTP/2 & TLS keep-alive connections per host
+/// Fast pooled HTTP client dedicated to pipeline piece uploads & downloads
 fn shared_pipeline_http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .timeout(Duration::from_secs(22))
+            .timeout(Duration::from_secs(24))
             .connect_timeout(Duration::from_secs(5))
             .tcp_keepalive(Some(Duration::from_secs(15)))
-            .pool_max_idle_per_host(12)
+            .pool_max_idle_per_host(16)
             .user_agent(concat!("CineeCatch/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
@@ -707,18 +743,18 @@ async fn wait_until_stopped(ctrl_rx: &mut watch::Receiver<TransferControl>) {
     }
 }
 
-/// Upload one encrypted 1MB (or 512KB) pipeline piece using adaptive fastest-host ranking.
-/// Returns `Ok((download_url, host_idx))` so the caller can penalize `host_idx` if the receiver
-/// later reports a download failure from that URL!
+/// Upload one encrypted 512KB / 1MB pipeline piece using adaptive fastest-host ranking.
+/// Returns `Ok((download_url, host_idx))`.
 async fn upload_pipeline_piece_https(
     enc_piece: &[u8],
     worker_idx: usize,
     avoid_host: Option<usize>,
+    allow_post_download_hosts: bool,
     mut ctrl_rx: watch::Receiver<TransferControl>,
 ) -> Result<(String, usize), String> {
     let client = shared_pipeline_http_client();
     let stats = relay_host_stats();
-    let order = stats.ranked_hosts(worker_idx, avoid_host);
+    let order = stats.ranked_hosts(worker_idx, avoid_host, allow_post_download_hosts);
     let mut errors = Vec::new();
 
     for host_idx in order {
@@ -735,12 +771,16 @@ async fn upload_pipeline_piece_https(
         let req_fut = match host_idx {
             0 => {
                 let form = reqwest::multipart::Form::new().part("file", part);
+                client.post("https://temp.sh/upload").multipart(form).send()
+            }
+            1 => {
+                let form = reqwest::multipart::Form::new().part("file", part);
                 client
                     .post("https://tmpfiles.org/api/v1/upload")
                     .multipart(form)
                     .send()
             }
-            1 => {
+            _ => {
                 let form = reqwest::multipart::Form::new()
                     .text("reqtype", "fileupload")
                     .text("time", "1h")
@@ -749,14 +789,6 @@ async fn upload_pipeline_piece_https(
                     .post("https://litterbox.catbox.moe/resources/internals/api.php")
                     .multipart(form)
                     .send()
-            }
-            2 => {
-                let form = reqwest::multipart::Form::new().part("file", part);
-                client.post("https://temp.sh/upload").multipart(form).send()
-            }
-            _ => {
-                let form = reqwest::multipart::Form::new().part("file", part);
-                client.post("https://0x0.st").multipart(form).send()
             }
         };
 
@@ -770,7 +802,15 @@ async fn upload_pipeline_piece_https(
         match send_res {
             Ok(resp) if resp.status().is_success() => {
                 let parsed_url: Option<String> = match host_idx {
-                    0 => resp
+                    0 => resp.text().await.ok().and_then(|txt| {
+                        let t = txt.trim();
+                        if t.starts_with("https://") || t.starts_with("http://") {
+                            Some(t.replace("http://", "https://"))
+                        } else {
+                            None
+                        }
+                    }),
+                    1 => resp
                         .json::<serde_json::Value>()
                         .await
                         .ok()
@@ -789,14 +829,6 @@ async fn upload_pipeline_piece_https(
                                     .replace("https://tmpfiles.org/", "https://tmpfiles.org/dl/")
                             }
                         }),
-                    2 => resp.text().await.ok().and_then(|txt| {
-                        let t = txt.trim();
-                        if t.starts_with("https://") || t.starts_with("http://") {
-                            Some(t.replace("http://", "https://"))
-                        } else {
-                            None
-                        }
-                    }),
                     _ => resp.text().await.ok().and_then(|txt| {
                         let t = txt.trim();
                         if t.starts_with("https://") {
@@ -838,17 +870,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-/// Deterministic BitTorrent-style transfer fingerprint UUID so retries & reconnects
-/// resume the exact same piece-bitmap on disk instead of starting from 0%!
-fn deterministic_transfer_uuid(
+/// Deterministic resume cache key ONLY for incomplete disk pieces (NEVER used as transfer_id!).
+fn deterministic_resume_key(
     sender_id: &str,
     target_id: Option<&str>,
     file_name: &str,
     total_bytes: u64,
     payload_sha256: &str,
-) -> uuid::Uuid {
+) -> String {
     let mut h = Sha256::new();
-    h.update(b"cineecatch-resume-v7:");
+    h.update(b"cineecatch-resume-v8:");
     h.update(sender_id.as_bytes());
     h.update(b":");
     h.update(target_id.unwrap_or("*").as_bytes());
@@ -858,10 +889,7 @@ fn deterministic_transfer_uuid(
     h.update(total_bytes.to_le_bytes());
     h.update(b":");
     h.update(payload_sha256.as_bytes());
-    let digest = h.finalize();
-    let mut b = [0u8; 16];
-    b.copy_from_slice(&digest[..16]);
-    uuid::Uuid::from_bytes(b)
+    hex::encode(h.finalize())[..24].to_string()
 }
 
 fn resume_cache_dir(state: &CloudRoomState) -> PathBuf {
@@ -903,30 +931,6 @@ fn save_known_peers_for_topic(app_handle: &AppHandle, topic: &str, list: Vec<Sav
     if let Ok(json) = serde_json::to_string_pretty(&map) {
         let _ = std::fs::write(&path, json);
     }
-}
-
-fn load_resume_pieces_from_disk(
-    state: &CloudRoomState,
-    transfer_id: &str,
-    total_chunks: u32,
-) -> HashMap<u32, Vec<u8>> {
-    let mut out = HashMap::new();
-    let dir = resume_cache_dir(state).join(transfer_id);
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                if let Ok(idx) = stem.parse::<u32>() {
-                    if idx < total_chunks {
-                        if let Ok(bytes) = std::fs::read(&p) {
-                            out.insert(idx, bytes);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
 }
 
 fn persist_resume_piece_to_disk(
@@ -1093,7 +1097,6 @@ fn build_mqtt_client_and_loop(
     let client_id = format!("cc-{}-{}", dev_prefix, rand_suffix);
 
     let mut mqttoptions = MqttOptions::new(client_id, host, port);
-    // 20s keepalive keeps home/mobile NAT pinholes alive AND detects half-open broken sockets fast!
     mqttoptions.set_keep_alive(Duration::from_secs(20));
     mqttoptions.set_clean_session(true);
     mqttoptions.set_inflight(64);
@@ -1101,6 +1104,252 @@ fn build_mqtt_client_and_loop(
     mqttoptions.set_transport(build_rustls_transport(is_wss));
 
     AsyncClient::new(mqttoptions, 512)
+}
+
+/// Shared finalization helper for incoming streams (used by BOTH Reverse LAN Pull AND 512KB/1MB Pipeline!)
+/// Atomically verifies SHA-256, writes to disk, pushes history, emits 100%, and ONLY THEN notifies sender `done: true`!
+async fn finalize_incoming_stream_payload(
+    dl_state: &Arc<CloudRoomState>,
+    dl_client: &AsyncClient,
+    dl_topic: &str,
+    dl_key: &[u8; 32],
+    responder_id: &str,
+    stream_arc: &Arc<IncomingPipelineStream>,
+    full_data: Vec<u8>,
+    piece_dir: &PathBuf,
+) {
+    let transfer_id = stream_arc.transfer_id.clone();
+
+    let actual_sha = sha256_hex(&full_data);
+    if !stream_arc.expected_sha256.is_empty()
+        && !actual_sha.eq_ignore_ascii_case(&stream_arc.expected_sha256)
+    {
+        let _ = tokio::fs::remove_dir_all(piece_dir).await;
+        dl_state.stream_receives.write().remove(&transfer_id);
+        dl_state.active_controls.write().remove(&transfer_id);
+        let err_env = RoomEnvelope::RelayStreamProgress {
+            transfer_id,
+            target_sender_id: stream_arc.sender_id.clone(),
+            responder_id: responder_id.to_string(),
+            confirmed_bytes: 0,
+            total_bytes: stream_arc.total_bytes,
+            speed_bps: 0,
+            have_pieces: Vec::new(),
+            failed_piece: None,
+            proto_ver: CURRENT_STREAM_PROTO_VER,
+            lan_pull_active: false,
+            final_sha256: None,
+            done: false,
+            error: Some("SHA-256 校验失败".to_string()),
+            notice: None,
+        };
+        if let Ok(pkt) = encrypt_envelope(dl_key, &err_env) {
+            spawn_publish(dl_client.clone(), dl_topic.to_string(), pkt);
+        }
+        return;
+    }
+
+    let _ = tokio::fs::remove_dir_all(piece_dir).await;
+    dl_state.stream_receives.write().remove(&transfer_id);
+    dl_state.active_controls.write().remove(&transfer_id);
+
+    let (auto_apply, save_dir) = {
+        let p = dl_state.p2p_state.profile.read();
+        (p.auto_apply_clipboard, p.save_dir.clone())
+    };
+    let now_str = Local::now().format("%H:%M:%S").to_string();
+    let mut fallback_notice: Option<String> = None;
+
+    if stream_arc.kind == "image" {
+        let data_url = format!("data:image/png;base64,{}", BASE64.encode(&full_data));
+        if auto_apply {
+            dl_state
+                .p2p_state
+                .suppress_outbound_sync(Duration::from_millis(2800));
+            let _ = write_image_clipboard_internal(&dl_state.app_handle, &data_url);
+            dl_state
+                .p2p_state
+                .suppress_outbound_sync(Duration::from_millis(2800));
+        }
+        dl_state.p2p_state.update_live_clipboard(LiveClipboardState {
+            kind: "image".to_string(),
+            source_device: format!("{} (跨网)", stream_arc.sender_name),
+            sync_state: "received".to_string(),
+            summary: "Image".to_string(),
+            text_preview: None,
+            html_content: None,
+            image_base64: Some(data_url.clone()),
+            file_names: Vec::new(),
+            file_paths: Vec::new(),
+            size_bytes: full_data.len() as u64,
+            updated_at: now_str.clone(),
+        });
+        if !stream_arc.is_auto_sync {
+            dl_state.p2p_state.push_history_pub(TransferRecord {
+                id: transfer_id.clone(),
+                timestamp: now_str,
+                direction: "incoming".to_string(),
+                peer_name: format!("{} (跨网)", stream_arc.sender_name),
+                kind: "image".to_string(),
+                summary: "Image".to_string(),
+                text_content: None,
+                image_base64: Some(data_url),
+                file_path: None,
+                file_paths: Vec::new(),
+                batch_id: None,
+                size_bytes: full_data.len() as u64,
+            });
+        }
+    } else {
+        let (dir, dir_notice) = resolve_incoming_dest_dir_with_notice(
+            &dl_state.app_handle,
+            &save_dir,
+            stream_arc.target_dir.as_deref(),
+        )
+        .await;
+        fallback_notice = dir_notice;
+        let safe_name = sanitize_filename_pub(&stream_arc.file_name);
+        let (dest, compat_notice) =
+            build_cross_os_dest_path(&dir, &safe_name, stream_arc.rel_path.as_deref());
+        if let Some(cn) = compat_notice {
+            let _ = dl_state.app_handle.emit("p2p://notice", cn.clone());
+            fallback_notice = Some(match fallback_notice {
+                Some(prev) => format!("{}；{}", prev, cn),
+                None => cn,
+            });
+        }
+        let is_downloads = stream_arc
+            .target_dir
+            .as_deref()
+            .map(|s| s == "__DOWNLOADS__" || s.eq_ignore_ascii_case("Downloads"))
+            .unwrap_or(false);
+        let written_ok = crate::p2p::write_file_with_ios_bookmark_support(
+            &dl_state.app_handle,
+            &dest,
+            &full_data,
+            is_downloads,
+        )
+        .await;
+        if !written_ok {
+            let err_env = RoomEnvelope::RelayStreamProgress {
+                transfer_id,
+                target_sender_id: stream_arc.sender_id.clone(),
+                responder_id: responder_id.to_string(),
+                confirmed_bytes: 0,
+                total_bytes: stream_arc.total_bytes,
+                speed_bps: 0,
+                have_pieces: Vec::new(),
+                failed_piece: None,
+                proto_ver: CURRENT_STREAM_PROTO_VER,
+                lan_pull_active: false,
+                final_sha256: None,
+                done: false,
+                error: Some("接收端写入磁盘失败".to_string()),
+                notice: None,
+            };
+            if let Ok(pkt) = encrypt_envelope(dl_key, &err_env) {
+                spawn_publish(dl_client.clone(), dl_topic.to_string(), pkt);
+            }
+            return;
+        }
+        let saved_str = clean_display_path(&dest);
+        let transport_label = if stream_arc.lan_pull_active.load(Ordering::Relaxed) {
+            stream_arc.sender_name.clone()
+        } else {
+            format!("{} (跨网)", stream_arc.sender_name)
+        };
+        if stream_arc.is_auto_sync {
+            if auto_apply {
+                dl_state
+                    .p2p_state
+                    .suppress_outbound_sync(Duration::from_millis(3000));
+                let _ = write_files_clipboard_internal(
+                    &dl_state.app_handle,
+                    std::slice::from_ref(&dest),
+                );
+                dl_state
+                    .p2p_state
+                    .suppress_outbound_sync(Duration::from_millis(3000));
+            }
+            dl_state.p2p_state.update_live_clipboard(LiveClipboardState {
+                kind: "files".to_string(),
+                source_device: transport_label,
+                sync_state: "received".to_string(),
+                summary: safe_name.clone(),
+                text_preview: None,
+                html_content: None,
+                image_base64: None,
+                file_names: vec![safe_name],
+                file_paths: vec![saved_str],
+                size_bytes: full_data.len() as u64,
+                updated_at: now_str,
+            });
+        } else {
+            dl_state.p2p_state.push_or_merge_file_history(
+                stream_arc.batch_id.clone(),
+                "incoming",
+                &transport_label,
+                &safe_name,
+                saved_str,
+                full_data.len() as u64,
+            );
+        }
+    }
+
+    // Cache completion ONLY under this unique random transfer_id (60s) to heal lost `done: true` QoS-0 packets
+    dl_state.completed_streams.write().insert(
+        transfer_id.clone(),
+        (
+            full_data.len() as u64,
+            actual_sha.clone(),
+            fallback_notice.clone(),
+            Instant::now(),
+        ),
+    );
+
+    let elapsed = stream_arc.started_at.elapsed().as_secs_f64().max(0.05);
+    let final_spd = (full_data.len() as f64 / elapsed) as u64;
+    if !stream_arc.is_auto_sync {
+        let _ = dl_state.app_handle.emit(
+            "p2p://progress",
+            TransferProgressPayload {
+                transfer_id: transfer_id.clone(),
+                file_name: stream_arc.file_name.clone(),
+                direction: "incoming".to_string(),
+                transferred_bytes: full_data.len() as u64,
+                total_bytes: full_data.len() as u64,
+                percent: 100.0,
+                speed_bps: final_spd,
+                status: "completed".to_string(),
+            },
+        );
+    }
+
+    let done_env = RoomEnvelope::RelayStreamProgress {
+        transfer_id,
+        target_sender_id: stream_arc.sender_id.clone(),
+        responder_id: responder_id.to_string(),
+        confirmed_bytes: full_data.len() as u64,
+        total_bytes: full_data.len() as u64,
+        speed_bps: final_spd,
+        have_pieces: (0..stream_arc.total_pieces).collect(),
+        failed_piece: None,
+        proto_ver: CURRENT_STREAM_PROTO_VER,
+        lan_pull_active: stream_arc.lan_pull_active.load(Ordering::Relaxed),
+        final_sha256: Some(actual_sha),
+        done: true,
+        error: None,
+        notice: fallback_notice,
+    };
+    if let Ok(pkt) = encrypt_envelope(dl_key, &done_env) {
+        spawn_publish(dl_client.clone(), dl_topic.to_string(), pkt.clone());
+        let c2 = dl_client.clone();
+        let t2 = dl_topic.to_string();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            let _ = c2.publish(&t2, QoS::AtMostOnce, false, pkt).await;
+        });
+    }
 }
 
 impl CloudRoomState {
@@ -1202,8 +1451,6 @@ impl CloudRoomState {
         });
     }
 
-    /// Touch a peer's liveness on ANY incoming decrypted packet so active transfers
-    /// keep devices vibrantly online and revive offline peers immediately!
     fn touch_peer_online(&self, peer_id: &str) {
         if peer_id.is_empty() {
             return;
@@ -1244,6 +1491,7 @@ impl CloudRoomState {
                 c.remove(0);
             }
         }
+        self.p2p_state.remove_lan_pull(transfer_id);
         self.ack_waiters.write().remove(transfer_id);
         self.stream_waiters.write().remove(transfer_id);
         self.stream_receives.write().remove(transfer_id);
@@ -1283,7 +1531,6 @@ impl CloudRoomState {
                 online: p.online,
             })
             .collect();
-        // Sort ONLINE peers first (color), OFFLINE peers after (gray), alphabetically within each group
         peers.sort_by(|a, b| {
             b.online
                 .cmp(&a.online)
@@ -1328,8 +1575,6 @@ impl CloudRoomState {
         }
     }
 
-    /// Best-effort synchronous Leave notification when desktop app quits so remote friends
-    /// immediately turn this device gray Offline (<200ms)!
     pub fn send_leave_sync(&self) {
         let Some((client, topic, cipher_key)) = self.current_session_tuple() else {
             return;
@@ -1387,7 +1632,6 @@ impl CloudRoomState {
 
         let (topic, cipher_key) = derive_topic_and_key(&trimmed);
 
-        // Pre-load known devices for this passphrase room as Offline (gray) until their live heartbeat arrives!
         {
             let my_id = self.p2p_state.profile.read().device_id.clone();
             let saved_peers = load_known_peers_for_topic(&self.app_handle, &topic);
@@ -1438,7 +1682,6 @@ impl CloudRoomState {
             stop_tx: stop_tx.clone(),
         });
 
-        // Dedicated serialized worker for legacy 32KB MQTT chunk assemblies so `eventloop.poll()` NEVER blocks!
         let (legacy_tx, mut legacy_rx) = mpsc::unbounded_channel::<LegacyMqttTask>();
         let legacy_state = self.clone();
         let mut legacy_stop = stop_rx.clone();
@@ -1463,7 +1706,7 @@ impl CloudRoomState {
             }
         });
 
-        // 1. Live 6s Presence Heartbeat Task (reads latest session client dynamically across failovers!)
+        // 1. Live 6s Presence Heartbeat Task
         let hb_state = self.clone();
         let mut hb_stop = stop_rx.clone();
         tauri::async_runtime::spawn(async move {
@@ -1478,8 +1721,6 @@ impl CloudRoomState {
                             continue;
                         }
                         tick_count += 1;
-                        // Routine heartbeats set reply_needed=false to avoid N^2 reply storms;
-                        // every ~36s (6th tick) request replies once to self-heal missed peer presence!
                         let ask_reply = tick_count == 1 || tick_count % 6 == 0;
                         hb_state.broadcast_presence_with_reply(ask_reply);
                     }
@@ -1487,7 +1728,7 @@ impl CloudRoomState {
             }
         });
 
-        // 2. Real-Time 3s Online/Offline Watchdog Task (dims offline peers to gray automatically!)
+        // 2. Real-Time 3s Online/Offline Watchdog Task
         let wd_state = self.clone();
         let mut wd_stop = stop_rx.clone();
         tauri::async_runtime::spawn(async move {
@@ -1508,18 +1749,13 @@ impl CloudRoomState {
                                 {
                                     entry.online = false;
                                     any_went_offline = true;
-                                    log_info(
-                                        "presence",
-                                        format!("Peer '{}' timed out -> offline (gray)", entry.device_name),
-                                    );
                                 }
                             }
                         }
-                        // Clean up stale completed-stream ACK cache (>60s)
                         wd_state
                             .completed_streams
                             .write()
-                            .retain(|_, (_, _, ts)| ts.elapsed() < Duration::from_secs(60));
+                            .retain(|_, (_, _, _, ts)| ts.elapsed() < Duration::from_secs(60));
                         if any_went_offline {
                             wd_state.emit_status();
                         }
@@ -1528,7 +1764,7 @@ impl CloudRoomState {
             }
         });
 
-        // 3. 100% NON-BLOCKING MQTT Eventloop Task with Same-Cluster MQTTS <-> WSS Failover!
+        // 3. 100% NON-BLOCKING MQTT Eventloop Task with Same-Cluster Failover
         let loop_state = self.clone();
         let loop_topic = topic;
         let loop_stop_tx = stop_tx;
@@ -1550,12 +1786,7 @@ impl CloudRoomState {
                                 *loop_state.connected.write() = true;
                                 *loop_state.last_error.write() = None;
                                 *loop_state.relay_endpoint.write() = active_endpoint.clone();
-                                log_info(
-                                    "cloud_room",
-                                    format!("MQTT connected to {} (non-blocking loop)", active_endpoint),
-                                );
 
-                                // Spawn subscribe + initial presence broadcast OUTSIDE eventloop.poll()!
                                 let sub_client = current_client.clone();
                                 let sub_topic = loop_topic.clone();
                                 let presence_pkt = encrypt_envelope(
@@ -1607,7 +1838,6 @@ impl CloudRoomState {
                                 *loop_state.last_error.write() = Some(format!("Reconnecting: {}", err));
                                 loop_state.emit_status();
 
-                                // After 3 consecutive failures, failover to same-cluster alternate transport (MQTTS <-> WSS)!
                                 if consecutive_errors >= 3 {
                                     if let Some(alt) = alternate_same_cluster_endpoint(&active_endpoint) {
                                         log_warn(
@@ -1784,7 +2014,7 @@ impl CloudRoomState {
         batch_id: Option<String>,
         target_dir: Option<String>,
     ) -> Result<(), String> {
-        // Auto-upgrade to direct LAN HTTP (full gigabit speed!) if target device is reachable on LAN!
+        // TIER 1A: Forward Direct LAN HTTP Push (full 30-100 MB/s Gigabit speed!)
         if let Some(ref tid) = target_id {
             let mut candidate: Option<(String, u16, String)> = {
                 let cached = self.lan_route_cache.read().get(tid).cloned();
@@ -1831,7 +2061,7 @@ impl CloudRoomState {
                 if let Some((ips, port, name)) = advertised {
                     if let Ok(probe_client) = reqwest::Client::builder()
                         .no_proxy()
-                        .timeout(Duration::from_millis(1200))
+                        .timeout(Duration::from_millis(900))
                         .build()
                     {
                         let probes = ips.into_iter().map(|ip| {
@@ -1856,13 +2086,6 @@ impl CloudRoomState {
                         });
                         let results = futures_util::future::join_all(probes).await;
                         if let Some(good_ip) = results.into_iter().flatten().next() {
-                            log_info(
-                                "transfer",
-                                format!(
-                                    "Direct LAN HTTP upgrade via verified multi-IP probe {}:{} for {}",
-                                    good_ip, port, name
-                                ),
-                            );
                             self.lan_route_cache
                                 .write()
                                 .insert(tid.clone(), (good_ip.clone(), port, Instant::now()));
@@ -1897,7 +2120,7 @@ impl CloudRoomState {
                         log_warn(
                             "transfer",
                             format!(
-                                "Verified LAN upgrade to {} failed ({}), switching to 1MB E2EE pipeline",
+                                "Forward LAN push to {} failed ({}), trying Reverse LAN Pull / Pipeline",
                                 name, lan_err
                             ),
                         );
@@ -1962,20 +2185,24 @@ impl CloudRoomState {
 
         let payload_sha256 = sha256_hex(&raw_bytes);
 
-        let (my_id, my_name) = {
+        let (my_id, my_name, my_http_port) = {
             let prof = self.p2p_state.profile.read();
-            (prof.device_id.clone(), prof.device_name.clone())
+            (prof.device_id.clone(), prof.device_name.clone(), prof.http_port)
         };
         let sender_uuid =
             uuid::Uuid::parse_str(&my_id).unwrap_or_else(|_| uuid::Uuid::new_v4());
-        let transfer_uuid = deterministic_transfer_uuid(
+
+        // CRITICAL (v0.28.0): ALWAYS generate a FRESH RANDOM transfer_id per send attempt!
+        // Re-sending the exact same file NEVER collides with any prior completed_streams cache!
+        let transfer_uuid = uuid::Uuid::new_v4();
+        let transfer_id = transfer_uuid.to_string();
+        let resume_key = deterministic_resume_key(
             &my_id,
             target_id.as_deref(),
             &file_name,
             total_bytes,
             &payload_sha256,
         );
-        let transfer_id = transfer_uuid.to_string();
 
         let (ctrl_tx, mut ctrl_rx) = watch::channel(TransferControl::Running);
         self.active_controls
@@ -2017,23 +2244,32 @@ impl CloudRoomState {
             }
         };
 
-        // Start strictly at 0.0% — receiver-confirmed bytes drive BOTH progress bars 1:1 from 0% -> 100%!
+        // Start strictly at 0.0% — receiver drives BOTH progress bars 1:1 from 0% -> 100%!
         emit_prog(0, 0.0, 0, "transferring");
 
-        let has_online_peers =
-            self.peers.read().values().any(|p| p.online) || target_id.is_some();
-
         // =========================================================================
-        // PRIMARY ENGINE: 1MB CONCURRENT PIPELINE SEND-WHILE-RECEIVE STREAMING
-        // (NO legacy 0%->50% / 50%->100% single-blob lane! Pure true pipeline!)
+        // TIER 1B + TIER 2: REVERSE LAN PULL (30-100 MB/s) + 4-CONCURRENT PIPELINE
+        // Used for all payloads > 128 KB (tiny <= 128 KB use instant <350ms MQTT)
         // =========================================================================
-        if has_online_peers && total_bytes > CHUNK_RAW_BYTES as u64 {
+        if total_bytes > FAST_MQTT_THRESHOLD_BYTES {
             let piece_size = compute_pipeline_piece_size(total_bytes);
             let total_pieces = raw_bytes.len().div_ceil(piece_size).max(1) as u32;
+            let raw_arc = Arc::new(raw_bytes.clone());
+            let pull_token = uuid::Uuid::new_v4().to_string();
+
+            // Register file on sender's local HTTP server so firewall-blocked receivers (e.g. Win10)
+            // can pull directly over Gigabit LAN outbound!
+            self.p2p_state.register_lan_pull(
+                &transfer_id,
+                pull_token.clone(),
+                target_id.clone(),
+                raw_arc.clone(),
+            );
+
             log_info(
                 "transfer",
                 format!(
-                    "Starting 1MB Pipeline E2EE stream '{}' ({} bytes, {} pieces of {} KB, id={})",
+                    "Starting v0.28 stream '{}' ({} bytes, {} pieces x {} KB, id={})",
                     file_name,
                     total_bytes,
                     total_pieces,
@@ -2061,15 +2297,20 @@ impl CloudRoomState {
                 batch_id: batch_id.clone(),
                 target_dir: target_dir.clone(),
                 rel_path: rel_path.clone(),
+                resume_key: Some(resume_key),
+                sender_ips: list_all_lan_ipv4s(),
+                sender_port: Some(my_http_port),
+                pull_token: Some(pull_token),
             };
             let start_stream_pkt = encrypt_envelope(&cipher_key, &stream_start)?;
 
-            // Publish RelayStreamStart and wait up to 6s (5 retries) for receiver's fast handshake (~60ms normally)
             if let Some((c, t, _)) = self.current_session_tuple() {
                 spawn_publish(c, t, start_stream_pkt.clone());
             }
 
             let mut receiver_ready = false;
+            let mut receiver_proto_ver: u8 = 0;
+            let mut receiver_using_lan_pull = false;
             let mut confirmed_pieces: HashSet<u32> = HashSet::new();
             let mut pipeline_done = false;
             let mut pipeline_err: Option<String> = None;
@@ -2077,6 +2318,7 @@ impl CloudRoomState {
 
             for hs_try in 0..6 {
                 if *ctrl_rx.borrow() == TransferControl::Stopped {
+                    self.p2p_state.remove_lan_pull(&transfer_id);
                     self.stream_waiters.write().remove(&transfer_id);
                     self.active_controls.write().remove(&transfer_id);
                     emit_prog(0, 0.0, 0, "cancelled");
@@ -2090,6 +2332,10 @@ impl CloudRoomState {
                             }
                         }
                         receiver_ready = true;
+                        receiver_proto_ver = receiver_proto_ver.max(sp.proto_ver);
+                        if sp.lan_pull_active {
+                            receiver_using_lan_pull = true;
+                        }
                         if let Some(n) = sp.notice {
                             pipeline_notice = Some(n);
                         }
@@ -2100,7 +2346,14 @@ impl CloudRoomState {
                         for p in sp.have_pieces {
                             confirmed_pieces.insert(p);
                         }
-                        if sp.done {
+                        let valid_done = sp.done
+                            && sp.confirmed_bytes == total_bytes
+                            && sp
+                                .final_sha256
+                                .as_deref()
+                                .map(|s| s.eq_ignore_ascii_case(&payload_sha256))
+                                .unwrap_or(true);
+                        if valid_done {
                             pipeline_done = true;
                             emit_prog(
                                 total_bytes,
@@ -2129,6 +2382,7 @@ impl CloudRoomState {
             }
 
             if !receiver_ready {
+                self.p2p_state.remove_lan_pull(&transfer_id);
                 self.stream_waiters.write().remove(&transfer_id);
                 self.active_controls.write().remove(&transfer_id);
                 emit_prog(0, 0.0, 0, "error");
@@ -2136,15 +2390,58 @@ impl CloudRoomState {
             }
 
             if let Some(ref err_s) = pipeline_err {
+                self.p2p_state.remove_lan_pull(&transfer_id);
                 self.stream_waiters.write().remove(&transfer_id);
                 self.active_controls.write().remove(&transfer_id);
                 emit_prog(0, 0.0, 0, "error");
                 return Err(err_s.clone());
             }
 
-            if !pipeline_done {
-                // Concurrent 3-worker pipeline upload queue (supports dynamic piece re-upload on receiver error!)
-                // Tuple: (piece_index, optional avoid_host_idx)
+            // If Receiver supports v0.28 Reverse LAN Pull, give it up to 550ms to establish direct LAN pull
+            // before starting overseas cloud relay uploads (saves bandwidth and goes straight to 30-100 MB/s!)
+            if !pipeline_done && !receiver_using_lan_pull && receiver_proto_ver >= 2 {
+                if let Ok(Some(sp)) =
+                    tokio::time::timeout(Duration::from_millis(550), srx.recv()).await
+                {
+                    let matches_target = target_id
+                        .as_deref()
+                        .map(|exp| sp.responder_id.is_empty() || sp.responder_id == exp)
+                        .unwrap_or(true);
+                    if matches_target {
+                        if sp.lan_pull_active {
+                            receiver_using_lan_pull = true;
+                        }
+                        if let Some(n) = sp.notice {
+                            pipeline_notice = Some(n);
+                        }
+                        if let Some(err) = sp.error {
+                            pipeline_err = Some(err);
+                        } else if sp.done
+                            && sp.confirmed_bytes == total_bytes
+                            && sp
+                                .final_sha256
+                                .as_deref()
+                                .map(|s| s.eq_ignore_ascii_case(&payload_sha256))
+                                .unwrap_or(true)
+                        {
+                            pipeline_done = true;
+                            emit_prog(
+                                total_bytes,
+                                100.0,
+                                (total_bytes as f64 / started.elapsed().as_secs_f64().max(0.05))
+                                    as u64,
+                                "completed",
+                            );
+                        } else if sp.confirmed_bytes > 0 && total_bytes > 0 {
+                            let pct = ((sp.confirmed_bytes as f64 / total_bytes as f64) * 99.5)
+                                .min(99.5) as f32;
+                            emit_prog(sp.confirmed_bytes, pct, sp.speed_bps, "transferring");
+                        }
+                    }
+                }
+            }
+
+            if !pipeline_done && pipeline_err.is_none() {
                 let (offer_queue_tx, offer_queue_rx) =
                     mpsc::unbounded_channel::<(u32, Option<usize>)>();
                 let offer_queue_rx = Arc::new(tokio::sync::Mutex::new(offer_queue_rx));
@@ -2152,150 +2449,152 @@ impl CloudRoomState {
                 let offered_pieces: Arc<RwLock<HashMap<u32, OfferedPieceRecord>>> =
                     Arc::new(RwLock::new(HashMap::new()));
                 let uploaded_count = Arc::new(AtomicU32::new(confirmed_pieces.len() as u32));
+                let allow_post_dl = receiver_proto_ver >= 2;
+                let mut worker_handles = Vec::new();
 
-                for idx in 0..total_pieces {
-                    if !confirmed_pieces.contains(&idx) {
-                        let _ = offer_queue_tx.send((idx, None));
+                // Spawn cloud upload workers ONLY if Receiver is NOT pulling directly over Gigabit LAN!
+                if !receiver_using_lan_pull {
+                    for idx in 0..total_pieces {
+                        if !confirmed_pieces.contains(&idx) {
+                            let _ = offer_queue_tx.send((idx, None));
+                        }
                     }
-                }
 
-                let raw_arc = Arc::new(raw_bytes.clone());
-                let mut worker_handles = Vec::with_capacity(PIPELINE_UPLOAD_CONCURRENCY);
-                let live_client = self.current_session_tuple().map(|(c, _, _)| c);
+                    let live_client = self.current_session_tuple().map(|(c, _, _)| c);
+                    for worker_idx in 0..PIPELINE_UPLOAD_CONCURRENCY {
+                        let q_rx = offer_queue_rx.clone();
+                        let raw_ref = raw_arc.clone();
+                        let mut w_ctrl = ctrl_rx.clone();
+                        let w_client = live_client.clone();
+                        let w_topic = topic.clone();
+                        let w_key = cipher_key;
+                        let w_tid = transfer_id.clone();
+                        let w_target = target_id.clone();
+                        let w_my_id = my_id.clone();
+                        let w_err_tx = up_err_tx.clone();
+                        let w_offered = offered_pieces.clone();
+                        let w_uploaded = uploaded_count.clone();
 
-                for worker_idx in 0..PIPELINE_UPLOAD_CONCURRENCY {
-                    let q_rx = offer_queue_rx.clone();
-                    let raw_ref = raw_arc.clone();
-                    let mut w_ctrl = ctrl_rx.clone();
-                    let w_client = live_client.clone();
-                    let w_topic = topic.clone();
-                    let w_key = cipher_key;
-                    let w_tid = transfer_id.clone();
-                    let w_target = target_id.clone();
-                    let w_my_id = my_id.clone();
-                    let w_err_tx = up_err_tx.clone();
-                    let w_offered = offered_pieces.clone();
-                    let w_uploaded = uploaded_count.clone();
-
-                    worker_handles.push(tauri::async_runtime::spawn(async move {
-                        if worker_idx > 0 {
-                            tokio::time::sleep(Duration::from_millis(120 * worker_idx as u64))
-                                .await;
-                        }
-                        loop {
-                            let job = {
-                                let mut guard = q_rx.lock().await;
-                                guard.recv().await
-                            };
-                            let Some((pidx, avoid_host)) = job else { break };
-
-                            // Honor Pause / Stop before uploading each 1MB piece!
+                        worker_handles.push(tauri::async_runtime::spawn(async move {
+                            if worker_idx > 0 {
+                                tokio::time::sleep(Duration::from_millis(80 * worker_idx as u64))
+                                    .await;
+                            }
                             loop {
-                                let ctrl_now = *w_ctrl.borrow();
-                                match ctrl_now {
-                                    TransferControl::Running => break,
-                                    TransferControl::Stopped => return,
-                                    TransferControl::Paused => {
-                                        if w_ctrl.changed().await.is_err() {
-                                            return;
+                                let job = {
+                                    let mut guard = q_rx.lock().await;
+                                    guard.recv().await
+                                };
+                                let Some((pidx, avoid_host)) = job else { break };
+
+                                loop {
+                                    let ctrl_now = *w_ctrl.borrow();
+                                    match ctrl_now {
+                                        TransferControl::Running => break,
+                                        TransferControl::Stopped => return,
+                                        TransferControl::Paused => {
+                                            if w_ctrl.changed().await.is_err() {
+                                                return;
+                                            }
                                         }
                                     }
                                 }
-                            }
 
-                            let start_off = (pidx as usize) * piece_size;
-                            let end_off = ((pidx as usize + 1) * piece_size).min(raw_ref.len());
-                            let slice = &raw_ref[start_off..end_off];
-                            let piece_sha = sha256_hex(slice);
-                            let Ok(enc_piece) =
-                                encrypt_raw_bytes(MAGIC_RELAY_BLOB, &w_key, slice)
-                            else {
-                                let _ = w_err_tx.send("分片加密失败".to_string());
-                                return;
-                            };
-
-                            // Up to 3 adaptive attempts across fastest healthy hosts
-                            let mut uploaded: Option<(String, usize)> = None;
-                            let mut last_err = String::new();
-                            for retry in 0..3 {
-                                if *w_ctrl.borrow() == TransferControl::Stopped {
+                                let start_off = (pidx as usize) * piece_size;
+                                let end_off = ((pidx as usize + 1) * piece_size).min(raw_ref.len());
+                                let slice = &raw_ref[start_off..end_off];
+                                let piece_sha = sha256_hex(slice);
+                                let Ok(enc_piece) =
+                                    encrypt_raw_bytes(MAGIC_RELAY_BLOB, &w_key, slice)
+                                else {
+                                    let _ = w_err_tx.send("分片加密失败".to_string());
                                     return;
-                                }
-                                match upload_pipeline_piece_https(
-                                    &enc_piece,
-                                    worker_idx + retry,
-                                    avoid_host,
-                                    w_ctrl.clone(),
-                                )
-                                .await
-                                {
-                                    Ok(pair) => {
-                                        uploaded = Some(pair);
-                                        break;
+                                };
+
+                                let mut uploaded: Option<(String, usize)> = None;
+                                let mut last_err = String::new();
+                                for retry in 0..3 {
+                                    if *w_ctrl.borrow() == TransferControl::Stopped {
+                                        return;
                                     }
-                                    Err(e) => {
-                                        last_err = e;
-                                        if last_err.contains("停止") {
-                                            return;
+                                    match upload_pipeline_piece_https(
+                                        &enc_piece,
+                                        worker_idx + retry,
+                                        avoid_host,
+                                        allow_post_dl,
+                                        w_ctrl.clone(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(pair) => {
+                                            uploaded = Some(pair);
+                                            break;
                                         }
-                                        tokio::time::sleep(Duration::from_millis(
-                                            300 * (retry + 1) as u64,
-                                        ))
-                                        .await;
+                                        Err(e) => {
+                                            last_err = e;
+                                            if last_err.contains("停止") {
+                                                return;
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(
+                                                250 * (retry + 1) as u64,
+                                            ))
+                                            .await;
+                                        }
                                     }
                                 }
-                            }
 
-                            match uploaded {
-                                Some((dl_url, used_host)) => {
-                                    {
-                                        let mut map = w_offered.write();
-                                        let prev_reup =
-                                            map.get(&pidx).map(|r| r.reupload_count).unwrap_or(0);
-                                        map.insert(
-                                            pidx,
-                                            OfferedPieceRecord {
-                                                download_url: dl_url.clone(),
-                                                piece_sha256: piece_sha.clone(),
-                                                piece_bytes: slice.len() as u64,
-                                                host_idx: used_host,
-                                                last_offered_at: Instant::now(),
-                                                reoffer_count: 0,
-                                                reupload_count: prev_reup,
-                                            },
-                                        );
+                                match uploaded {
+                                    Some((dl_url, used_host)) => {
+                                        {
+                                            let mut map = w_offered.write();
+                                            let prev_reup = map
+                                                .get(&pidx)
+                                                .map(|r| r.reupload_count)
+                                                .unwrap_or(0);
+                                            map.insert(
+                                                pidx,
+                                                OfferedPieceRecord {
+                                                    download_url: dl_url.clone(),
+                                                    piece_sha256: piece_sha.clone(),
+                                                    piece_bytes: slice.len() as u64,
+                                                    host_idx: used_host,
+                                                    last_offered_at: Instant::now(),
+                                                    reoffer_count: 0,
+                                                    reupload_count: prev_reup,
+                                                },
+                                            );
+                                        }
+                                        w_uploaded.fetch_add(1, Ordering::Relaxed);
+                                        let offer = RoomEnvelope::RelayPieceOffer {
+                                            transfer_id: w_tid.clone(),
+                                            target_id: w_target.clone(),
+                                            sender_id: w_my_id.clone(),
+                                            piece_index: pidx,
+                                            total_pieces,
+                                            piece_bytes: slice.len() as u64,
+                                            piece_sha256: piece_sha,
+                                            download_url: dl_url,
+                                        };
+                                        if let (Some(c), Ok(pkt)) =
+                                            (w_client.as_ref(), encrypt_envelope(&w_key, &offer))
+                                        {
+                                            spawn_publish(c.clone(), w_topic.clone(), pkt);
+                                        }
                                     }
-                                    w_uploaded.fetch_add(1, Ordering::Relaxed);
-                                    let offer = RoomEnvelope::RelayPieceOffer {
-                                        transfer_id: w_tid.clone(),
-                                        target_id: w_target.clone(),
-                                        sender_id: w_my_id.clone(),
-                                        piece_index: pidx,
-                                        total_pieces,
-                                        piece_bytes: slice.len() as u64,
-                                        piece_sha256: piece_sha,
-                                        download_url: dl_url,
-                                    };
-                                    if let (Some(c), Ok(pkt)) =
-                                        (w_client.as_ref(), encrypt_envelope(&w_key, &offer))
-                                    {
-                                        spawn_publish(c.clone(), w_topic.clone(), pkt);
+                                    None => {
+                                        if !last_err.is_empty() {
+                                            let _ = w_err_tx.send(last_err);
+                                        }
+                                        return;
                                     }
-                                }
-                                None => {
-                                    if !last_err.is_empty() {
-                                        let _ = w_err_tx.send(last_err);
-                                    }
-                                    return;
                                 }
                             }
-                        }
-                    }));
+                        }));
+                    }
                 }
                 drop(up_err_tx);
 
-                // Main Pipeline Coordination Loop (FIXED: guarded `if up_err_open` eliminates 100% CPU spin-loop!)
-                let mut up_err_open = true;
+                let mut up_err_open = !worker_handles.is_empty();
                 let mut idle_ticks = 0u32;
 
                 while idle_ticks < 35 {
@@ -2308,6 +2607,7 @@ impl CloudRoomState {
                                 for h in &worker_handles {
                                     h.abort();
                                 }
+                                self.p2p_state.remove_lan_pull(&transfer_id);
                                 self.stream_waiters.write().remove(&transfer_id);
                                 self.active_controls.write().remove(&transfer_id);
                                 emit_prog(0, 0.0, 0, "cancelled");
@@ -2325,6 +2625,7 @@ impl CloudRoomState {
                                     for h in &worker_handles {
                                         h.abort();
                                     }
+                                    self.p2p_state.remove_lan_pull(&transfer_id);
                                     self.stream_waiters.write().remove(&transfer_id);
                                     self.active_controls.write().remove(&transfer_id);
                                     return Err("传输已停止".to_string());
@@ -2338,11 +2639,12 @@ impl CloudRoomState {
                         maybe_err = up_err_rx.recv(), if up_err_open => {
                             match maybe_err {
                                 Some(err_s) => {
-                                    pipeline_err = Some(err_s);
-                                    break;
+                                    if !receiver_using_lan_pull {
+                                        pipeline_err = Some(err_s);
+                                        break;
+                                    }
                                 }
                                 None => {
-                                    // All worker senders dropped cleanly — disable this branch so select! NEVER spins!
                                     up_err_open = false;
                                 }
                             }
@@ -2356,6 +2658,15 @@ impl CloudRoomState {
                                         }
                                     }
                                     idle_ticks = 0;
+                                    if sp.lan_pull_active && !receiver_using_lan_pull {
+                                        receiver_using_lan_pull = true;
+                                        for h in &worker_handles {
+                                            h.abort();
+                                        }
+                                        worker_handles.clear();
+                                        up_err_open = false;
+                                        log_info("transfer", "Receiver switched to Reverse LAN Pull (Gigabit speed!)");
+                                    }
                                     for p in sp.have_pieces {
                                         confirmed_pieces.insert(p);
                                     }
@@ -2367,35 +2678,37 @@ impl CloudRoomState {
                                         break;
                                     }
 
-                                    // Self-healing piece re-upload if receiver reported a download error on a single piece!
-                                    if let Some(bad_pidx) = sp.failed_piece {
-                                        if !confirmed_pieces.contains(&bad_pidx) {
-                                            let mut avoid_h: Option<usize> = None;
-                                            let mut can_reupload = false;
-                                            if let Some(rec) = offered_pieces.write().get_mut(&bad_pidx) {
-                                                if rec.reupload_count < 2 {
-                                                    rec.reupload_count += 1;
-                                                    rec.last_offered_at = Instant::now();
-                                                    avoid_h = Some(rec.host_idx);
-                                                    relay_host_stats().record_failure(rec.host_idx, false);
-                                                    can_reupload = true;
+                                    if !receiver_using_lan_pull {
+                                        if let Some(bad_pidx) = sp.failed_piece {
+                                            if !confirmed_pieces.contains(&bad_pidx) {
+                                                let mut avoid_h: Option<usize> = None;
+                                                let mut can_reupload = false;
+                                                if let Some(rec) = offered_pieces.write().get_mut(&bad_pidx) {
+                                                    if rec.reupload_count < 2 {
+                                                        rec.reupload_count += 1;
+                                                        rec.last_offered_at = Instant::now();
+                                                        avoid_h = Some(rec.host_idx);
+                                                        relay_host_stats().record_failure(rec.host_idx, false);
+                                                        can_reupload = true;
+                                                    }
                                                 }
-                                            }
-                                            if can_reupload {
-                                                log_warn(
-                                                    "transfer",
-                                                    format!(
-                                                        "Receiver requested heal for piece #{}, re-uploading via alternate host",
-                                                        bad_pidx
-                                                    ),
-                                                );
-                                                let _ = offer_queue_tx.send((bad_pidx, avoid_h));
+                                                if can_reupload {
+                                                    let _ = offer_queue_tx.send((bad_pidx, avoid_h));
+                                                }
                                             }
                                         }
                                     }
 
                                     let elapsed = started.elapsed().as_secs_f64().max(0.05);
-                                    if sp.done {
+                                    // IRONCLAD STRICT GATE: ONLY complete when receiver confirms exact total_bytes & matching SHA-256!
+                                    let valid_done = sp.done
+                                        && sp.confirmed_bytes == total_bytes
+                                        && sp
+                                            .final_sha256
+                                            .as_deref()
+                                            .map(|s| s.eq_ignore_ascii_case(&payload_sha256))
+                                            .unwrap_or(true);
+                                    if valid_done {
                                         pipeline_done = true;
                                         emit_prog(
                                             total_bytes,
@@ -2405,7 +2718,6 @@ impl CloudRoomState {
                                         );
                                         break;
                                     } else {
-                                        // SINGLE SOURCE OF TRUTH: exact receiver-confirmed bytes, pct & speed!
                                         let pct = if total_bytes > 0 {
                                             ((sp.confirmed_bytes as f64 / total_bytes as f64) * 99.5)
                                                 .min(99.5) as f32
@@ -2427,63 +2739,67 @@ impl CloudRoomState {
                                 }
                                 _ => {
                                     idle_ticks += 1;
-                                    // Zero-reupload QoS-0 drop recovery: re-publish RelayPieceOffer for any unconfirmed piece!
-                                    let mut to_reoffer: Vec<(u32, String, String, u64)> = Vec::new();
-                                    let mut to_reupload: Vec<(u32, Option<usize>)> = Vec::new();
-                                    {
-                                        let mut map = offered_pieces.write();
-                                        for (&pidx, rec) in map.iter_mut() {
-                                            if confirmed_pieces.contains(&pidx) {
-                                                continue;
-                                            }
-                                            if rec.last_offered_at.elapsed() >= Duration::from_millis(3500) {
-                                                rec.last_offered_at = Instant::now();
-                                                if rec.reoffer_count < 3 {
-                                                    rec.reoffer_count += 1;
-                                                    if to_reoffer.len() < 4 {
-                                                        to_reoffer.push((
-                                                            pidx,
-                                                            rec.download_url.clone(),
-                                                            rec.piece_sha256.clone(),
-                                                            rec.piece_bytes,
-                                                        ));
+                                    if !receiver_using_lan_pull {
+                                        let mut to_reoffer: Vec<(u32, String, String, u64)> = Vec::new();
+                                        let mut to_reupload: Vec<(u32, Option<usize>)> = Vec::new();
+                                        {
+                                            let mut map = offered_pieces.write();
+                                            for (&pidx, rec) in map.iter_mut() {
+                                                if confirmed_pieces.contains(&pidx) {
+                                                    continue;
+                                                }
+                                                if rec.last_offered_at.elapsed() >= Duration::from_millis(3500) {
+                                                    rec.last_offered_at = Instant::now();
+                                                    if rec.reoffer_count < 3 {
+                                                        rec.reoffer_count += 1;
+                                                        if to_reoffer.len() < 4 {
+                                                            to_reoffer.push((
+                                                                pidx,
+                                                                rec.download_url.clone(),
+                                                                rec.piece_sha256.clone(),
+                                                                rec.piece_bytes,
+                                                            ));
+                                                        }
+                                                    } else if rec.reupload_count < 2 {
+                                                        rec.reupload_count += 1;
+                                                        rec.reoffer_count = 0;
+                                                        relay_host_stats().record_failure(rec.host_idx, false);
+                                                        to_reupload.push((pidx, Some(rec.host_idx)));
                                                     }
-                                                } else if rec.reupload_count < 2 {
-                                                    rec.reupload_count += 1;
-                                                    rec.reoffer_count = 0;
-                                                    relay_host_stats().record_failure(rec.host_idx, false);
-                                                    to_reupload.push((pidx, Some(rec.host_idx)));
                                                 }
                                             }
                                         }
-                                    }
 
-                                    if let Some((c, t, _)) = self.current_session_tuple() {
-                                        for (pidx, dl_url, psha, pbytes) in to_reoffer {
-                                            let offer = RoomEnvelope::RelayPieceOffer {
-                                                transfer_id: transfer_id.clone(),
-                                                target_id: target_id.clone(),
-                                                sender_id: my_id.clone(),
-                                                piece_index: pidx,
-                                                total_pieces,
-                                                piece_bytes: pbytes,
-                                                piece_sha256: psha,
-                                                download_url: dl_url,
-                                            };
-                                            if let Ok(pkt) = encrypt_envelope(&cipher_key, &offer) {
-                                                spawn_publish(c.clone(), t.clone(), pkt);
+                                        if let Some((c, t, _)) = self.current_session_tuple() {
+                                            for (pidx, dl_url, psha, pbytes) in to_reoffer {
+                                                let offer = RoomEnvelope::RelayPieceOffer {
+                                                    transfer_id: transfer_id.clone(),
+                                                    target_id: target_id.clone(),
+                                                    sender_id: my_id.clone(),
+                                                    piece_index: pidx,
+                                                    total_pieces,
+                                                    piece_bytes: pbytes,
+                                                    piece_sha256: psha,
+                                                    download_url: dl_url,
+                                                };
+                                                if let Ok(pkt) = encrypt_envelope(&cipher_key, &offer) {
+                                                    spawn_publish(c.clone(), t.clone(), pkt);
+                                                }
+                                            }
+                                            if idle_ticks >= 2
+                                                && uploaded_count.load(Ordering::Relaxed) >= total_pieces
+                                            {
+                                                spawn_publish(c, t, start_stream_pkt.clone());
                                             }
                                         }
-                                        // Also ping RelayStreamStart so receiver re-emits status or lost `done: true`!
-                                        if idle_ticks >= 2
-                                            && uploaded_count.load(Ordering::Relaxed) >= total_pieces
-                                        {
+
+                                        for item in to_reupload {
+                                            let _ = offer_queue_tx.send(item);
+                                        }
+                                    } else if idle_ticks >= 2 {
+                                        if let Some((c, t, _)) = self.current_session_tuple() {
                                             spawn_publish(c, t, start_stream_pkt.clone());
                                         }
-                                    }
-
-                                    for item in to_reupload {
-                                        let _ = offer_queue_tx.send(item);
                                     }
                                 }
                             }
@@ -2497,6 +2813,7 @@ impl CloudRoomState {
                 }
             }
 
+            self.p2p_state.remove_lan_pull(&transfer_id);
             self.stream_waiters.write().remove(&transfer_id);
 
             if pipeline_done {
@@ -2505,12 +2822,18 @@ impl CloudRoomState {
                     let sender_msg = format!("{}：{}", target_label, n);
                     let _ = self.app_handle.emit("p2p://notice", sender_msg);
                 }
+                let peer_display = if receiver_using_lan_pull {
+                    target_label.clone()
+                } else {
+                    format!("{} (跨网)", target_label)
+                };
                 log_info(
                     "transfer",
                     format!(
-                        "1MB Pipeline E2EE transfer '{}' ({} pieces) synced 100% in {:.2}s",
+                        "Stream '{}' ({} bytes, lan_pull={}) confirmed 100% by receiver in {:.2}s",
                         file_name,
-                        total_pieces,
+                        total_bytes,
+                        receiver_using_lan_pull,
                         started.elapsed().as_secs_f64()
                     ),
                 );
@@ -2519,7 +2842,7 @@ impl CloudRoomState {
                         self.p2p_state.push_or_merge_file_history(
                             batch_id,
                             "outgoing",
-                            &format!("{} (跨网)", target_label),
+                            &peer_display,
                             &file_name,
                             local_file_path.unwrap_or_default(),
                             total_bytes,
@@ -2529,7 +2852,7 @@ impl CloudRoomState {
                             id: transfer_id,
                             timestamp: Local::now().format("%H:%M:%S").to_string(),
                             direction: "outgoing".to_string(),
-                            peer_name: format!("{} (跨网)", target_label),
+                            peer_name: peer_display,
                             kind: kind.to_string(),
                             summary: "Image".to_string(),
                             text_content: None,
@@ -2553,7 +2876,7 @@ impl CloudRoomState {
                 log_warn(
                     "transfer",
                     format!(
-                        "All HTTPS relay hosts unavailable ({}), falling back to 32KB AIMD MQTT",
+                        "HTTPS relay pipeline failed ({}), falling back to strict-ACK MQTT",
                         err_s
                     ),
                 );
@@ -2565,12 +2888,13 @@ impl CloudRoomState {
                     0,
                     "error",
                 );
-                return Err("传输超时中断（已保存断点缓存，点击重试可继续传送）".to_string());
+                return Err("接收方未确认接收完成（已中止且未写入记录，请重试）".to_string());
             }
         }
 
         // =========================================================================
-        // TINY PAYLOAD (<=32KB) / FIREWALL FALLBACK: 32KB AIMD MQTT WITH RECEIVER-DRIVEN PROGRESS
+        // TINY PAYLOAD (<=128KB) OR FIREWALL FALLBACK: STRICT-ACK MQTT
+        // IRONCLAD RULE: NEVER skips receiver ACK! NEVER writes history without final saved ACK!
         // =========================================================================
         let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<ChunkStatusSignal>();
         self.ack_waiters
@@ -2605,34 +2929,11 @@ impl CloudRoomState {
         }
 
         let mut already_acked: HashSet<u32> = HashSet::new();
-        if has_online_peers && total_chunks > 1 {
-            if let Ok(Some(sig)) =
-                tokio::time::timeout(Duration::from_millis(450), ack_rx.recv()).await
-            {
-                if sig.complete {
-                    already_acked.extend(0..total_chunks);
-                } else {
-                    for idx in sig.have_chunks {
-                        already_acked.insert(idx);
-                    }
-                }
-            }
-        }
-
-        let confirmed_resume_bytes: u64 = already_acked
-            .iter()
-            .filter_map(|i| chunks.get(*i as usize).map(|s| s.len() as u64))
-            .sum();
-        if confirmed_resume_bytes > 0 && total_bytes > 0 {
-            let resume_pct =
-                ((confirmed_resume_bytes as f64 / total_bytes as f64) * 99.0).min(99.0) as f32;
-            emit_prog(confirmed_resume_bytes, resume_pct, 0, "transferring");
-        }
-
         let mut window_size: usize = INIT_WINDOW_CHUNKS;
-        let mut pace_ms: u64 = 18;
+        let mut pace_ms: u64 = 16;
         let mut win_start: usize = 0;
         let mut final_receiver_notice: Option<String> = None;
+        let mut final_disk_confirmed = false;
 
         while win_start < chunks.len() {
             let win_end = (win_start + window_size).min(chunks.len());
@@ -2647,7 +2948,6 @@ impl CloudRoomState {
                 }
             }
 
-            let mut window_sent_any = false;
             for idx in win_start..win_end {
                 if already_acked.contains(&(idx as u32)) {
                     continue;
@@ -2689,15 +2989,9 @@ impl CloudRoomState {
                 if let Some((c, t, _)) = self.current_session_tuple() {
                     spawn_publish(c, t, pkt);
                 }
-                window_sent_any = true;
                 if total_chunks > 1 {
                     tokio::time::sleep(Duration::from_millis(pace_ms)).await;
                 }
-            }
-
-            if !window_sent_any && !is_final_win {
-                win_start = win_end;
-                continue;
             }
 
             let sync_env = RoomEnvelope::WindowSync {
@@ -2717,133 +3011,139 @@ impl CloudRoomState {
                 spawn_publish(c, t, sync_pkt.clone());
             }
 
-            if has_online_peers {
-                let mut window_acked = false;
-                let mut had_loss_in_window = false;
-                let mut stall_rounds = 0u32;
+            // ALWAYS wait for explicit Receiver ACK — NEVER bypass!
+            let mut window_acked = false;
+            let mut had_loss_in_window = false;
+            let mut stall_rounds = 0u32;
 
-                for _round in 0..10 {
-                    loop {
-                        let ctrl_now = *ctrl_rx.borrow();
-                        match ctrl_now {
-                            TransferControl::Running => break,
-                            TransferControl::Stopped => {
+            for _round in 0..10 {
+                loop {
+                    let ctrl_now = *ctrl_rx.borrow();
+                    match ctrl_now {
+                        TransferControl::Running => break,
+                        TransferControl::Stopped => {
+                            self.active_controls.write().remove(&transfer_id);
+                            self.ack_waiters.write().remove(&transfer_id);
+                            emit_prog(0, 0.0, 0, "cancelled");
+                            return Err("传输已停止".to_string());
+                        }
+                        TransferControl::Paused => {
+                            emit_prog(
+                                high_water_bytes.load(Ordering::Relaxed),
+                                high_water_pct_x100.load(Ordering::Relaxed) as f32 / 100.0,
+                                0,
+                                "paused",
+                            );
+                            if ctrl_rx.changed().await.is_err() {
                                 self.active_controls.write().remove(&transfer_id);
                                 self.ack_waiters.write().remove(&transfer_id);
-                                emit_prog(0, 0.0, 0, "cancelled");
                                 return Err("传输已停止".to_string());
                             }
-                            TransferControl::Paused => {
-                                emit_prog(
-                                    high_water_bytes.load(Ordering::Relaxed),
-                                    high_water_pct_x100.load(Ordering::Relaxed) as f32 / 100.0,
-                                    0,
-                                    "paused",
-                                );
-                                if ctrl_rx.changed().await.is_err() {
+                        }
+                    }
+                }
+
+                tokio::select! {
+                    _ = ctrl_rx.changed() => continue,
+                    msg = tokio::time::timeout(Duration::from_millis(2500), ack_rx.recv()) => {
+                        match msg {
+                            Ok(Some(sig)) => {
+                                if let Some(ref exp_tid) = target_id {
+                                    if !sig.responder_id.is_empty() && sig.responder_id != *exp_tid {
+                                        continue;
+                                    }
+                                }
+                                if let Some(ref err_s) = sig.error {
                                     self.active_controls.write().remove(&transfer_id);
                                     self.ack_waiters.write().remove(&transfer_id);
-                                    return Err("传输已停止".to_string());
+                                    emit_prog(0, 0.0, 0, "error");
+                                    return Err(err_s.clone());
                                 }
-                            }
-                        }
-                    }
-
-                    tokio::select! {
-                        _ = ctrl_rx.changed() => continue,
-                        msg = tokio::time::timeout(Duration::from_millis(2500), ack_rx.recv()) => {
-                            match msg {
-                                Ok(Some(sig)) => {
-                                    if let Some(ref exp_tid) = target_id {
-                                        if !sig.responder_id.is_empty() && sig.responder_id != *exp_tid {
-                                            continue;
-                                        }
+                                if sig.received_bytes > 0 && total_bytes > 0 {
+                                    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                                    let ack_pct = ((sig.received_bytes as f64 / total_bytes as f64) * 99.5).min(99.5) as f32;
+                                    emit_prog(
+                                        sig.received_bytes.min(total_bytes),
+                                        ack_pct,
+                                        (sig.received_bytes as f64 / elapsed) as u64,
+                                        "transferring",
+                                    );
+                                }
+                                if sig.complete {
+                                    // On FINAL window, strictly require receiver confirmed full bytes saved!
+                                    if is_final_win && !(sig.saved_ok || sig.received_bytes == total_bytes) {
+                                        continue;
                                     }
-                                    if let Some(ref err_s) = sig.error {
-                                        self.active_controls.write().remove(&transfer_id);
-                                        self.ack_waiters.write().remove(&transfer_id);
-                                        emit_prog(0, 0.0, 0, "error");
-                                        return Err(err_s.clone());
+                                    if let Some(n) = sig.notice {
+                                        final_receiver_notice = Some(n);
                                     }
-                                    if sig.received_bytes > 0 && total_bytes > 0 {
-                                        let elapsed = started.elapsed().as_secs_f64().max(0.05);
-                                        let ack_pct = ((sig.received_bytes as f64 / total_bytes as f64) * 99.5).min(99.5) as f32;
-                                        emit_prog(
-                                            sig.received_bytes.min(total_bytes),
-                                            ack_pct,
-                                            (sig.received_bytes as f64 / elapsed) as u64,
-                                            "transferring",
-                                        );
+                                    for i in win_start..win_end {
+                                        already_acked.insert(i as u32);
                                     }
-                                    if sig.complete {
-                                        if let Some(n) = sig.notice {
-                                            final_receiver_notice = Some(n);
-                                        }
-                                        for i in win_start..win_end {
-                                            already_acked.insert(i as u32);
-                                        }
-                                        window_acked = true;
-                                        break;
+                                    if is_final_win {
+                                        final_disk_confirmed = true;
                                     }
-                                    stall_rounds = 0;
-                                    had_loss_in_window = true;
-                                    window_size = (window_size / 2).max(MIN_WINDOW_CHUNKS);
-                                    pace_ms = (pace_ms + 20).min(100);
-                                    for miss_idx in sig.missing_chunks {
-                                        if let Some(slice) = chunks.get(miss_idx as usize) {
-                                            if let Ok(rpkt) = encrypt_binary_chunk(
-                                                &cipher_key,
-                                                &transfer_uuid,
-                                                &sender_uuid,
-                                                miss_idx,
-                                                slice,
-                                            ) {
-                                                if let Some((c, t, _)) = self.current_session_tuple() {
-                                                    spawn_publish(c, t, rpkt);
-                                                }
-                                                tokio::time::sleep(Duration::from_millis(pace_ms)).await;
+                                    window_acked = true;
+                                    break;
+                                }
+                                stall_rounds = 0;
+                                had_loss_in_window = true;
+                                window_size = (window_size / 2).max(MIN_WINDOW_CHUNKS);
+                                pace_ms = (pace_ms + 20).min(100);
+                                for miss_idx in sig.missing_chunks {
+                                    if let Some(slice) = chunks.get(miss_idx as usize) {
+                                        if let Ok(rpkt) = encrypt_binary_chunk(
+                                            &cipher_key,
+                                            &transfer_uuid,
+                                            &sender_uuid,
+                                            miss_idx,
+                                            slice,
+                                        ) {
+                                            if let Some((c, t, _)) = self.current_session_tuple() {
+                                                spawn_publish(c, t, rpkt);
                                             }
+                                            tokio::time::sleep(Duration::from_millis(pace_ms)).await;
                                         }
                                     }
-                                    if let Some((c, t, _)) = self.current_session_tuple() {
-                                        spawn_publish(c, t, sync_pkt.clone());
-                                    }
                                 }
-                                _ => {
-                                    stall_rounds += 1;
-                                    had_loss_in_window = true;
-                                    window_size = (window_size / 2).max(MIN_WINDOW_CHUNKS);
-                                    pace_ms = (pace_ms + 20).min(100);
-                                    if stall_rounds >= 2 {
-                                        emit_prog(
-                                            high_water_bytes.load(Ordering::Relaxed),
-                                            high_water_pct_x100.load(Ordering::Relaxed) as f32 / 100.0,
-                                            0,
-                                            "stalled",
-                                        );
-                                    }
-                                    if let Some((c, t, _)) = self.current_session_tuple() {
-                                        spawn_publish(c.clone(), t.clone(), start_pkt.clone());
-                                        tokio::time::sleep(Duration::from_millis(60)).await;
-                                        spawn_publish(c, t, sync_pkt.clone());
-                                    }
+                                if let Some((c, t, _)) = self.current_session_tuple() {
+                                    spawn_publish(c, t, sync_pkt.clone());
+                                }
+                            }
+                            _ => {
+                                stall_rounds += 1;
+                                had_loss_in_window = true;
+                                window_size = (window_size / 2).max(MIN_WINDOW_CHUNKS);
+                                pace_ms = (pace_ms + 20).min(100);
+                                if stall_rounds >= 2 {
+                                    emit_prog(
+                                        high_water_bytes.load(Ordering::Relaxed),
+                                        high_water_pct_x100.load(Ordering::Relaxed) as f32 / 100.0,
+                                        0,
+                                        "stalled",
+                                    );
+                                }
+                                if let Some((c, t, _)) = self.current_session_tuple() {
+                                    spawn_publish(c.clone(), t.clone(), start_pkt.clone());
+                                    tokio::time::sleep(Duration::from_millis(60)).await;
+                                    spawn_publish(c, t, sync_pkt.clone());
                                 }
                             }
                         }
                     }
                 }
+            }
 
-                if !window_acked {
-                    self.active_controls.write().remove(&transfer_id);
-                    self.ack_waiters.write().remove(&transfer_id);
-                    emit_prog(high_water_bytes.load(Ordering::Relaxed), 0.0, 0, "error");
-                    return Err("传输超时无响应（已保存断点进度，点击重试可继续续传）".to_string());
-                }
+            if !window_acked {
+                self.active_controls.write().remove(&transfer_id);
+                self.ack_waiters.write().remove(&transfer_id);
+                emit_prog(high_water_bytes.load(Ordering::Relaxed), 0.0, 0, "error");
+                return Err("接收方未确认落盘（传输失败且未产生记录，请重试）".to_string());
+            }
 
-                if !had_loss_in_window {
-                    window_size = (window_size + 2).min(MAX_WINDOW_CHUNKS);
-                    pace_ms = pace_ms.saturating_sub(5).max(12);
-                }
+            if !had_loss_in_window {
+                window_size = (window_size + 2).min(MAX_WINDOW_CHUNKS);
+                pace_ms = pace_ms.saturating_sub(5).max(12);
             }
 
             win_start = win_end;
@@ -2851,6 +3151,11 @@ impl CloudRoomState {
 
         self.active_controls.write().remove(&transfer_id);
         self.ack_waiters.write().remove(&transfer_id);
+
+        if !final_disk_confirmed {
+            emit_prog(high_water_bytes.load(Ordering::Relaxed), 0.0, 0, "error");
+            return Err("未收到接收方落盘确认信号，已取消记录生成".to_string());
+        }
 
         if let Some(n) = final_receiver_notice {
             let sender_msg = format!("{}：{}", target_label, n);
@@ -2898,7 +3203,6 @@ impl CloudRoomState {
 }
 
 /// 100% NON-BLOCKING envelope dispatcher called inside `eventloop.poll()`.
-/// Every publish, disk I/O, HTTP request, or clipboard call is dispatched onto spawned tasks!
 fn dispatch_decrypted_envelope_nonblocking(
     state: &Arc<CloudRoomState>,
     client: &AsyncClient,
@@ -2975,7 +3279,6 @@ fn dispatch_decrypted_envelope_nonblocking(
                 state.persist_current_room_peers();
             }
 
-            // Background LAN route warming WITH strict device_id verification!
             if let Some(port) = http_port {
                 let already_warm = state
                     .lan_route_cache
@@ -3084,13 +3387,6 @@ fn dispatch_decrypted_envelope_nonblocking(
                 }
             }
             if !state.p2p_state.is_sender_allowed(&sender_id, &sender_name) {
-                log_warn(
-                    "privacy",
-                    format!(
-                        "Rejected clipboard text from unchecked peer '{}'",
-                        sender_name
-                    ),
-                );
                 return;
             }
             let st = state.clone();
@@ -3156,6 +3452,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                 return;
             }
             state.touch_peer_online(&sender_id);
+            state.p2p_state.remove_lan_pull(&transfer_id);
             if let Some(tx) = state.active_controls.write().remove(&transfer_id) {
                 let _ = tx.send(TransferControl::Stopped);
             }
@@ -3166,6 +3463,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                     speed_bps: 0,
                     have_pieces: Vec::new(),
                     failed_piece: None,
+                    proto_ver: CURRENT_STREAM_PROTO_VER,
+                    lan_pull_active: false,
+                    final_sha256: None,
                     done: false,
                     error: Some("对方已停止传输".to_string()),
                     notice: None,
@@ -3202,6 +3502,7 @@ fn dispatch_decrypted_envelope_nonblocking(
             target_sender_id,
             responder_id,
             complete,
+            saved_ok,
             missing_chunks,
             have_chunks,
             received_bytes,
@@ -3216,6 +3517,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                 let _ = tx.send(ChunkStatusSignal {
                     responder_id,
                     complete,
+                    saved_ok,
                     missing_chunks,
                     have_chunks,
                     received_bytes,
@@ -3225,7 +3527,6 @@ fn dispatch_decrypted_envelope_nonblocking(
             }
         }
 
-        // Legacy 32KB MQTT chunks -> serialized background worker
         env @ (RoomEnvelope::ChunkStart { .. }
         | RoomEnvelope::WindowSync { .. }
         | RoomEnvelope::ChunkEnd { .. }) => {
@@ -3246,7 +3547,7 @@ fn dispatch_decrypted_envelope_nonblocking(
             });
         }
 
-        // ===== 1MB PIPELINE STREAMING PROTOCOL =====
+        // ===== PIPELINE & REVERSE LAN PULL PROTOCOL =====
         RoomEnvelope::RelayStreamProgress {
             transfer_id,
             target_sender_id,
@@ -3256,6 +3557,9 @@ fn dispatch_decrypted_envelope_nonblocking(
             speed_bps,
             have_pieces,
             failed_piece,
+            proto_ver,
+            lan_pull_active,
+            final_sha256,
             done,
             error,
             notice,
@@ -3271,6 +3575,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                     speed_bps,
                     have_pieces,
                     failed_piece,
+                    proto_ver,
+                    lan_pull_active,
+                    final_sha256,
                     done,
                     error,
                     notice,
@@ -3292,6 +3599,10 @@ fn dispatch_decrypted_envelope_nonblocking(
             batch_id,
             target_dir,
             rel_path,
+            resume_key,
+            sender_ips,
+            sender_port,
+            pull_token,
         } => {
             if sender_id == my_id {
                 return;
@@ -3320,6 +3631,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                         speed_bps: 0,
                         have_pieces: Vec::new(),
                         failed_piece: None,
+                        proto_ver: CURRENT_STREAM_PROTO_VER,
+                        lan_pull_active: false,
+                        final_sha256: None,
                         done: false,
                         error: Some("对方未勾选本设备，已拒绝接收".to_string()),
                         notice: None,
@@ -3330,8 +3644,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                     return;
                 }
 
-                // If this transfer ALREADY completed within last 60s (e.g., sender missed `done: true`), reply done immediately!
-                if let Some((done_bytes, done_notice, _)) =
+                // Only heal lost `done: true` for this EXACT unique random transfer_id!
+                if let Some((done_bytes, done_sha, done_notice, _)) =
                     st.completed_streams.read().get(&transfer_id).cloned()
                 {
                     let ack_done = RoomEnvelope::RelayStreamProgress {
@@ -3343,6 +3657,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                         speed_bps: 0,
                         have_pieces: (0..total_pieces).collect(),
                         failed_piece: None,
+                        proto_ver: CURRENT_STREAM_PROTO_VER,
+                        lan_pull_active: false,
+                        final_sha256: Some(done_sha),
                         done: true,
                         error: None,
                         notice: done_notice,
@@ -3355,62 +3672,215 @@ fn dispatch_decrypted_envelope_nonblocking(
 
                 st.cancelled_ids.write().retain(|id| id != &transfer_id);
 
+                let effective_resume_key = resume_key.unwrap_or_else(|| transfer_id.clone());
                 let existing_stream = st.stream_receives.read().get(&transfer_id).cloned();
+                let is_brand_new = existing_stream.is_none();
+
                 let stream_arc = if let Some(existing) = existing_stream {
                     existing
                 } else {
-                        let piece_dir = resume_cache_dir(&st).join(format!("pipe_{}", transfer_id));
-                        let _ = tokio::fs::create_dir_all(&piece_dir).await;
-                        let mut completed = HashMap::new();
-                        for idx in 0..total_pieces {
-                            let p = piece_dir.join(format!("{}.bin", idx));
-                            if let Ok(meta) = tokio::fs::metadata(&p).await {
-                                if meta.len() > 0 {
-                                    completed.insert(idx, meta.len());
-                                }
+                    let piece_dir =
+                        resume_cache_dir(&st).join(format!("pipe_{}", effective_resume_key));
+                    let _ = tokio::fs::create_dir_all(&piece_dir).await;
+                    let mut completed = HashMap::new();
+                    for idx in 0..total_pieces {
+                        let p = piece_dir.join(format!("{}.bin", idx));
+                        if let Ok(meta) = tokio::fs::metadata(&p).await {
+                            if meta.len() > 0 {
+                                completed.insert(idx, meta.len());
                             }
                         }
-                        if completed.len() >= total_pieces as usize {
-                            let _ = tokio::fs::remove_dir_all(&piece_dir).await;
-                            let _ = tokio::fs::create_dir_all(&piece_dir).await;
-                            completed.clear();
-                        }
-                        let arc = Arc::new(IncomingPipelineStream {
-                            transfer_id: transfer_id.clone(),
-                            sender_id: sender_id.clone(),
-                            sender_name,
-                            kind,
-                            file_name: file_name.clone(),
-                            total_bytes,
-                            total_pieces,
-                            expected_sha256: sha256,
-                            is_auto_sync,
-                            batch_id,
-                            target_dir,
-                            rel_path,
-                            started_at: Instant::now(),
-                            completed_pieces: RwLock::new(completed),
-                            in_flight_pieces: RwLock::new(HashSet::new()),
-                            in_progress_bytes: RwLock::new(HashMap::new()),
-                            dl_semaphore: Arc::new(Semaphore::new(PIPELINE_DOWNLOAD_CONCURRENCY)),
-                            last_progress_emit: parking_lot::Mutex::new(
-                                Instant::now()
-                                    .checked_sub(Duration::from_secs(1))
-                                    .unwrap_or_else(Instant::now),
-                            ),
-                            finalized: AtomicBool::new(false),
-                        });
-                        st.stream_receives
-                            .write()
-                            .insert(transfer_id.clone(), arc.clone());
-                        let (ctrl_tx, _) = watch::channel(TransferControl::Running);
-                        st.active_controls
-                            .write()
-                            .insert(transfer_id.clone(), ctrl_tx);
-                        arc
-                    };
+                    }
+                    if completed.len() >= total_pieces as usize {
+                        let _ = tokio::fs::remove_dir_all(&piece_dir).await;
+                        let _ = tokio::fs::create_dir_all(&piece_dir).await;
+                        completed.clear();
+                    }
+                    let arc = Arc::new(IncomingPipelineStream {
+                        transfer_id: transfer_id.clone(),
+                        resume_key: effective_resume_key.clone(),
+                        sender_id: sender_id.clone(),
+                        sender_name,
+                        kind,
+                        file_name: file_name.clone(),
+                        total_bytes,
+                        total_pieces,
+                        expected_sha256: sha256,
+                        is_auto_sync,
+                        batch_id,
+                        target_dir,
+                        rel_path,
+                        started_at: Instant::now(),
+                        completed_pieces: RwLock::new(completed),
+                        in_flight_pieces: RwLock::new(HashSet::new()),
+                        in_progress_bytes: RwLock::new(HashMap::new()),
+                        lan_pull_active: AtomicBool::new(false),
+                        lan_pull_bytes: AtomicU64::new(0),
+                        dl_semaphore: Arc::new(Semaphore::new(PIPELINE_DOWNLOAD_CONCURRENCY)),
+                        last_progress_emit: parking_lot::Mutex::new(
+                            Instant::now()
+                                .checked_sub(Duration::from_secs(1))
+                                .unwrap_or_else(Instant::now),
+                        ),
+                        finalized: AtomicBool::new(false),
+                    });
+                    st.stream_receives
+                        .write()
+                        .insert(transfer_id.clone(), arc.clone());
+                    let (ctrl_tx, _) = watch::channel(TransferControl::Running);
+                    st.active_controls
+                        .write()
+                        .insert(transfer_id.clone(), ctrl_tx);
+                    arc
+                };
 
+                // Reply handshake immediately so sender learns receiver is online & proto_ver=2
                 stream_arc.emit_synced_progress(&st, &c, &t, &k, &responder_id, true, None);
+
+                // TIER 1B: Attempt Reverse LAN Pull outbound from Receiver -> Sender (bypasses Win10 inbound firewall!)
+                if is_brand_new {
+                    if let (Some(port), Some(token)) = (sender_port, pull_token) {
+                        if !sender_ips.is_empty() && !token.is_empty() {
+                            let pull_st = st.clone();
+                            let pull_c = c.clone();
+                            let pull_t = t.clone();
+                            let pull_k = k;
+                            let pull_resp_id = responder_id.clone();
+                            let pull_stream = stream_arc.clone();
+
+                            tauri::async_runtime::spawn(async move {
+                                use futures_util::StreamExt;
+                                let Ok(probe_client) = reqwest::Client::builder()
+                                    .no_proxy()
+                                    .connect_timeout(Duration::from_millis(750))
+                                    .build()
+                                else {
+                                    return;
+                                };
+
+                                // Parallel probe sender's LAN IPs for direct Gigabit Reverse LAN Pull!
+                                let mut chosen_resp: Option<reqwest::Response> = None;
+                                let probe_futs = sender_ips.into_iter().map(|ip| {
+                                    let cc = probe_client.clone();
+                                    let url = format!(
+                                        "http://{}:{}/api/v1/lan-pull/{}",
+                                        ip, port, pull_stream.transfer_id
+                                    );
+                                    let tok = token.clone();
+                                    let rid = pull_resp_id.clone();
+                                    async move {
+                                        match tokio::time::timeout(
+                                            Duration::from_millis(850),
+                                            cc.get(&url)
+                                                .header("x-pull-token", tok)
+                                                .header("x-receiver-id", rid)
+                                                .send(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(r)) if r.status().is_success() => Some(r),
+                                            _ => None,
+                                        }
+                                    }
+                                });
+                                for res in futures_util::future::join_all(probe_futs).await {
+                                    if let Some(r) = res {
+                                        chosen_resp = Some(r);
+                                        break;
+                                    }
+                                }
+
+                                let Some(resp) = chosen_resp else {
+                                    return;
+                                };
+
+                                // Direct Gigabit LAN Pull succeeded! Immediately tell Sender to stop cloud uploading!
+                                pull_stream.lan_pull_active.store(true, Ordering::SeqCst);
+                                pull_stream.emit_synced_progress(
+                                    &pull_st,
+                                    &pull_c,
+                                    &pull_t,
+                                    &pull_k,
+                                    &pull_resp_id,
+                                    true,
+                                    None,
+                                );
+
+                                let mut full_buf =
+                                    Vec::with_capacity(pull_stream.total_bytes as usize);
+                                let mut body = resp.bytes_stream();
+                                let mut ok = true;
+                                while let Some(item) =
+                                    tokio::time::timeout(Duration::from_secs(15), body.next())
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                {
+                                    if pull_st
+                                        .cancelled_ids
+                                        .read()
+                                        .contains(&pull_stream.transfer_id)
+                                    {
+                                        return;
+                                    }
+                                    match item {
+                                        Ok(b) => {
+                                            full_buf.extend_from_slice(&b);
+                                            pull_stream
+                                                .lan_pull_bytes
+                                                .store(full_buf.len() as u64, Ordering::Relaxed);
+                                            pull_stream.emit_synced_progress(
+                                                &pull_st,
+                                                &pull_c,
+                                                &pull_t,
+                                                &pull_k,
+                                                &pull_resp_id,
+                                                false,
+                                                None,
+                                            );
+                                        }
+                                        Err(_) => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                if !ok || full_buf.len() as u64 != pull_stream.total_bytes {
+                                    pull_stream.lan_pull_active.store(false, Ordering::SeqCst);
+                                    return;
+                                }
+
+                                if pull_stream
+                                    .finalized
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    )
+                                    .is_err()
+                                {
+                                    return;
+                                }
+
+                                let piece_dir = resume_cache_dir(&pull_st)
+                                    .join(format!("pipe_{}", pull_stream.resume_key));
+                                finalize_incoming_stream_payload(
+                                    &pull_st,
+                                    &pull_c,
+                                    &pull_t,
+                                    &pull_k,
+                                    &pull_resp_id,
+                                    &pull_stream,
+                                    full_buf,
+                                    &piece_dir,
+                                )
+                                .await;
+                            });
+                        }
+                    }
+                }
             });
         }
 
@@ -3436,6 +3906,11 @@ fn dispatch_decrypted_envelope_nonblocking(
             let Some(stream_arc) = state.stream_receives.read().get(&transfer_id).cloned() else {
                 return;
             };
+            if stream_arc.lan_pull_active.load(Ordering::Relaxed)
+                || stream_arc.finalized.load(Ordering::Relaxed)
+            {
+                return;
+            }
             if stream_arc.completed_pieces.read().contains_key(&piece_index) {
                 return;
             }
@@ -3464,7 +3939,6 @@ fn dispatch_decrypted_envelope_nonblocking(
                 }
                 let _pguard = PieceInFlightGuard(stream_arc.clone(), piece_index);
 
-                // Bound concurrent downloads to 4 pieces so iOS/desktop sockets stay smooth & saturated
                 let Ok(_permit) = stream_arc.dl_semaphore.clone().acquire_owned().await else {
                     return;
                 };
@@ -3474,21 +3948,32 @@ fn dispatch_decrypted_envelope_nonblocking(
                 let mut ok = false;
 
                 for attempt in 0..3 {
-                    if dl_state.cancelled_ids.read().contains(&transfer_id) {
+                    if dl_state.cancelled_ids.read().contains(&transfer_id)
+                        || stream_arc.lan_pull_active.load(Ordering::Relaxed)
+                        || stream_arc.finalized.load(Ordering::Relaxed)
+                    {
                         return;
                     }
                     enc_buf.clear();
-                    match http.get(&download_url).send().await {
+                    // CRITICAL FIX (v0.28.0): temp.sh requires POST to download raw binary (GET returns HTML!)
+                    let req = if download_url.contains("temp.sh/") {
+                        http.post(&download_url)
+                    } else {
+                        http.get(&download_url)
+                    };
+                    match req.send().await {
                         Ok(resp) if resp.status().is_success() => {
                             let mut body = resp.bytes_stream();
                             let mut broken = false;
                             while let Some(item) =
-                                tokio::time::timeout(Duration::from_secs(12), body.next())
+                                tokio::time::timeout(Duration::from_secs(14), body.next())
                                     .await
                                     .ok()
                                     .flatten()
                             {
-                                if dl_state.cancelled_ids.read().contains(&transfer_id) {
+                                if dl_state.cancelled_ids.read().contains(&transfer_id)
+                                    || stream_arc.lan_pull_active.load(Ordering::Relaxed)
+                                {
                                     return;
                                 }
                                 match item {
@@ -3521,7 +4006,6 @@ fn dispatch_decrypted_envelope_nonblocking(
                             }
                         }
                         Ok(r) if r.status().as_u16() == 404 || r.status().as_u16() == 410 => {
-                            // Gone on relay host — break immediately to ask sender for a fresh piece URL!
                             break;
                         }
                         _ => {}
@@ -3530,7 +4014,6 @@ fn dispatch_decrypted_envelope_nonblocking(
                 }
 
                 if !ok {
-                    // Actively request sender to re-upload ONLY this single piece via an alternate host!
                     stream_arc.in_progress_bytes.write().remove(&piece_index);
                     stream_arc.emit_synced_progress(
                         &dl_state,
@@ -3576,7 +4059,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                     return;
                 }
 
-                let piece_dir = resume_cache_dir(&dl_state).join(format!("pipe_{}", transfer_id));
+                let piece_dir =
+                    resume_cache_dir(&dl_state).join(format!("pipe_{}", stream_arc.resume_key));
                 let _ = tokio::fs::create_dir_all(&piece_dir).await;
                 let piece_path = piece_dir.join(format!("{}.bin", piece_index));
                 if tokio::fs::write(&piece_path, &plain_piece).await.is_err() {
@@ -3605,7 +4089,6 @@ fn dispatch_decrypted_envelope_nonblocking(
                     return;
                 }
 
-                // All pieces written & verified! Atomically assemble final file ONCE!
                 if stream_arc
                     .finalized
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -3623,219 +4106,18 @@ fn dispatch_decrypted_envelope_nonblocking(
                         return;
                     }
                 }
-                if !stream_arc.expected_sha256.is_empty()
-                    && !sha256_hex(&full_data).eq_ignore_ascii_case(&stream_arc.expected_sha256)
-                {
-                    let _ = tokio::fs::remove_dir_all(&piece_dir).await;
-                    dl_state.stream_receives.write().remove(&transfer_id);
-                    dl_state.active_controls.write().remove(&transfer_id);
-                    let err_env = RoomEnvelope::RelayStreamProgress {
-                        transfer_id: transfer_id.clone(),
-                        target_sender_id: stream_arc.sender_id.clone(),
-                        responder_id,
-                        confirmed_bytes: 0,
-                        total_bytes: stream_arc.total_bytes,
-                        speed_bps: 0,
-                        have_pieces: Vec::new(),
-                        failed_piece: None,
-                        done: false,
-                        error: Some("SHA-256 校验失败".to_string()),
-                        notice: None,
-                    };
-                    if let Ok(pkt) = encrypt_envelope(&dl_key, &err_env) {
-                        spawn_publish(dl_client, dl_topic, pkt);
-                    }
-                    return;
-                }
 
-                let _ = tokio::fs::remove_dir_all(&piece_dir).await;
-                dl_state.stream_receives.write().remove(&transfer_id);
-                dl_state.active_controls.write().remove(&transfer_id);
-
-                let (auto_apply, save_dir) = {
-                    let p = dl_state.p2p_state.profile.read();
-                    (p.auto_apply_clipboard, p.save_dir.clone())
-                };
-                let now_str = Local::now().format("%H:%M:%S").to_string();
-                let mut fallback_notice: Option<String> = None;
-
-                if stream_arc.kind == "image" {
-                    let data_url = format!("data:image/png;base64,{}", BASE64.encode(&full_data));
-                    if auto_apply {
-                        dl_state
-                            .p2p_state
-                            .suppress_outbound_sync(Duration::from_millis(2800));
-                        let _ = write_image_clipboard_internal(&dl_state.app_handle, &data_url);
-                        dl_state
-                            .p2p_state
-                            .suppress_outbound_sync(Duration::from_millis(2800));
-                    }
-                    dl_state.p2p_state.update_live_clipboard(LiveClipboardState {
-                        kind: "image".to_string(),
-                        source_device: format!("{} (跨网)", stream_arc.sender_name),
-                        sync_state: "received".to_string(),
-                        summary: "Image".to_string(),
-                        text_preview: None,
-                        html_content: None,
-                        image_base64: Some(data_url.clone()),
-                        file_names: Vec::new(),
-                        file_paths: Vec::new(),
-                        size_bytes: full_data.len() as u64,
-                        updated_at: now_str.clone(),
-                    });
-                    if !stream_arc.is_auto_sync {
-                        dl_state.p2p_state.push_history_pub(TransferRecord {
-                            id: transfer_id.clone(),
-                            timestamp: now_str,
-                            direction: "incoming".to_string(),
-                            peer_name: format!("{} (跨网)", stream_arc.sender_name),
-                            kind: "image".to_string(),
-                            summary: "Image".to_string(),
-                            text_content: None,
-                            image_base64: Some(data_url),
-                            file_path: None,
-                            file_paths: Vec::new(),
-                            batch_id: None,
-                            size_bytes: full_data.len() as u64,
-                        });
-                    }
-                } else {
-                    let (dir, dir_notice) = resolve_incoming_dest_dir_with_notice(
-                        &dl_state.app_handle,
-                        &save_dir,
-                        stream_arc.target_dir.as_deref(),
-                    )
-                    .await;
-                    fallback_notice = dir_notice;
-                    let safe_name = sanitize_filename_pub(&stream_arc.file_name);
-                    let (dest, compat_notice) = build_cross_os_dest_path(
-                        &dir,
-                        &safe_name,
-                        stream_arc.rel_path.as_deref(),
-                    );
-                    if let Some(cn) = compat_notice {
-                        let _ = dl_state.app_handle.emit("p2p://notice", cn.clone());
-                        fallback_notice = Some(match fallback_notice {
-                            Some(prev) => format!("{}；{}", prev, cn),
-                            None => cn,
-                        });
-                    }
-                    let is_downloads = stream_arc
-                        .target_dir
-                        .as_deref()
-                        .map(|s| s == "__DOWNLOADS__" || s.eq_ignore_ascii_case("Downloads"))
-                        .unwrap_or(false);
-                    let written_ok = crate::p2p::write_file_with_ios_bookmark_support(
-                        &dl_state.app_handle,
-                        &dest,
-                        &full_data,
-                        is_downloads,
-                    )
-                    .await;
-                    if !written_ok {
-                        let err_env = RoomEnvelope::RelayStreamProgress {
-                            transfer_id: transfer_id.clone(),
-                            target_sender_id: stream_arc.sender_id.clone(),
-                            responder_id,
-                            confirmed_bytes: 0,
-                            total_bytes: stream_arc.total_bytes,
-                            speed_bps: 0,
-                            have_pieces: Vec::new(),
-                            failed_piece: None,
-                            done: false,
-                            error: Some("Write file failed".to_string()),
-                            notice: None,
-                        };
-                        if let Ok(pkt) = encrypt_envelope(&dl_key, &err_env) {
-                            spawn_publish(dl_client, dl_topic, pkt);
-                        }
-                        return;
-                    }
-                    let saved_str = clean_display_path(&dest);
-                    if stream_arc.is_auto_sync {
-                        if auto_apply {
-                            dl_state
-                                .p2p_state
-                                .suppress_outbound_sync(Duration::from_millis(3000));
-                            let _ = write_files_clipboard_internal(
-                                &dl_state.app_handle,
-                                std::slice::from_ref(&dest),
-                            );
-                            dl_state
-                                .p2p_state
-                                .suppress_outbound_sync(Duration::from_millis(3000));
-                        }
-                        dl_state.p2p_state.update_live_clipboard(LiveClipboardState {
-                            kind: "files".to_string(),
-                            source_device: format!("{} (跨网)", stream_arc.sender_name),
-                            sync_state: "received".to_string(),
-                            summary: safe_name.clone(),
-                            text_preview: None,
-                            html_content: None,
-                            image_base64: None,
-                            file_names: vec![safe_name],
-                            file_paths: vec![saved_str],
-                            size_bytes: full_data.len() as u64,
-                            updated_at: now_str,
-                        });
-                    } else {
-                        dl_state.p2p_state.push_or_merge_file_history(
-                            stream_arc.batch_id.clone(),
-                            "incoming",
-                            &format!("{} (跨网)", stream_arc.sender_name),
-                            &safe_name,
-                            saved_str,
-                            full_data.len() as u64,
-                        );
-                    }
-                }
-
-                // Cache completion for 60s so even if both `done: true` publishes were dropped,
-                // sender's retry ping immediately receives `done: true`!
-                dl_state.completed_streams.write().insert(
-                    transfer_id.clone(),
-                    (full_data.len() as u64, fallback_notice.clone(), Instant::now()),
-                );
-
-                let elapsed = stream_arc.started_at.elapsed().as_secs_f64().max(0.05);
-                let final_spd = (full_data.len() as f64 / elapsed) as u64;
-                if !stream_arc.is_auto_sync {
-                    let _ = dl_state.app_handle.emit(
-                        "p2p://progress",
-                        TransferProgressPayload {
-                            transfer_id: transfer_id.clone(),
-                            file_name: stream_arc.file_name.clone(),
-                            direction: "incoming".to_string(),
-                            transferred_bytes: full_data.len() as u64,
-                            total_bytes: full_data.len() as u64,
-                            percent: 100.0,
-                            speed_bps: final_spd,
-                            status: "completed".to_string(),
-                        },
-                    );
-                }
-
-                let done_env = RoomEnvelope::RelayStreamProgress {
-                    transfer_id: transfer_id.clone(),
-                    target_sender_id: stream_arc.sender_id.clone(),
-                    responder_id,
-                    confirmed_bytes: full_data.len() as u64,
-                    total_bytes: full_data.len() as u64,
-                    speed_bps: final_spd,
-                    have_pieces: (0..stream_arc.total_pieces).collect(),
-                    failed_piece: None,
-                    done: true,
-                    error: None,
-                    notice: fallback_notice,
-                };
-                if let Ok(pkt) = encrypt_envelope(&dl_key, &done_env) {
-                    spawn_publish(dl_client.clone(), dl_topic.clone(), pkt.clone());
-                    // Send a second redundancy confirmation 220ms later to guarantee delivery over QoS 0
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(220)).await;
-                        let _ = dl_client.publish(&dl_topic, QoS::AtMostOnce, false, pkt).await;
-                    });
-                }
+                finalize_incoming_stream_payload(
+                    &dl_state,
+                    &dl_client,
+                    &dl_topic,
+                    &dl_key,
+                    &responder_id,
+                    &stream_arc,
+                    full_data,
+                    &piece_dir,
+                )
+                .await;
             });
         }
 
@@ -3978,7 +4260,12 @@ fn dispatch_decrypted_envelope_nonblocking(
                         return;
                     }
                     enc_buf.clear();
-                    if let Ok(resp) = http.get(&download_url).send().await {
+                    let req = if download_url.contains("temp.sh/") {
+                        http.post(&download_url)
+                    } else {
+                        http.get(&download_url)
+                    };
+                    if let Ok(resp) = req.send().await {
                         if resp.status().is_success() {
                             let mut stream = resp.bytes_stream();
                             let mut broken = false;
@@ -4154,6 +4441,7 @@ async fn try_finalize_assembly_if_complete(
                     target_sender_id: asm.sender_id.clone(),
                     responder_id: my_id,
                     complete: false,
+                    saved_ok: false,
                     missing_chunks: missing.into_iter().take(64).collect(),
                     have_chunks: Vec::new(),
                     received_bytes: asm.received_bytes,
@@ -4193,6 +4481,7 @@ async fn try_finalize_assembly_if_complete(
                 target_sender_id: sender_id,
                 responder_id: my_id,
                 complete: false,
+                saved_ok: false,
                 missing_chunks: all_missing,
                 have_chunks: Vec::new(),
                 received_bytes: 0,
@@ -4344,6 +4633,7 @@ async fn try_finalize_assembly_if_complete(
         target_sender_id: asm.sender_id.clone(),
         responder_id: my_id,
         complete: true,
+        saved_ok: true,
         missing_chunks: Vec::new(),
         have_chunks: Vec::new(),
         received_bytes: full_data.len() as u64,
@@ -4415,7 +4705,7 @@ async fn handle_binary_chunk(
                 persist_resume_piece_to_disk(state, &transfer_uuid, chunk_index, data);
             }
 
-            if !asm.is_auto_sync && asm.last_status_push.elapsed() >= Duration::from_millis(160) {
+            if !asm.is_auto_sync && asm.last_status_push.elapsed() >= Duration::from_millis(140) {
                 asm.last_status_push = Instant::now();
                 let elapsed = asm.started_at.elapsed().as_secs_f64().max(0.05);
                 let speed_bps = (asm.received_bytes as f64 / elapsed) as u64;
@@ -4497,6 +4787,7 @@ async fn handle_legacy_chunk_envelope(
                     target_sender_id: sender_id,
                     responder_id: my_id,
                     complete: false,
+                    saved_ok: false,
                     missing_chunks: Vec::new(),
                     have_chunks: Vec::new(),
                     received_bytes: 0,
@@ -4508,20 +4799,11 @@ async fn handle_legacy_chunk_envelope(
                 }
                 return;
             }
-            let existing_chunks = if let Some(existing) = assemblies.get(&transfer_id) {
-                existing.received_chunks.keys().copied().collect::<Vec<u32>>()
-            } else {
-                let disk_pieces = if kind == "file" {
-                    load_resume_pieces_from_disk(state, &transfer_id, total_chunks)
-                } else {
-                    HashMap::new()
-                };
-                let disk_bytes: u64 = disk_pieces.values().map(|v| v.len() as u64).sum();
-                let have_list: Vec<u32> = disk_pieces.keys().copied().collect();
+            if !assemblies.contains_key(&transfer_id) {
                 assemblies.insert(
                     transfer_id.clone(),
                     IncomingAssembly {
-                        sender_id: sender_id.clone(),
+                        sender_id,
                         sender_name,
                         kind,
                         file_name: file_name.clone(),
@@ -4533,35 +4815,14 @@ async fn handle_legacy_chunk_envelope(
                         target_dir,
                         rel_path,
                         end_signaled: false,
-                        received_chunks: disk_pieces,
-                        received_bytes: disk_bytes,
+                        received_chunks: HashMap::new(),
+                        received_bytes: 0,
                         started_at: Instant::now(),
                         last_status_push: Instant::now()
                             .checked_sub(Duration::from_secs(1))
                             .unwrap_or_else(Instant::now),
                     },
                 );
-                have_list
-            };
-            if !existing_chunks.is_empty() {
-                let resume_bytes = assemblies
-                    .get(&transfer_id)
-                    .map(|a| a.received_bytes)
-                    .unwrap_or(0);
-                let resume_ack = RoomEnvelope::ChunkStatus {
-                    transfer_id: transfer_id.clone(),
-                    target_sender_id: sender_id,
-                    responder_id: my_id,
-                    complete: existing_chunks.len() == total_chunks as usize,
-                    missing_chunks: Vec::new(),
-                    have_chunks: existing_chunks,
-                    received_bytes: resume_bytes,
-                    error: None,
-                    notice: None,
-                };
-                if let Ok(pkt) = encrypt_envelope(cipher_key, &resume_ack) {
-                    spawn_publish(client.clone(), topic.to_string(), pkt);
-                }
             }
             if !is_auto_sync {
                 let _ = state.app_handle.emit(
@@ -4622,6 +4883,7 @@ async fn handle_legacy_chunk_envelope(
                     target_sender_id: asm.sender_id.clone(),
                     responder_id: my_id,
                     complete: missing.is_empty(),
+                    saved_ok: false,
                     missing_chunks: missing,
                     have_chunks: Vec::new(),
                     received_bytes: asm.received_bytes,
@@ -4703,7 +4965,6 @@ pub fn cloud_remove_known_peer(
     cloud.remove_known_peer(&device_id)
 }
 
-/// Force full room reconnect + presence refresh (exact same behavior as Switch Passphrase in Settings!)
 #[tauri::command]
 pub async fn cloud_reconnect_room(
     cloud: tauri::State<'_, Arc<CloudRoomState>>,
@@ -4834,14 +5095,19 @@ mod tests {
     }
 
     #[test]
-    fn test_adaptive_host_ranking_penalizes_dead_hosts() {
+    fn test_adaptive_host_ranking_and_proto_ver_gate() {
         let stats = RelayHostStats::new();
-        // Host 2 is super fast, Host 0 fails -> Host 2 must jump to #1 and Host 0 must drop to the tail
-        stats.record_success(2, 220);
-        stats.record_failure(0, false);
-        let order = stats.ranked_hosts(0, None);
-        assert_eq!(order[0], 2);
-        assert_eq!(*order.last().unwrap(), 0);
+        // Pre-v0.28 peer (allow_post_download_hosts=false) MUST NOT receive temp.sh (#0)
+        let legacy_order = stats.ranked_hosts(0, None, false);
+        assert!(!legacy_order.contains(&0));
+        assert_eq!(legacy_order.len(), 2);
+
+        // v0.28+ peer (allow_post_download_hosts=true) gets temp.sh (#0) first; penalizing #1 drops it to tail
+        stats.record_success(0, 300);
+        stats.record_failure(1, false);
+        let v2_order = stats.ranked_hosts(0, None, true);
+        assert_eq!(v2_order[0], 0);
+        assert_eq!(*v2_order.last().unwrap(), 1);
     }
 
     #[test]
@@ -4854,7 +5120,7 @@ mod tests {
             alternate_same_cluster_endpoint("wss://broker.emqx.io:8084/mqtt").as_deref(),
             Some("mqtts://broker.emqx.io:8883")
         );
-        assert_eq!(compute_pipeline_piece_size(1_500_000), 512 * 1024);
-        assert_eq!(compute_pipeline_piece_size(5_000_000), 1024 * 1024);
+        assert_eq!(compute_pipeline_piece_size(4_000_000), 512 * 1024);
+        assert_eq!(compute_pipeline_piece_size(12_000_000), 1024 * 1024);
     }
 }

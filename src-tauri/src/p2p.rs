@@ -180,6 +180,13 @@ struct ClipboardPushRequest {
     is_auto_sync: bool,
 }
 
+pub struct LanPullEntry {
+    pub token: String,
+    pub expected_receiver_id: Option<String>,
+    pub data: Arc<Vec<u8>>,
+    pub created_at: Instant,
+}
+
 pub struct P2pState {
     pub profile: RwLock<LocalDeviceProfile>,
     peers: RwLock<HashMap<String, PeerEntry>>,
@@ -196,6 +203,8 @@ pub struct P2pState {
     /// Real-time incoming LAN transfer progress map: transfer_id -> (written_bytes, total_bytes, speed_bps, done)
     /// Polled by LAN sender so sender & receiver progress bars stay strictly 1:1 synchronized!
     pub incoming_progress: RwLock<HashMap<String, (u64, u64, u64, bool)>>,
+    /// Reverse LAN Pull staging store so firewall-blocked receivers (e.g. Win10) can pull directly from sender at Gigabit LAN speed!
+    pub lan_pulls: RwLock<HashMap<String, LanPullEntry>>,
     pub settings_state: Arc<SettingsState>,
     pub app_handle: AppHandle,
 }
@@ -645,9 +654,34 @@ impl P2pState {
             blocked_peers: RwLock::new(HashSet::new()),
             active_controls: RwLock::new(HashMap::new()),
             incoming_progress: RwLock::new(HashMap::new()),
+            lan_pulls: RwLock::new(HashMap::new()),
             settings_state,
             app_handle,
         })
+    }
+
+    pub fn register_lan_pull(
+        &self,
+        transfer_id: &str,
+        token: String,
+        expected_receiver_id: Option<String>,
+        data: Arc<Vec<u8>>,
+    ) {
+        let mut map = self.lan_pulls.write();
+        map.retain(|_, e| e.created_at.elapsed() < Duration::from_secs(300));
+        map.insert(
+            transfer_id.to_string(),
+            LanPullEntry {
+                token,
+                expected_receiver_id,
+                data,
+                created_at: Instant::now(),
+            },
+        );
+    }
+
+    pub fn remove_lan_pull(&self, transfer_id: &str) {
+        self.lan_pulls.write().remove(transfer_id);
     }
 
     pub fn suppress_outbound_sync(&self, duration: Duration) {
@@ -960,6 +994,7 @@ async fn start_http_server(state: Arc<P2pState>) {
         .route("/api/v1/info", get(handle_info))
         .route("/api/v1/shared", get(handle_shared_feed))
         .route("/api/v1/download/:id", get(handle_file_download))
+        .route("/api/v1/lan-pull/:id", get(handle_lan_pull))
         .route("/api/v1/transfer-progress/:id", get(handle_transfer_progress))
         .route(
             "/api/v1/clipboard",
@@ -1009,6 +1044,62 @@ async fn handle_transfer_progress(
         }))),
         None => Err(StatusCode::NOT_FOUND),
     }
+}
+
+/// Reverse LAN Pull streaming endpoint (v0.28.0):
+/// Allows a receiver behind an inbound firewall (e.g. Win10) to pull the file outbound from sender at full LAN Gigabit speed!
+async fn handle_lan_pull(
+    State(state): State<Arc<P2pState>>,
+    AxumPath(transfer_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let token_hdr = headers
+        .get("x-pull-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let recv_id_hdr = headers
+        .get("x-receiver-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    let data_arc = {
+        let map = state.lan_pulls.read();
+        let Some(entry) = map.get(&transfer_id) else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        if entry.token != token_hdr {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if let Some(ref exp) = entry.expected_receiver_id {
+            if !exp.is_empty() && recv_id_hdr != exp {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+        entry.data.clone()
+    };
+
+    let total_len = data_arc.len();
+    let stream = futures_util::stream::unfold(0usize, move |offset| {
+        let buf = data_arc.clone();
+        async move {
+            if offset >= buf.len() {
+                return None;
+            }
+            let end = (offset + 256 * 1024).min(buf.len());
+            let chunk = bytes::Bytes::copy_from_slice(&buf[offset..end]);
+            Some((Ok::<bytes::Bytes, std::io::Error>(chunk), end))
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"))
+        .header(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_str(&total_len.to_string()).unwrap_or_else(|_| HeaderValue::from_static("0")),
+        )
+        .body(Body::from_stream(stream))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn handle_info(State(state): State<Arc<P2pState>>) -> Json<InfoResponse> {
