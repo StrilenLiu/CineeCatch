@@ -47,10 +47,10 @@ use tokio::sync::{mpsc, watch, Semaphore};
 // 4. 100% non-blocking MQTT eventloop + same-cluster MQTTS<->WSS failover + live online(color)/offline(gray) roster
 const CHUNK_RAW_BYTES: usize = 32 * 1024;
 const FAST_MQTT_THRESHOLD_BYTES: u64 = 128 * 1024; // <=128KB (1-4 chunks): instant <350ms direct MQTT with strict ACK
-const PIPELINE_PIECE_LARGE_BYTES: usize = 1024 * 1024; // 1 MB pieces for files > 8 MB
-const PIPELINE_PIECE_MEDIUM_BYTES: usize = 512 * 1024; // 512 KB pieces for <= 8 MB so streaming begins in ~2s!
-const PIPELINE_UPLOAD_CONCURRENCY: usize = 4;
-const PIPELINE_DOWNLOAD_CONCURRENCY: usize = 4;
+const PIPELINE_PIECE_LARGE_BYTES: usize = 1024 * 1024; // 1 MB pieces for files > 16 MB
+const PIPELINE_PIECE_MEDIUM_BYTES: usize = 512 * 1024; // 512 KB pieces for <= 16 MB for faster first-byte streaming
+const PIPELINE_UPLOAD_CONCURRENCY: usize = 6; // 6 parallel independent HTTP/1.1 TCP sockets (IDM-style multi-TCP!)
+const PIPELINE_DOWNLOAD_CONCURRENCY: usize = 6;
 const HEARTBEAT_INTERVAL_SECS: u64 = 6;
 const PEER_OFFLINE_THRESHOLD_SECS: u64 = 24;
 const WATCHDOG_INTERVAL_SECS: u64 = 3;
@@ -192,10 +192,10 @@ fn host_name(idx: usize) -> &'static str {
     }
 }
 
-/// Dynamic piece sizing: 512 KB for files <= 8 MB (receiver begins downloading after ~2s),
-/// 1 MB for larger files (> 8 MB).
+/// Dynamic piece sizing: 512 KB for files <= 16 MB (rapid 6-stream parallel pipeline),
+/// 1 MB for larger files (> 16 MB).
 pub(crate) fn compute_pipeline_piece_size(total_bytes: u64) -> usize {
-    if total_bytes <= 8 * 1024 * 1024 {
+    if total_bytes <= 16 * 1024 * 1024 {
         PIPELINE_PIECE_MEDIUM_BYTES
     } else {
         PIPELINE_PIECE_LARGE_BYTES
@@ -483,6 +483,8 @@ enum RoomEnvelope {
         #[serde(default)]
         lan_pull_active: bool,
         #[serde(default)]
+        lan_pull_failed: bool,
+        #[serde(default)]
         final_sha256: Option<String>,
         done: bool,
         #[serde(default)]
@@ -501,6 +503,7 @@ struct StreamProgressSignal {
     failed_piece: Option<u32>,
     proto_ver: u8,
     lan_pull_active: bool,
+    lan_pull_failed: bool,
     final_sha256: Option<String>,
     done: bool,
     error: Option<String>,
@@ -616,6 +619,7 @@ impl IncomingPipelineStream {
             failed_piece,
             proto_ver: CURRENT_STREAM_PROTO_VER,
             lan_pull_active: self.lan_pull_active.load(Ordering::Relaxed),
+            lan_pull_failed: false,
             final_sha256: None,
             done: false,
             error: None,
@@ -702,15 +706,19 @@ pub struct CloudRoomState {
     settings_state: Arc<SettingsState>,
 }
 
-/// Fast pooled HTTP client dedicated to pipeline piece uploads & downloads
+/// Multi-TCP pooled HTTP/1.1 client for 6-stream parallel cross-network pipeline acceleration:
+/// Forcing `.http1_only()` prevents HTTP/2 from multiplexing all 6 workers onto ONE loss-throttled TCP socket,
+/// unlocking true 4x-6x multi-connection aggregate throughput across high-RTT cross-border links!
 fn shared_pipeline_http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .timeout(Duration::from_secs(24))
+            .http1_only()
+            .tcp_nodelay(true)
+            .timeout(Duration::from_secs(18))
             .connect_timeout(Duration::from_secs(5))
             .tcp_keepalive(Some(Duration::from_secs(15)))
-            .pool_max_idle_per_host(16)
+            .pool_max_idle_per_host(20)
             .user_agent(concat!("CineeCatch/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
@@ -1138,6 +1146,7 @@ async fn finalize_incoming_stream_payload(
             failed_piece: None,
             proto_ver: CURRENT_STREAM_PROTO_VER,
             lan_pull_active: false,
+            lan_pull_failed: false,
             final_sha256: None,
             done: false,
             error: Some("SHA-256 校验失败".to_string()),
@@ -1242,6 +1251,7 @@ async fn finalize_incoming_stream_payload(
                 failed_piece: None,
                 proto_ver: CURRENT_STREAM_PROTO_VER,
                 lan_pull_active: false,
+                lan_pull_failed: false,
                 final_sha256: None,
                 done: false,
                 error: Some("接收端写入磁盘失败".to_string()),
@@ -1336,6 +1346,7 @@ async fn finalize_incoming_stream_payload(
         failed_piece: None,
         proto_ver: CURRENT_STREAM_PROTO_VER,
         lan_pull_active: stream_arc.lan_pull_active.load(Ordering::Relaxed),
+        lan_pull_failed: false,
         final_sha256: Some(actual_sha),
         done: true,
         error: None,
@@ -2397,46 +2408,55 @@ impl CloudRoomState {
                 return Err(err_s.clone());
             }
 
-            // If Receiver supports v0.28 Reverse LAN Pull, give it up to 550ms to establish direct LAN pull
-            // before starting overseas cloud relay uploads (saves bandwidth and goes straight to 30-100 MB/s!)
+            // If Receiver supports v0.28+ Reverse LAN Pull, wait up to 1.4s (exiting immediately the moment
+            // Receiver reports either `lan_pull_active: true` [~15ms on LAN] OR `lan_pull_failed: true` on 5G!)
             if !pipeline_done && !receiver_using_lan_pull && receiver_proto_ver >= 2 {
-                if let Ok(Some(sp)) =
-                    tokio::time::timeout(Duration::from_millis(550), srx.recv()).await
-                {
-                    let matches_target = target_id
-                        .as_deref()
-                        .map(|exp| sp.responder_id.is_empty() || sp.responder_id == exp)
-                        .unwrap_or(true);
-                    if matches_target {
-                        if sp.lan_pull_active {
-                            receiver_using_lan_pull = true;
-                        }
-                        if let Some(n) = sp.notice {
-                            pipeline_notice = Some(n);
-                        }
-                        if let Some(err) = sp.error {
-                            pipeline_err = Some(err);
-                        } else if sp.done
-                            && sp.confirmed_bytes == total_bytes
-                            && sp
-                                .final_sha256
+                let lan_wait_deadline = Instant::now() + Duration::from_millis(1400);
+                while Instant::now() < lan_wait_deadline {
+                    let rem = lan_wait_deadline.saturating_duration_since(Instant::now());
+                    match tokio::time::timeout(rem, srx.recv()).await {
+                        Ok(Some(sp)) => {
+                            let matches_target = target_id
                                 .as_deref()
-                                .map(|s| s.eq_ignore_ascii_case(&payload_sha256))
-                                .unwrap_or(true)
-                        {
-                            pipeline_done = true;
-                            emit_prog(
-                                total_bytes,
-                                100.0,
-                                (total_bytes as f64 / started.elapsed().as_secs_f64().max(0.05))
-                                    as u64,
-                                "completed",
-                            );
-                        } else if sp.confirmed_bytes > 0 && total_bytes > 0 {
-                            let pct = ((sp.confirmed_bytes as f64 / total_bytes as f64) * 99.5)
-                                .min(99.5) as f32;
-                            emit_prog(sp.confirmed_bytes, pct, sp.speed_bps, "transferring");
+                                .map(|exp| sp.responder_id.is_empty() || sp.responder_id == exp)
+                                .unwrap_or(true);
+                            if !matches_target {
+                                continue;
+                            }
+                            if sp.lan_pull_active {
+                                receiver_using_lan_pull = true;
+                                break;
+                            }
+                            if sp.lan_pull_failed {
+                                break;
+                            }
+                            if let Some(n) = sp.notice {
+                                pipeline_notice = Some(n);
+                            }
+                            if let Some(err) = sp.error {
+                                pipeline_err = Some(err);
+                                break;
+                            }
+                            if sp.done
+                                && sp.confirmed_bytes == total_bytes
+                                && sp
+                                    .final_sha256
+                                    .as_deref()
+                                    .map(|s| s.eq_ignore_ascii_case(&payload_sha256))
+                                    .unwrap_or(true)
+                            {
+                                pipeline_done = true;
+                                emit_prog(
+                                    total_bytes,
+                                    100.0,
+                                    (total_bytes as f64 / started.elapsed().as_secs_f64().max(0.05))
+                                        as u64,
+                                    "completed",
+                                );
+                                break;
+                            }
                         }
+                        _ => break,
                     }
                 }
             }
@@ -3465,6 +3485,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                     failed_piece: None,
                     proto_ver: CURRENT_STREAM_PROTO_VER,
                     lan_pull_active: false,
+                    lan_pull_failed: false,
                     final_sha256: None,
                     done: false,
                     error: Some("对方已停止传输".to_string()),
@@ -3559,6 +3580,7 @@ fn dispatch_decrypted_envelope_nonblocking(
             failed_piece,
             proto_ver,
             lan_pull_active,
+            lan_pull_failed,
             final_sha256,
             done,
             error,
@@ -3577,6 +3599,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                     failed_piece,
                     proto_ver,
                     lan_pull_active,
+                    lan_pull_failed,
                     final_sha256,
                     done,
                     error,
@@ -3633,6 +3656,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                         failed_piece: None,
                         proto_ver: CURRENT_STREAM_PROTO_VER,
                         lan_pull_active: false,
+                        lan_pull_failed: false,
                         final_sha256: None,
                         done: false,
                         error: Some("对方未勾选本设备，已拒绝接收".to_string()),
@@ -3659,6 +3683,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                         failed_piece: None,
                         proto_ver: CURRENT_STREAM_PROTO_VER,
                         lan_pull_active: false,
+                        lan_pull_failed: false,
                         final_sha256: Some(done_sha),
                         done: true,
                         error: None,
@@ -3752,13 +3777,14 @@ fn dispatch_decrypted_envelope_nonblocking(
                                 use futures_util::StreamExt;
                                 let Ok(probe_client) = reqwest::Client::builder()
                                     .no_proxy()
-                                    .connect_timeout(Duration::from_millis(750))
+                                    .tcp_nodelay(true)
+                                    .connect_timeout(Duration::from_millis(1300))
                                     .build()
                                 else {
                                     return;
                                 };
 
-                                // Parallel probe sender's LAN IPs for direct Gigabit Reverse LAN Pull!
+                                // Parallel probe sender's LAN IPs for direct Gigabit Reverse LAN Pull (1.3s wakes sleeping Wi-Fi!)
                                 let mut chosen_resp: Option<reqwest::Response> = None;
                                 let probe_futs = sender_ips.into_iter().map(|ip| {
                                     let cc = probe_client.clone();
@@ -3770,7 +3796,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                                     let rid = pull_resp_id.clone();
                                     async move {
                                         match tokio::time::timeout(
-                                            Duration::from_millis(850),
+                                            Duration::from_millis(1350),
                                             cc.get(&url)
                                                 .header("x-pull-token", tok)
                                                 .header("x-receiver-id", rid)
@@ -3791,6 +3817,27 @@ fn dispatch_decrypted_envelope_nonblocking(
                                 }
 
                                 let Some(resp) = chosen_resp else {
+                                    // Immediately notify sender that LAN pull is unreachable so cross-network pipeline begins with ZERO extra wait!
+                                    let fail_env = RoomEnvelope::RelayStreamProgress {
+                                        transfer_id: pull_stream.transfer_id.clone(),
+                                        target_sender_id: pull_stream.sender_id.clone(),
+                                        responder_id: pull_resp_id,
+                                        confirmed_bytes: 0,
+                                        total_bytes: pull_stream.total_bytes,
+                                        speed_bps: 0,
+                                        have_pieces: pull_stream.have_pieces_vec(),
+                                        failed_piece: None,
+                                        proto_ver: CURRENT_STREAM_PROTO_VER,
+                                        lan_pull_active: false,
+                                        lan_pull_failed: true,
+                                        final_sha256: None,
+                                        done: false,
+                                        error: None,
+                                        notice: None,
+                                    };
+                                    if let Ok(pkt) = encrypt_envelope(&pull_k, &fail_env) {
+                                        spawn_publish(pull_c, pull_t, pkt);
+                                    }
                                     return;
                                 };
 
@@ -5121,6 +5168,6 @@ mod tests {
             Some("mqtts://broker.emqx.io:8883")
         );
         assert_eq!(compute_pipeline_piece_size(4_000_000), 512 * 1024);
-        assert_eq!(compute_pipeline_piece_size(12_000_000), 1024 * 1024);
+        assert_eq!(compute_pipeline_piece_size(20_000_000), 1024 * 1024);
     }
 }

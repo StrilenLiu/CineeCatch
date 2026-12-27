@@ -4436,20 +4436,43 @@ select.mini-select:focus {
   touch-action: none !important;
 }
 
-/* Item #4 (v0.24.0): Equal-width & equal-height peer cards sized to the longest/tallest card, then 3 -> 2 -> 1 cols */
+/* Item #7 (v0.29.0): Centered uniform-width & equal-height peer cards (last-row orphan cleanly centered, crisp 1px border & checkbox!) */
 .peer-grid.peer-grid-uniform {
-  display: grid !important;
+  display: flex !important;
+  flex-wrap: wrap !important;
   justify-content: center !important;
   align-items: stretch !important;
-  grid-auto-rows: 1fr !important;
   gap: 8px !important;
 }
 
 .peer-grid.peer-grid-uniform .peer-item {
-  width: 100% !important;
+  flex: 0 1 var(--peer-card-w, 256px) !important;
+  width: var(--peer-card-w, 256px) !important;
   max-width: 100% !important;
   min-width: 0 !important;
-  height: 100% !important;
+  min-height: 46px !important;
+  box-sizing: border-box !important;
+  border-radius: 10px !important;
+  overflow: hidden !important;
+  align-items: center !important;
+}
+
+.peer-grid.peer-grid-uniform .peer-item > * {
+  position: relative;
+  z-index: 1;
+}
+
+.peer-grid.peer-grid-uniform .peer-item.mutual-flowing::before {
+  z-index: 0 !important;
+  border-radius: 10px !important;
+}
+
+.peer-grid.peer-grid-uniform .peer-item input[type="checkbox"] {
+  flex-shrink: 0 !important;
+  width: 15px !important;
+  height: 15px !important;
+  margin: 0 !important;
+  accent-color: #4f8cff;
 }
 
 .peer-grid.peer-grid-uniform .peer-item .peer-meta {
@@ -4472,35 +4495,110 @@ select.mini-select:focus {
 }
 
 @media (max-width: 440px) {
+  .peer-grid.peer-grid-uniform .peer-item {
+    flex: 1 1 100% !important;
+    width: 100% !important;
+  }
   .peer-grid.peer-grid-uniform .peer-item .peer-os-part {
     white-space: normal !important;
     word-break: break-word;
   }
 }
 
-/* Item #1 (v0.26.0): Smooth, calm wide blue-indigo-violet flowing gradient on ALL progress bars (not too short/busy!) */
-@keyframes progFlowStreamV25 {
+/* Item #5 (v0.29.0): GPU-accelerated slow smooth flowing gradient on ALL progress bars (same calm wide blue-violet style, guaranteed animated in WKWebView & WebView2!) */
+@keyframes progFlowSlideSlowV29 {
   from {
-    background-position: 0px 0px;
+    transform: translate3d(-50%, 0, 0);
   }
   to {
-    background-position: 360px 0px;
+    transform: translate3d(0%, 0, 0);
   }
 }
 
 .prog-fill,
 .prog-fill-flowing,
 .prog-fill-batch {
-  background: repeating-linear-gradient(
+  position: relative !important;
+  overflow: hidden !important;
+  border-radius: 99px !important;
+  background: transparent !important;
+  animation: none !important;
+}
+
+.prog-fill::after,
+.prog-fill-flowing::after,
+.prog-fill-batch::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 200%;
+  min-width: 720px;
+  background: linear-gradient(
     90deg,
-    #38bdf8 0px,
-    #4f8cff 90px,
-    #6366f1 180px,
-    #8b5cf6 270px,
-    #38bdf8 360px
-  ) !important;
-  background-size: 360px 100% !important;
-  animation: progFlowStreamV25 2.4s linear infinite !important;
+    #38bdf8 0%,
+    #4f8cff 12.5%,
+    #6366f1 25%,
+    #8b5cf6 37.5%,
+    #38bdf8 50%,
+    #4f8cff 62.5%,
+    #6366f1 75%,
+    #8b5cf6 87.5%,
+    #38bdf8 100%
+  );
+  animation: progFlowSlideSlowV29 4.8s linear infinite;
+  will-change: transform;
+  pointer-events: none;
+}
+
+/* Item #8 (v0.29.0): Mobile Transfer History Card — full-width readable text above a clean dedicated action-button row (zero text squishing!) */
+@media (max-width: 720px) {
+  .transfer-row {
+    display: grid !important;
+    grid-template-columns: 28px minmax(0, 1fr) !important;
+    column-gap: 9px !important;
+    row-gap: 8px !important;
+    align-items: start !important;
+    padding: 9px 10px !important;
+  }
+  .transfer-row .dir-badge {
+    grid-column: 1;
+    grid-row: 1;
+    margin-top: 2px;
+  }
+  .transfer-row .transfer-body {
+    grid-column: 2;
+    grid-row: 1;
+    min-width: 0 !important;
+    width: 100% !important;
+  }
+  .transfer-row .transfer-head {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    align-items: baseline !important;
+    gap: 3px 8px !important;
+  }
+  .transfer-row .transfer-filepath {
+    word-break: break-word !important;
+    overflow-wrap: anywhere !important;
+    line-height: 1.45;
+  }
+  .transfer-row .transfer-actions {
+    grid-column: 1 / -1 !important;
+    grid-row: 2 !important;
+    width: 100% !important;
+    display: flex !important;
+    flex-wrap: wrap !important;
+    justify-content: flex-end !important;
+    gap: 6px !important;
+    padding-top: 7px;
+    border-top: 1px dashed var(--border-subtle);
+  }
+  .transfer-row .transfer-actions .btn {
+    padding: 4px 10px !important;
+    font-size: 12px !important;
+  }
 }
 
 /* Item #13: Eliminate 1px transparent-border gradient wrap artifact on blue primary buttons */

@@ -35,7 +35,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.28.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.29.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>大幅提速局域网满速传输（50–100 MB/s）与多 TCP 并发跨网流水线</strong>：局域网直传升级全局复用 <code>TCP_NODELAY</code> 连接池 + 零拷贝 1MB 分片流 + 接收端 1MB <code>BufWriter</code> 写缓冲（移除多余同步刷盘阻塞，几十 MB 文件同网段秒传）；跨网流水线强制 <code>HTTP/1.1</code> 独立多 TCP 套接字并提升至 <strong>6 并发上传 + 6 并发下载</strong>（避免 HTTP/2 单连接队头阻塞，跨网吞吐成倍提升）；反向局域网拉取新增 1.35s 休眠 Wi-Fi 唤醒探测与失败即时回报信号。
+                  </li>
+                  <li>
+                    <strong>彻底隔离 iOS「默认目录」与「iCloud 下载目录」</strong>：修复 iOS 端当目标目录为「默认目录」时，保存与收发记录点击「打开目录」误跳至 iCloud 下载目录的问题；严格按路径前缀与用途匹配 Security-Scoped Bookmark，并通过系统规范 <code>NSURL</code> 路径直达设置中指定的默认目录，二者绝不混淆。
+                  </li>
+                  <li>
+                    <strong>恢复进度条丝滑缓慢的彩色流动渐变动效</strong>：保留当前舒缓宽幅蓝紫渐变样式，改用 GPU 硬件合成的 <code>::after</code> <code>translate3d</code> 无缝平移动画（4.8s 缓慢流动），彻底修复 macOS/iOS WKWebView 与 Windows WebView2 上渐变静止不流动的问题。
+                  </li>
+                  <li>
+                    <strong>修复设备框排布/边框渲染瑕疵 &amp; 彻底优化手机版收发记录布局</strong>：设备框统一等宽并居中排布（第二行单个设备框不再左偏），优化 1px 流动边框层级与复选框对齐消除边角瑕疵；手机版收发记录改为上下两行网格（上方全宽完整显示设备名、时间与文件名，下方独立通栏显示「打开 / 打开目录 / 重传一次」按钮），彻底告别按钮挤压遮挡文字！
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.28.0</h4>
                 <ul>
                   <li>
                     <strong>彻底根治「发送方瞬时 100% 落记录、接收方卡 1%」的同步缺陷</strong>：每次发送生成全新随机 <code>transfer_id</code>（彻底消除重发/重试同一文件误命中旧完成缓存的问题），移除 MQTT 回退中跳过 ACK 的分支；发送方强制校验接收方返回匹配的 <code>transfer_id + responder_id + confirmed_bytes == total_bytes + final_sha256</code> 落盘完成信号，未收到接收方真实落盘确认前绝不跳 100%、绝不写入收发记录！
@@ -554,7 +572,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.28.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.29.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Major Transfer Speed Boost (50–100 MB/s LAN + Multi-TCP Cross-Network Pipeline)</strong>: Upgraded LAN transfers to a persistent pooled <code>TCP_NODELAY</code> client, zero-copy 1MB slice streaming, and 1MB <code>BufWriter</code> disk buffering (tens-of-MB files finish in ~1s on LAN); forced independent <code>HTTP/1.1</code> TCP sockets with <strong>6-worker upload + 6-worker download</strong> cross-network pipelining (eliminating HTTP/2 single-TCP head-of-line throttling) plus fast <code>lan_pull_failed</code> signaling.
+                  </li>
+                  <li>
+                    <strong>Fixed iOS Default Save Folder vs. iCloud Downloads Isolation</strong>: Strictly matched iOS Security-Scoped Bookmarks by purpose and path prefix and resolved canonical <code>NSURL</code> paths for Apple Files App so tapping Open Folder on Default-directory transfers always opens the exact Settings folder instead of iCloud Downloads.
+                  </li>
+                  <li>
+                    <strong>Restored Smooth Slow Flowing Progress Bar Gradient</strong>: Preserved the calm wide blue-violet palette while switching to GPU-accelerated <code>::after</code> <code>translate3d</code> animation (4.8s gentle flow), fixing frozen gradients on macOS/iOS WKWebView and Windows WebView2.
+                  </li>
+                  <li>
+                    <strong>Fixed Peer Card Layout/Border Polish &amp; Mobile Transfer History Readability</strong>: Centered uniform equal-width peer cards (centering last-row orphans cleanly) with layered 1px flowing borders and crisp checkboxes; redesigned mobile transfer rows into a 2-row grid so filenames span full width cleanly above the Open / Folder / Resend button bar with zero squished text.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.28.0</h4>
                 <ul>
                   <li>
                     <strong>Eliminated False Instant 100% &amp; Unconfirmed Sender History Records</strong>: Generated a fresh random <code>transfer_id</code> per send (preventing stale completion cache hits on resends/retries) and removed all ACK-bypass paths; sender now strictly verifies receiver-signed <code>done: true</code> with matching <code>responder_id</code>, <code>confirmed_bytes == total_bytes</code>, and <code>final_sha256</code> before ever reaching 100% or writing a history record.

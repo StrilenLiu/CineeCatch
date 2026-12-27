@@ -1815,9 +1815,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             className="peer-grid peer-grid-uniform"
             style={
               peerGridLayout.cardWidth
-                ? {
-                    gridTemplateColumns: `repeat(${peerGridLayout.cols}, minmax(0, ${peerGridLayout.cardWidth}px))`,
-                  }
+                ? ({
+                    "--peer-card-w": `${peerGridLayout.cardWidth}px`,
+                  } as React.CSSProperties)
                 : undefined
             }
           >
