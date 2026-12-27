@@ -521,7 +521,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.30.0)
+            (v0.31.0)
           </h3>
           <button
             className="btn btn-sm btn-ghost"
@@ -614,6 +614,55 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <Globe size={13} /> {t.sync.joinBtn}
                   </button>
                 )}
+              </div>
+
+              {/* v0.31.0 LAN-Only Privacy Switch + Transparent Public Relay & FAT32 Explanation */}
+              <div className="relay-privacy-callout">
+                <div className="relay-privacy-toggle-row">
+                  <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                    {form.language === "zh"
+                      ? "仅限局域网直连（禁用公网中转）"
+                      : "LAN-Only Direct Mode (Disable Public Relay)"}
+                  </span>
+                  <span
+                    className={`ios-toggle ${form.lan_only_mode ? "on" : ""}`}
+                    onClick={() =>
+                      setForm({
+                        ...form,
+                        lan_only_mode: !form.lan_only_mode,
+                      })
+                    }
+                  >
+                    <span className="ios-toggle-knob" />
+                  </span>
+                </div>
+                <div className="relay-privacy-notes">
+                  {form.language === "zh" ? (
+                    <>
+                      <p>
+                        <strong>• 同局域网直传（不限大小）</strong>：同一局域网下优先自动直连（正向推送 / 反向拉取），文件内容<strong>不经过任何公网中转站</strong>且不设单文件大小上限（仅当目标目录所在分区为 FAT32 及以下时检测并提示 4GB 上限）。
+                      </p>
+                      <p>
+                        <strong>• 跨公网中转说明（关闭此开关时启用）</strong>：跨公网传输 &gt;128KB 文件会先在本地使用{" "}
+                        <strong>PBKDF2-HMAC-SHA256 + 每文件独立随机密钥 + AES-256-GCM</strong>{" "}
+                        端到端加密分片，再经公共免费临时节点（<code>temp.sh</code> /{" "}
+                        <code>tmpfiles.org</code> / <code>litterbox</code>，单文件上限 2GB、过期自动销毁）中转；第三方节点仅见随机乱码密文与传输元数据（IP/大小/时间），<strong>无法看到文件名与内容</strong>。建议使用 12 位以上复杂口令；若传输公司涉密或严禁出内网文件，请开启上方开关彻底禁止公网中转。
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p>
+                        <strong>• Unlimited LAN Direct</strong>: Devices on the same LAN transfer directly (forward push / reverse pull) without touching any public file relay and with <strong>no file-size cap</strong> (only guarding against the 4 GB FAT32 partition limit).
+                      </p>
+                      <p>
+                        <strong>• Public Relay Transparency (when OFF)</strong>: Cross-network transfers &gt;128 KB are encrypted locally with{" "}
+                        <strong>PBKDF2-HMAC-SHA256 + per-file random key + AES-256-GCM</strong>{" "}
+                        and streamed through auto-expiring public temporary relays (<code>temp.sh</code> /{" "}
+                        <code>tmpfiles.org</code> / <code>litterbox</code>, up to 2 GB). Relays see only opaque ciphertext and transport metadata—never filenames or content. Use a strong 12+ char passphrase, or turn ON LAN-Only Mode above to block all public relay uploads for confidential/intranet files.
+                      </p>
+                    </>
+                  )}
+                </div>
               </div>
             </div>
 

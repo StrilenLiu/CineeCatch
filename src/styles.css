@@ -4682,23 +4682,46 @@ select.mini-select:focus {
 
 /* ===== v0.30.0 Drag-Hover Highlight & File Transfer Queue ===== */
 
-/* Item #1: Unmistakable vivid highlight on "Select Files / Folders" button while dragging files over it before release */
+/* Item #1 (v0.31.0): Border-only highlight on "Select Files / Folders" button while dragging files over it — matches peer card drop-active style! */
 button.btn-primary.sync-wide-std-btn.drop-active,
 button[data-drop-zone="send-files"].drop-active {
-  background: linear-gradient(
-    135deg,
-    #0ea5e9 0%,
-    #22d3ee 52%,
-    #34d399 100%
-  ) !important;
-  border: 2px solid #a5f3fc !important;
-  color: #ffffff !important;
-  box-shadow: 0 0 0 4px rgba(34, 211, 238, 0.42),
-    0 8px 26px rgba(14, 165, 233, 0.48) !important;
+  border: 2px solid #38bdf8 !important;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.42),
+    0 8px 24px rgba(79, 140, 255, 0.32) !important;
   transform: translateY(-1px) scale(1.008) !important;
-  filter: brightness(1.06) !important;
   opacity: 1 !important;
   transition: all 0.12s ease !important;
+}
+
+/* v0.31.0 Settings Public Relay Transparency Callout */
+.relay-privacy-callout {
+  margin-top: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.relay-privacy-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.relay-privacy-notes {
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  padding-top: 5px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.relay-privacy-notes p {
+  margin: 2px 0;
 }
 
 /* Item #2: Active transfer target tag, inline queued badge, and queued progress cards stack */

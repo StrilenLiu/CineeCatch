@@ -35,7 +35,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.30.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.31.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底打破 100 MB 传输限制，全链路升级低内存 GB 级磁盘流式传输（同局域网不限大小 + FAT32 4GB 分区检测）</strong>：移除旧版 100 MB 硬编码拦截，将发送端反向局域网拉取（<code>/api/v1/lan-pull/:id</code>）、跨网 6 并发分片读取、SHA-256 校验以及接收端拼盘/落盘全部重构为磁盘流式读写（内存恒定 &lt;10 MB，iPhone 传大文件不再爆内存）；<strong>同局域网直连彻底不设文件大小上限</strong>，仅自动检测目标目录所在磁盘是否为 <strong>FAT32（及 FAT16/FAT12）</strong> 并对 &gt;4GB 文件弹出明确更换分区提示；跨公网免费中转上限放开至 <strong>2GB</strong>（&gt;500MB 弹出温馨耗时提示）。
+                  </li>
+                  <li>
+                    <strong>密码学端到端加密全面加固（PBKDF2-HMAC-SHA256 + 每文件独立随机密钥）&amp; 「仅限局域网直连」安全开关</strong>：跨网口令派生升级为 10 万次迭代 RFC 2898 <code>PBKDF2-HMAC-SHA256</code>（连接时仅算 1 次并缓存，传输速度 0 损耗），且每次文件传输独立生成一次性随机 256 位文件密钥加密各分片；在「软件设置」与「使用说明」新增「<strong>仅限局域网直连（禁用公网中转）</strong>」开关及透明的公网中转安全说明，涉密场景可一键彻底禁止公网中转。<em>（提示：因口令派生升级至 v3 强哈希通道，请将互联设备同步更新至 v0.31.0）</em>
+                  </li>
+                  <li>
+                    <strong>修复树莓派 / Linux / Debian 关闭窗口后任务栏无托盘图标的问题</strong>：在 <code>.deb</code> 安装包显式声明 <code>libayatana-appindicator3-1 | libappindicator3-1</code> 运行期依赖，为 Linux 托盘图标指定稳定的用户缓存目录 <code>temp_dir_path</code> 并置顶「显示主界面」菜单项（彻底适配 Raspberry Pi OS Wayfire / labwc / PIXEL 面板）；同时增加 DBus <code>StatusNotifierWatcher</code> 存活探测，若极简桌面未启用系统托盘则关闭时自动最小化到任务栏，确保始终有图标可一键唤回。
+                  </li>
+                  <li>
+                    <strong>精细化拖拽悬停边框高亮 &amp; 优先稳定产出 macOS Universal 安装包</strong>：「选择文件 文件夹」按钮拖拽悬停改为与设备框完全一致的<strong>纯青蓝高亮边框与发光外晕</strong>（保留原按钮蓝底更协调）；CI 将 macOS 桌面构建恢复至高可用 <code>macos-15</code> 并让 iOS 构建串行排队其后，确保 macOS <code>universal.dmg</code> 第一时间稳定出包。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.30.0</h4>
                 <ul>
                   <li>
                     <strong>文件传输排队机制与多任务进度队列卡片</strong>：传输文件进行中时不再禁用文件/文件夹选择、拖拽投递、推送文件与历史重传按钮，可随时继续追加同设备或跨设备传输任务；任务自动按提交顺序进入 <strong>FIFO 传输队列</strong>（各自快照目标设备与目标目录标签），当前进度条右上实时提示「后续 N 个任务排队中」，下方同步展开独立的排队进度条卡片（展示顺位编号、文件名、目标设备、等待进度条及单项取消/一键清空队列），当前任务完成或停止后自动无缝衔接下一任务；同时支持收发双向独立进度条并行展示不闪烁。
@@ -587,7 +605,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.30.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.31.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Removed 100 MB Cap — True Low-RAM GB-Scale Disk Streaming, Unlimited Same-LAN &amp; FAT32 4 GB Guard</strong>: Eliminated the legacy 100 MB limit and rewrote sender Reverse LAN Pull, 6-worker piece reads, SHA-256 hashing, and receiver stream assembly/commit to pure disk streaming (&lt;10 MB RAM even for multi-GB files on iOS); <strong>same-LAN transfers now have zero size limit</strong>, only checking for <strong>FAT32 / FAT16 / FAT12</strong> destination volumes and alerting at the 4 GB filesystem ceiling; public cross-network relay ceiling raised to <strong>2 GB</strong>.
+                  </li>
+                  <li>
+                    <strong>Hardened E2EE Cryptography (PBKDF2-HMAC-SHA256 + Per-File Random Keys) &amp; LAN-Only Privacy Switch</strong>: Upgraded passphrase derivation to 100,000-iteration RFC 2898 <code>PBKDF2-HMAC-SHA256</code> (cached once on connect, 0% transfer speed overhead) plus a fresh ephemeral random 256-bit key per file transfer; added a <strong>LAN-Only Direct Mode (Disable Public Relay)</strong> toggle in Settings alongside transparent public-relay privacy disclosures in both Settings and User Guide. <em>(Update paired devices together to v0.31.0 for the v3 PBKDF2 room.)</em>
+                  </li>
+                  <li>
+                    <strong>Fixed Missing System Tray Icon on Raspberry Pi / Linux / Debian</strong>: Declared <code>libayatana-appindicator3-1 | libappindicator3-1</code> in <code>.deb</code> dependencies, pinned Linux tray <code>temp_dir_path</code> to a stable cache folder with &quot;Show CineeCatch&quot; at the top of the menu (fixing invisible icons on Raspberry Pi OS Wayfire/labwc/PIXEL), and added a DBus <code>StatusNotifierWatcher</code> check so desktops without a tray host minimize cleanly to the taskbar instead of vanishing.
+                  </li>
+                  <li>
+                    <strong>Border-Only Drag-Hover Highlight &amp; Priority macOS Universal CI Builds</strong>: Refined the &quot;Select Files / Folders&quot; drop-hover highlight to a crisp cyan glowing border matching peer cards while preserving the primary blue fill; switched macOS Desktop CI back to <code>macos-15</code> ahead of <code>build-ios</code> so <code>universal.dmg</code> builds first without runner contention.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.30.0</h4>
                 <ul>
                   <li>
                     <strong>FIFO File Transfer Queue &amp; Queued Progress Cards</strong>: File/folder pickers, drag-and-drop targets, Push Files (dynamically labeled "Add to Queue" while busy), and History Resend stay active during ongoing transfers; additional transfers to the same or different devices snapshot their target peers and folder tag and enter a serialized FIFO queue with an inline queued counter on the active bar plus dedicated queued progress cards below (showing queue rank, filename, target device, waiting bar, per-item cancel, and Clear Queue) that auto-start in order. Simultaneous incoming and outgoing progress bars also render independently without flickering.

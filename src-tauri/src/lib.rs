@@ -15,6 +15,39 @@ use tauri::{Emitter, Manager};
 
 pub struct PendingSharedFiles(pub RwLock<Vec<String>>);
 pub struct PendingShortcutAction(pub RwLock<Option<String>>);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub struct TrayIconAvailable(pub std::sync::atomic::AtomicBool);
+
+/// On Linux (including Raspberry Pi OS Wayfire/labwc/LXDE & Debian), verify whether a live
+/// StatusNotifierWatcher / Ayatana AppIndicator tray daemon actually owns a DBus name.
+/// If no tray daemon is running, closing the window falls back to taskbar `minimize()` so the
+/// app icon ALWAYS remains accessible on the panel instead of disappearing invisibly!
+#[cfg(target_os = "linux")]
+fn linux_status_notifier_active() -> bool {
+    for bus_name in [
+        "org.kde.StatusNotifierWatcher",
+        "org.freedesktop.StatusNotifierWatcher",
+        "org.ayatana.StatusNotifierWatcher",
+    ] {
+        if let Ok(out) = std::process::Command::new("dbus-send")
+            .args([
+                "--session",
+                "--dest=org.freedesktop.DBus",
+                "--type=method_call",
+                "--print-reply",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.NameHasOwner",
+                &format!("string:{}", bus_name),
+            ])
+            .output()
+        {
+            if String::from_utf8_lossy(&out.stdout).contains("boolean true") {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 pub mod intake {
     use super::PendingSharedFiles;
@@ -217,7 +250,25 @@ pub fn run() {
 
                     if close_action == "minimize_to_tray" {
                         api.prevent_close();
-                        let _ = window.hide();
+                        #[cfg(target_os = "linux")]
+                        {
+                            let tray_ok = window
+                                .app_handle()
+                                .try_state::<Arc<TrayIconAvailable>>()
+                                .map(|t| t.0.load(std::sync::atomic::Ordering::Relaxed))
+                                .unwrap_or(false)
+                                && linux_status_notifier_active();
+                            if tray_ok {
+                                let _ = window.hide();
+                            } else {
+                                // Keep icon visible in Raspberry Pi / Debian taskbar when no tray host exists!
+                                let _ = window.minimize();
+                            }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = window.hide();
+                        }
                     } else {
                         window.app_handle().exit(0);
                     }
@@ -247,13 +298,18 @@ pub fn run() {
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
+                let tray_available = Arc::new(TrayIconAvailable(std::sync::atomic::AtomicBool::new(false)));
+                app.manage(tray_available.clone());
                 let initial_cfg = settings_state.get();
-                setup_desktop_features(
+                let tray_ok = setup_desktop_features(
                     app,
                     cap_state,
                     &initial_cfg.capture_shortcut,
                     &initial_cfg.language,
                 )?;
+                tray_available
+                    .0
+                    .store(tray_ok, std::sync::atomic::Ordering::Relaxed);
                 if let Some(main_win) = app.get_webview_window("main") {
                     let _ = main_win.set_title(&format!("CineeCatch v{}", env!("CARGO_PKG_VERSION")));
                     // Explicitly apply crisp 128x128 app icon to main window & Windows 10 taskbar (Item #14)
@@ -565,6 +621,22 @@ fn build_localized_tray_menu(
     let settings_i = MenuItem::with_id(app, "settings", if is_en { "Settings" } else { "软件设置" }, true, None::<&str>)?;
     let show_i = MenuItem::with_id(app, "show", if is_en { "Show CineeCatch" } else { "显示主界面" }, true, None::<&str>)?;
     let quit_i = MenuItem::with_id(app, "quit", if is_en { "Quit" } else { "退出程序" }, true, None::<&str>)?;
+    #[cfg(target_os = "linux")]
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_i,
+            &capture_i,
+            &board_i,
+            &ocr_i,
+            &sync_i,
+            &guide_i,
+            &log_i,
+            &settings_i,
+            &quit_i,
+        ],
+    )?;
+    #[cfg(not(target_os = "linux"))]
     let menu = Menu::with_items(
         app,
         &[
@@ -597,7 +669,7 @@ fn setup_desktop_features(
     cap_state: Arc<CaptureState>,
     shortcut_str: &str,
     lang: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<bool, Box<dyn std::error::Error>> {
     use tauri::{
         tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
         Emitter,
@@ -606,11 +678,32 @@ fn setup_desktop_features(
     let menu = build_localized_tray_menu(app.handle(), lang)?;
 
     let tray_cap_state = cap_state.clone();
-    if let Some(default_icon) = app.default_window_icon().cloned() {
-        let _tray = TrayIconBuilder::with_id("main-tray")
-            .icon(default_icon)
+    let tray_icon_img = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))
+        .ok()
+        .or_else(|| app.default_window_icon().cloned());
+
+    let mut tray_ok = false;
+    if let Some(icon_img) = tray_icon_img {
+        let mut builder = TrayIconBuilder::with_id("main-tray")
+            .icon(icon_img)
             .tooltip(&format!("CineeCatch v{}", env!("CARGO_PKG_VERSION")))
-            .menu(&menu)
+            .menu(&menu);
+
+        // On Linux (especially Raspberry Pi OS Wayfire / labwc / PIXEL wf-panel-pi), libayatana-appindicator3
+        // loads the tray icon PNG from a file on disk; explicitly pinning temp_dir_path to a stable
+        // user-accessible cache directory fixes invisible tray icons!
+        #[cfg(target_os = "linux")]
+        {
+            let tray_dir = app
+                .path()
+                .app_cache_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("cineecatch"))
+                .join("tray-icon");
+            let _ = std::fs::create_dir_all(&tray_dir);
+            builder = builder.temp_dir_path(tray_dir);
+        }
+
+        match builder
             .on_menu_event(move |app_handle, event| {
                 let show_main = || {
                     if let Some(win) = app_handle.get_webview_window("main") {
@@ -678,10 +771,24 @@ fn setup_desktop_features(
                     }
                 }
             })
-            .build(app)?;
+            .build(app)
+        {
+            Ok(_) => {
+                tray_ok = true;
+            }
+            Err(e) => {
+                logger::log_warn(
+                    "tray",
+                    format!(
+                        "System tray icon init unavailable ({}); closing window will minimize to taskbar instead",
+                        e
+                    ),
+                );
+            }
+        }
     }
 
     let _ = register_desktop_capture_shortcut(app.handle(), shortcut_str, cap_state);
 
-    Ok(())
+    Ok(tray_ok)
 }

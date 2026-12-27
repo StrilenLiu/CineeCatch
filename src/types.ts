@@ -31,6 +31,7 @@ export interface AppSettings {
   save_dir?: string;
   auto_apply_clipboard?: boolean;
   auto_sync_clipboard?: boolean;
+  lan_only_mode?: boolean;
 }
 
 export interface LiveClipboardState {

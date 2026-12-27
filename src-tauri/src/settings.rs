@@ -41,6 +41,8 @@ pub struct AppSettings {
     pub save_dir: String,
     pub auto_apply_clipboard: bool,
     pub auto_sync_clipboard: bool,
+    /// When true, strictly forbid uploading files/payloads to any public internet relay; allow LAN direct push & reverse LAN pull only (Default: false)
+    pub lan_only_mode: bool,
 }
 
 impl Default for AppSettings {
@@ -66,6 +68,7 @@ impl Default for AppSettings {
             save_dir: String::new(),
             auto_apply_clipboard: true,
             auto_sync_clipboard: true,
+            lan_only_mode: false,
         }
     }
 }

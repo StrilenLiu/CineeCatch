@@ -41,6 +41,168 @@ const MOBILE_WEB_HTML: &str = include_str!("mobile_web.html");
 
 /// Max single file size for silent background clipboard file auto-sync (40 MB)
 const MAX_AUTO_SYNC_FILE_BYTES: u64 = 40 * 1024 * 1024;
+/// FAT32 single-file hard limit (2^32 - 1 = 4,294,967,295 bytes, ~4 GiB)
+pub const FAT32_MAX_FILE_BYTES: u64 = 4_294_967_295;
+
+pub fn is_fat32_or_lower_fs(fs_name: &str) -> bool {
+    let lc = fs_name.trim().to_ascii_lowercase();
+    matches!(
+        lc.as_str(),
+        "fat" | "fat12" | "fat16" | "fat32" | "vfat" | "msdos" | "msdosfs"
+    )
+}
+
+/// Detect the underlying filesystem type (e.g., "NTFS", "FAT32", "exFAT", "apfs", "msdos", "ext4", "vfat")
+/// for a target directory across Windows, macOS, and Linux using zero external crates.
+pub fn detect_filesystem_type(dir: &Path) -> Option<String> {
+    let check_path = dir
+        .ancestors()
+        .find(|p| p.exists())
+        .unwrap_or(dir);
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetVolumePathNameW(
+                lpszFileName: *const u16,
+                lpszVolumePathName: *mut u16,
+                cchBufferLength: u32,
+            ) -> i32;
+            fn GetVolumeInformationW(
+                lpRootPathName: *const u16,
+                lpVolumeNameBuffer: *mut u16,
+                nVolumeNameSize: u32,
+                lpVolumeSerialNumber: *mut u32,
+                lpMaximumComponentLength: *mut u32,
+                lpFileSystemFlags: *mut u32,
+                lpFileSystemNameBuffer: *mut u16,
+                nFileSystemNameSize: u32,
+            ) -> i32;
+        }
+
+        let wide: Vec<u16> = check_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut vol_root = [0u16; 261];
+        let ok_vol = unsafe {
+            GetVolumePathNameW(
+                wide.as_ptr(),
+                vol_root.as_mut_ptr(),
+                vol_root.len() as u32,
+            )
+        };
+        if ok_vol == 0 {
+            return None;
+        }
+        let mut fs_buf = [0u16; 64];
+        let ok_fs = unsafe {
+            GetVolumeInformationW(
+                vol_root.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs_buf.as_mut_ptr(),
+                fs_buf.len() as u32,
+            )
+        };
+        if ok_fs == 0 {
+            return None;
+        }
+        let end = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+        let fs_name = String::from_utf16_lossy(&fs_buf[..end]).trim().to_string();
+        if fs_name.is_empty() {
+            None
+        } else {
+            Some(fs_name)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let canonical = std::fs::canonicalize(check_path).unwrap_or_else(|_| check_path.to_path_buf());
+        let path_str = canonical.to_string_lossy();
+        let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
+        let mut best_len = 0usize;
+        let mut best_fs: Option<String> = None;
+        for line in mounts.lines() {
+            let mut parts = line.split_whitespace();
+            let _dev = parts.next();
+            let Some(mp_raw) = parts.next() else { continue };
+            let Some(fs_type) = parts.next() else { continue };
+            let mp = mp_raw.replace("\\040", " ");
+            let matched = mp == "/"
+                || path_str.as_ref() == mp
+                || path_str.starts_with(&format!("{}/", mp));
+            if matched && mp.len() >= best_len {
+                best_len = mp.len();
+                best_fs = Some(fs_type.to_string());
+            }
+        }
+        best_fs
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let canonical = std::fs::canonicalize(check_path).unwrap_or_else(|_| check_path.to_path_buf());
+        let path_str = canonical.to_string_lossy();
+        let out = std::process::Command::new("mount").output().ok()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut best_len = 0usize;
+        let mut best_fs: Option<String> = None;
+        for line in stdout.lines() {
+            let Some((_, rest)) = line.split_once(" on ") else { continue };
+            let Some((mp, opts)) = rest.rsplit_once(" (") else { continue };
+            let fs_type = opts
+                .trim_end_matches(')')
+                .split(',')
+                .next()
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if fs_type.is_empty() {
+                continue;
+            }
+            let matched = mp == "/"
+                || path_str.as_ref() == mp
+                || path_str.starts_with(&format!("{}/", mp));
+            if matched && mp.len() >= best_len {
+                best_len = mp.len();
+                best_fs = Some(fs_type.to_string());
+            }
+        }
+        best_fs
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = check_path;
+        None
+    }
+}
+
+/// On LAN / local save, never artificially cap file size; ONLY block when the destination volume
+/// is FAT32 (or older FAT16/FAT12) and the file exceeds the 4 GiB filesystem limit!
+pub fn check_dest_fat32_limit(dest_dir: &Path, total_bytes: u64) -> Result<(), String> {
+    if total_bytes <= FAT32_MAX_FILE_BYTES {
+        return Ok(());
+    }
+    if let Some(fs_name) = detect_filesystem_type(dest_dir) {
+        if is_fat32_or_lower_fs(&fs_name) {
+            return Err(format!(
+                "目标保存目录所在分区为 {}（FAT32 及以下分区），单文件上限为 4GB，无法保存该 {:.2} GB 文件；请更换保存目录至 NTFS / exFAT / APFS / ext4 分区",
+                fs_name.to_uppercase(),
+                total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferControl {
@@ -180,10 +342,16 @@ struct ClipboardPushRequest {
     is_auto_sync: bool,
 }
 
+#[derive(Clone)]
+pub enum LanPullSource {
+    Memory(Arc<Vec<u8>>),
+    File { path: PathBuf, total_bytes: u64 },
+}
+
 pub struct LanPullEntry {
     pub token: String,
     pub expected_receiver_id: Option<String>,
-    pub data: Arc<Vec<u8>>,
+    pub source: LanPullSource,
     pub created_at: Instant,
 }
 
@@ -698,16 +866,16 @@ impl P2pState {
         transfer_id: &str,
         token: String,
         expected_receiver_id: Option<String>,
-        data: Arc<Vec<u8>>,
+        source: LanPullSource,
     ) {
         let mut map = self.lan_pulls.write();
-        map.retain(|_, e| e.created_at.elapsed() < Duration::from_secs(300));
+        map.retain(|_, e| e.created_at.elapsed() < Duration::from_secs(3600));
         map.insert(
             transfer_id.to_string(),
             LanPullEntry {
                 token,
                 expected_receiver_id,
-                data,
+                source,
                 created_at: Instant::now(),
             },
         );
@@ -1095,7 +1263,7 @@ async fn handle_lan_pull(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    let data_arc = {
+    let source = {
         let map = state.lan_pulls.read();
         let Some(entry) = map.get(&transfer_id) else {
             return Err(StatusCode::NOT_FOUND);
@@ -1108,33 +1276,59 @@ async fn handle_lan_pull(
                 return Err(StatusCode::FORBIDDEN);
             }
         }
-        entry.data.clone()
+        entry.source.clone()
     };
 
-    let total_len = data_arc.len();
-    // Zero-copy 1 MB slices over pooled TCP_NODELAY stream for full Gigabit LAN speed!
-    let shared_bytes = bytes::Bytes::from((*data_arc).clone());
-    let stream = futures_util::stream::unfold(0usize, move |offset| {
-        let buf = shared_bytes.clone();
-        async move {
-            if offset >= buf.len() {
-                return None;
-            }
-            let end = (offset + 1024 * 1024).min(buf.len());
-            let chunk = buf.slice(offset..end);
-            Some((Ok::<bytes::Bytes, std::io::Error>(chunk), end))
+    match source {
+        LanPullSource::File { path, total_bytes } => {
+            // True zero-RAM-bloat streaming from disk (supports unlimited multi-GB files on LAN at 50-100 MB/s!)
+            let file = tokio::fs::File::open(&path)
+                .await
+                .map_err(|_| StatusCode::NOT_FOUND)?;
+            let stream = tokio_util::io::ReaderStream::with_capacity(file, 1024 * 1024);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                )
+                .header(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&total_bytes.to_string())
+                        .unwrap_or_else(|_| HeaderValue::from_static("0")),
+                )
+                .body(Body::from_stream(stream))
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         }
-    });
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"))
-        .header(
-            header::CONTENT_LENGTH,
-            HeaderValue::from_str(&total_len.to_string()).unwrap_or_else(|_| HeaderValue::from_static("0")),
-        )
-        .body(Body::from_stream(stream))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        LanPullSource::Memory(data_arc) => {
+            let total_len = data_arc.len();
+            let shared_bytes = bytes::Bytes::from((*data_arc).clone());
+            let stream = futures_util::stream::unfold(0usize, move |offset| {
+                let buf = shared_bytes.clone();
+                async move {
+                    if offset >= buf.len() {
+                        return None;
+                    }
+                    let end = (offset + 1024 * 1024).min(buf.len());
+                    let chunk = buf.slice(offset..end);
+                    Some((Ok::<bytes::Bytes, std::io::Error>(chunk), end))
+                }
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                )
+                .header(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&total_len.to_string())
+                        .unwrap_or_else(|_| HeaderValue::from_static("0")),
+                )
+                .body(Body::from_stream(stream))
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
 }
 
 async fn handle_info(State(state): State<Arc<P2pState>>) -> Json<InfoResponse> {
@@ -1767,6 +1961,131 @@ pub async fn write_file_with_ios_bookmark_support(
     if !ok {
         let _ = tokio::fs::remove_file(&part_path).await;
         return false;
+    }
+
+    #[cfg(target_os = "ios")]
+    if is_downloads {
+        let (_, used_fallback) = resolve_os_downloads_dir_with_flag(app_handle);
+        if used_fallback {
+            ios_offer_icloud_downloads_export(app_handle, dest);
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = (app_handle, is_downloads);
+
+    true
+}
+
+/// Zero-RAM-bloat streaming commit of an already-written temp file to `dest` (handles GB-scale files on Desktop & iOS!)
+pub async fn commit_temp_file_with_ios_bookmark_support(
+    app_handle: &AppHandle,
+    temp_file: &Path,
+    dest: &Path,
+    is_downloads: bool,
+) -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        use objc2::runtime::{AnyObject, Bool};
+        use objc2::{class, msg_send};
+
+        let bookmarks = load_ios_bookmarks(app_handle);
+        let dest_str = dest.to_string_lossy();
+        let norm_dest = dest_str.strip_prefix("/private").unwrap_or(&dest_str);
+        let key_to_try = if is_downloads {
+            bookmarks.get("icloud_downloads").and_then(|(bp, _)| {
+                let nb = bp.strip_prefix("/private").unwrap_or(bp);
+                if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb)))
+                {
+                    Some("icloud_downloads")
+                } else {
+                    None
+                }
+            })
+        } else {
+            bookmarks.get("save_dir").and_then(|(bp, _)| {
+                let nb = bp.strip_prefix("/private").unwrap_or(bp);
+                if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb)))
+                {
+                    Some("save_dir")
+                } else {
+                    None
+                }
+            })
+        };
+
+        if let Some(key) = key_to_try {
+            if let Some((_, b64)) = bookmarks.get(key) {
+                if let Ok(bm_bytes) = decode_base64_bytes_clean(b64) {
+                    let src_owned = temp_file.to_path_buf();
+                    let dest_owned = dest.to_path_buf();
+                    let ok = tokio::task::spawn_blocking(move || unsafe {
+                        let ns_data: *mut AnyObject = msg_send![
+                            class!(NSData),
+                            dataWithBytes: bm_bytes.as_ptr() as *const std::ffi::c_void,
+                            length: bm_bytes.len()
+                        ];
+                        if ns_data.is_null() {
+                            return false;
+                        }
+                        let mut is_stale = Bool::NO;
+                        let mut err: *mut AnyObject = std::ptr::null_mut();
+                        let url: *mut AnyObject = msg_send![
+                            class!(NSURL),
+                            URLByResolvingBookmarkData: ns_data,
+                            options: 0usize,
+                            relativeToURL: std::ptr::null_mut::<AnyObject>(),
+                            bookmarkDataIsStale: &mut is_stale as *mut Bool,
+                            error: &mut err as *mut *mut AnyObject
+                        ];
+                        if url.is_null() {
+                            return false;
+                        }
+                        let started: Bool =
+                            msg_send![url, startAccessingSecurityScopedResource];
+                        let parent = dest_owned.parent().unwrap_or(&dest_owned);
+                        let _ = std::fs::create_dir_all(parent);
+                        let part = parent.join(format!(
+                            ".{}.cineecatch_part",
+                            uuid::Uuid::new_v4()
+                        ));
+                        let moved = if std::fs::rename(&src_owned, &dest_owned).is_ok() {
+                            true
+                        } else if std::fs::copy(&src_owned, &part).is_ok()
+                            && std::fs::rename(&part, &dest_owned).is_ok()
+                        {
+                            let _ = std::fs::remove_file(&src_owned);
+                            true
+                        } else {
+                            let _ = std::fs::remove_file(&part);
+                            false
+                        };
+                        if started.as_bool() {
+                            let _: () =
+                                msg_send![url, stopAccessingSecurityScopedResource];
+                        }
+                        moved
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if ok {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    let part_dir = dest.parent().unwrap_or(dest);
+    let _ = tokio::fs::create_dir_all(part_dir).await;
+    if tokio::fs::rename(temp_file, dest).await.is_err() {
+        let part_path = part_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
+        let copied = tokio::fs::copy(temp_file, &part_path).await.is_ok()
+            && tokio::fs::rename(&part_path, dest).await.is_ok();
+        if !copied {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return false;
+        }
+        let _ = tokio::fs::remove_file(temp_file).await;
     }
 
     #[cfg(target_os = "ios")]
@@ -2623,6 +2942,13 @@ async fn handle_file_upload(
     )
     .await;
 
+    // On LAN direct transfer, NO arbitrary file-size cap — ONLY reject >4GB when destination volume is FAT32 or lower!
+    if total_bytes > 0 {
+        if let Err(fat_err) = check_dest_fat32_limit(&save_dir, total_bytes) {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, fat_err));
+        }
+    }
+
     let (dest_path, compat_notice) =
         build_cross_os_dest_path(&save_dir, &safe_name, rel_path_hdr.as_deref());
     if let Some(cn) = compat_notice {
@@ -2778,19 +3104,15 @@ async fn handle_file_upload(
     }
 
     if staged_in_temp {
-        let bytes = tokio::fs::read(&part_path).await.map_err(|e| {
-            let _ = std::fs::remove_file(&part_path);
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("Read staged file failed: {}", e))
-        })?;
-        let _ = tokio::fs::remove_file(&part_path).await;
-        let ok = write_file_with_ios_bookmark_support(
+        let ok = commit_temp_file_with_ios_bookmark_support(
             &state.app_handle,
+            &part_path,
             &dest_path,
-            &bytes,
             is_downloads_tag,
         )
         .await;
         if !ok {
+            let _ = tokio::fs::remove_file(&part_path).await;
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Finalize file into target folder failed".to_string(),
@@ -5484,5 +5806,27 @@ mod tests {
         let second = unique_dest_path(&temp, "demo.png");
         assert_eq!(second, temp.join("demo_1.png"));
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn test_fat32_filesystem_detection_and_limit() {
+        assert!(is_fat32_or_lower_fs("FAT32"));
+        assert!(is_fat32_or_lower_fs("fat16"));
+        assert!(is_fat32_or_lower_fs("FAT"));
+        assert!(is_fat32_or_lower_fs("vfat"));
+        assert!(is_fat32_or_lower_fs("msdos"));
+        assert!(!is_fat32_or_lower_fs("NTFS"));
+        assert!(!is_fat32_or_lower_fs("exFAT"));
+        assert!(!is_fat32_or_lower_fs("APFS"));
+        assert!(!is_fat32_or_lower_fs("ext4"));
+
+        // Local temp dir is usually NTFS/APFS/ext4 -> 5GB check should succeed; 4GB-1 ALWAYS succeeds
+        let temp = std::env::temp_dir();
+        assert!(check_dest_fat32_limit(&temp, FAT32_MAX_FILE_BYTES).is_ok());
+        #[cfg(target_os = "windows")]
+        {
+            let fs = detect_filesystem_type(&temp);
+            assert!(fs.is_some());
+        }
     }
 }

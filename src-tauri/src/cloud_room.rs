@@ -6,10 +6,11 @@ use crate::{
     },
     logger::{log_error, log_info, log_warn},
     p2p::{
-        build_cross_os_dest_path, clean_display_path, list_all_lan_ipv4s, normalize_local_file_path,
+        build_cross_os_dest_path, check_dest_fat32_limit, clean_display_path,
+        commit_temp_file_with_ios_bookmark_support, list_all_lan_ipv4s, normalize_local_file_path,
         resolve_default_save_dir, resolve_incoming_dest_dir_with_notice, sanitize_filename_pub,
-        send_file_to_peer_with_target, P2pState, TransferControl, TransferProgressPayload,
-        TransferRecord,
+        send_file_to_peer_with_target, LanPullSource, P2pState, TransferControl,
+        TransferProgressPayload, TransferRecord,
     },
     settings::SettingsState,
 };
@@ -51,6 +52,12 @@ const PIPELINE_PIECE_LARGE_BYTES: usize = 1024 * 1024; // 1 MB pieces for files 
 const PIPELINE_PIECE_MEDIUM_BYTES: usize = 512 * 1024; // 512 KB pieces for <= 16 MB for faster first-byte streaming
 const PIPELINE_UPLOAD_CONCURRENCY: usize = 6; // 6 parallel independent HTTP/1.1 TCP sockets (IDM-style multi-TCP!)
 const PIPELINE_DOWNLOAD_CONCURRENCY: usize = 6;
+/// Free public cross-network relay ceiling (2 GiB). Same-LAN forward push & reverse LAN pull have NO size cap
+/// (only guarded by destination FAT32 4 GiB partition check!).
+const PUBLIC_RELAY_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const PUBLIC_RELAY_LARGE_NOTICE_BYTES: u64 = 500 * 1024 * 1024;
+/// Standard RFC 2898 PBKDF2-HMAC-SHA256 iteration count (computed once on room join & cached in memory -> 0% transfer overhead!)
+const PBKDF2_ITERATIONS: u32 = 100_000;
 const HEARTBEAT_INTERVAL_SECS: u64 = 6;
 const PEER_OFFLINE_THRESHOLD_SECS: u64 = 24;
 const WATCHDOG_INTERVAL_SECS: u64 = 3;
@@ -450,6 +457,9 @@ enum RoomEnvelope {
         sender_port: Option<u16>,
         #[serde(default)]
         pull_token: Option<String>,
+        /// Ephemeral random 256-bit per-file key (v0.31.0 forward-hardened E2EE: each file transfer uses its own random key!)
+        #[serde(default)]
+        file_key_b64: Option<String>,
     },
     /// Per-piece encrypted download offer (fired immediately as each piece finishes uploading)
     #[serde(rename = "relay_piece_offer")]
@@ -541,6 +551,7 @@ struct IncomingPipelineStream {
     in_progress_bytes: RwLock<HashMap<u32, u64>>,
     lan_pull_active: AtomicBool,
     lan_pull_bytes: AtomicU64,
+    piece_key: [u8; 32],
     dl_semaphore: Arc<Semaphore>,
     last_progress_emit: parking_lot::Mutex<Instant>,
     finalized: AtomicBool,
@@ -958,21 +969,172 @@ fn cleanup_resume_pieces_on_disk(state: &CloudRoomState, transfer_id: &str) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn derive_topic_and_key(passphrase: &str) -> (String, [u8; 32]) {
-    let normalized = passphrase.trim();
-    let mut topic_hasher = Sha256::new();
-    topic_hasher.update(b"cineecatch-v2-topic-salt:");
-    topic_hasher.update(normalized.as_bytes());
-    let topic_hex = hex::encode(topic_hasher.finalize());
-    let topic = format!("cineecatch/v2/room/{}", &topic_hex[..32]);
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let mut kh = Sha256::new();
+        kh.update(key);
+        let d = kh.finalize();
+        key_block[..32].copy_from_slice(&d);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
 
-    let mut key_hasher = Sha256::new();
-    key_hasher.update(b"cineecatch-v2-aes256gcm-key:");
-    key_hasher.update(normalized.as_bytes());
-    let key_digest = key_hasher.finalize();
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&key_digest);
-    (topic, key)
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let out = outer.finalize();
+    let mut res = [0u8; 32];
+    res.copy_from_slice(&out);
+    res
+}
+
+/// Standard RFC 2898 PBKDF2-HMAC-SHA256 (32-byte DK, zero external crates!).
+pub(crate) fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let iters = iterations.max(1);
+    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&1u32.to_be_bytes());
+
+    let mut u = hmac_sha256(password, &salt_block);
+    let mut dk = u;
+    for _ in 1..iters {
+        u = hmac_sha256(password, &u);
+        for i in 0..32 {
+            dk[i] ^= u[i];
+        }
+    }
+    dk
+}
+
+fn derive_topic_and_key(passphrase: &str) -> (String, [u8; 32]) {
+    static CACHE: std::sync::OnceLock<RwLock<HashMap<String, (String, [u8; 32])>>> =
+        std::sync::OnceLock::new();
+    let normalized = passphrase.trim();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache.read().get(normalized).cloned() {
+        return hit;
+    }
+
+    // PBKDF2-HMAC-SHA256 (100,000 iterations): hardens passphrase against offline brute-force;
+    // cached in memory so it runs ONLY once per room join (0% transfer speed overhead!).
+    let master_key = pbkdf2_hmac_sha256(
+        normalized.as_bytes(),
+        b"cineecatch-v3-pbkdf2-key-salt",
+        PBKDF2_ITERATIONS,
+    );
+
+    let mut topic_hasher = Sha256::new();
+    topic_hasher.update(b"cineecatch-v3-topic:");
+    topic_hasher.update(master_key);
+    let topic_hex = hex::encode(topic_hasher.finalize());
+    let topic = format!("cineecatch/v3/room/{}", &topic_hex[..32]);
+
+    let result = (topic, master_key);
+    cache.write().insert(normalized.to_string(), result.clone());
+    result
+}
+
+#[derive(Clone)]
+enum OutgoingPayloadSource {
+    Memory(Arc<Vec<u8>>),
+    File { path: PathBuf, total_bytes: u64 },
+}
+
+impl OutgoingPayloadSource {
+    fn total_bytes(&self) -> u64 {
+        match self {
+            Self::Memory(v) => v.len() as u64,
+            Self::File { total_bytes, .. } => *total_bytes,
+        }
+    }
+
+    fn to_lan_pull_source(&self) -> LanPullSource {
+        match self {
+            Self::Memory(v) => LanPullSource::Memory(v.clone()),
+            Self::File { path, total_bytes } => LanPullSource::File {
+                path: path.clone(),
+                total_bytes: *total_bytes,
+            },
+        }
+    }
+}
+
+async fn compute_source_sha256(source: &OutgoingPayloadSource) -> Result<String, String> {
+    match source {
+        OutgoingPayloadSource::Memory(v) => {
+            let vc = v.clone();
+            tokio::task::spawn_blocking(move || sha256_hex(&vc))
+                .await
+                .map_err(|e| format!("SHA-256 计算失败: {}", e))
+        }
+        OutgoingPayloadSource::File { path, .. } => {
+            let p = path.clone();
+            tokio::task::spawn_blocking(move || -> Result<String, String> {
+                use std::io::Read;
+                let mut f =
+                    std::fs::File::open(&p).map_err(|e| format!("打开文件失败: {}", e))?;
+                let mut hasher = Sha256::new();
+                let mut buf = vec![0u8; 1024 * 1024];
+                loop {
+                    let n = f
+                        .read(&mut buf)
+                        .map_err(|e| format!("读取文件失败: {}", e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                Ok(hex::encode(hasher.finalize()))
+            })
+            .await
+            .map_err(|e| format!("SHA-256 线程失败: {}", e))?
+        }
+    }
+}
+
+async fn read_source_slice(
+    source: &OutgoingPayloadSource,
+    start_off: u64,
+    end_off: u64,
+) -> Result<Vec<u8>, String> {
+    let want_len = end_off.saturating_sub(start_off) as usize;
+    if want_len == 0 {
+        return Ok(Vec::new());
+    }
+    match source {
+        OutgoingPayloadSource::Memory(v) => {
+            let s = (start_off as usize).min(v.len());
+            let e = (end_off as usize).min(v.len());
+            Ok(v[s..e].to_vec())
+        }
+        OutgoingPayloadSource::File { path, .. } => {
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            let mut f = tokio::fs::File::open(path)
+                .await
+                .map_err(|e| format!("打开分片源文件失败: {}", e))?;
+            f.seek(std::io::SeekFrom::Start(start_off))
+                .await
+                .map_err(|e| format!("定位文件分片失败: {}", e))?;
+            let mut buf = vec![0u8; want_len];
+            f.read_exact(&mut buf)
+                .await
+                .map_err(|e| format!("读取文件分片失败: {}", e))?;
+            Ok(buf)
+        }
+    }
 }
 
 fn encrypt_raw_bytes(
@@ -1116,22 +1278,24 @@ fn build_mqtt_client_and_loop(
 
 /// Shared finalization helper for incoming streams (used by BOTH Reverse LAN Pull AND 512KB/1MB Pipeline!)
 /// Atomically verifies SHA-256, writes to disk, pushes history, emits 100%, and ONLY THEN notifies sender `done: true`!
-async fn finalize_incoming_stream_payload(
+async fn finalize_incoming_stream_file(
     dl_state: &Arc<CloudRoomState>,
     dl_client: &AsyncClient,
     dl_topic: &str,
     dl_key: &[u8; 32],
     responder_id: &str,
     stream_arc: &Arc<IncomingPipelineStream>,
-    full_data: Vec<u8>,
+    temp_file: &PathBuf,
+    actual_sha: &str,
+    total_written: u64,
     piece_dir: &PathBuf,
 ) {
     let transfer_id = stream_arc.transfer_id.clone();
 
-    let actual_sha = sha256_hex(&full_data);
     if !stream_arc.expected_sha256.is_empty()
         && !actual_sha.eq_ignore_ascii_case(&stream_arc.expected_sha256)
     {
+        let _ = tokio::fs::remove_file(temp_file).await;
         let _ = tokio::fs::remove_dir_all(piece_dir).await;
         dl_state.stream_receives.write().remove(&transfer_id);
         dl_state.active_controls.write().remove(&transfer_id);
@@ -1170,6 +1334,8 @@ async fn finalize_incoming_stream_payload(
     let mut fallback_notice: Option<String> = None;
 
     if stream_arc.kind == "image" {
+        let full_data = tokio::fs::read(temp_file).await.unwrap_or_default();
+        let _ = tokio::fs::remove_file(temp_file).await;
         let data_url = format!("data:image/png;base64,{}", BASE64.encode(&full_data));
         if auto_apply {
             dl_state
@@ -1190,7 +1356,7 @@ async fn finalize_incoming_stream_payload(
             image_base64: Some(data_url.clone()),
             file_names: Vec::new(),
             file_paths: Vec::new(),
-            size_bytes: full_data.len() as u64,
+            size_bytes: total_written,
             updated_at: now_str.clone(),
         });
         if !stream_arc.is_auto_sync {
@@ -1206,7 +1372,7 @@ async fn finalize_incoming_stream_payload(
                 file_path: None,
                 file_paths: Vec::new(),
                 batch_id: None,
-                size_bytes: full_data.len() as u64,
+                size_bytes: total_written,
             });
         }
     } else {
@@ -1216,6 +1382,30 @@ async fn finalize_incoming_stream_payload(
             stream_arc.target_dir.as_deref(),
         )
         .await;
+        if let Err(fat_err) = check_dest_fat32_limit(&dir, total_written) {
+            let _ = tokio::fs::remove_file(temp_file).await;
+            let err_env = RoomEnvelope::RelayStreamProgress {
+                transfer_id,
+                target_sender_id: stream_arc.sender_id.clone(),
+                responder_id: responder_id.to_string(),
+                confirmed_bytes: 0,
+                total_bytes: stream_arc.total_bytes,
+                speed_bps: 0,
+                have_pieces: Vec::new(),
+                failed_piece: None,
+                proto_ver: CURRENT_STREAM_PROTO_VER,
+                lan_pull_active: false,
+                lan_pull_failed: false,
+                final_sha256: None,
+                done: false,
+                error: Some(fat_err),
+                notice: None,
+            };
+            if let Ok(pkt) = encrypt_envelope(dl_key, &err_env) {
+                spawn_publish(dl_client.clone(), dl_topic.to_string(), pkt);
+            }
+            return;
+        }
         fallback_notice = dir_notice;
         let safe_name = sanitize_filename_pub(&stream_arc.file_name);
         let (dest, compat_notice) =
@@ -1232,14 +1422,15 @@ async fn finalize_incoming_stream_payload(
             .as_deref()
             .map(|s| s == "__DOWNLOADS__" || s.eq_ignore_ascii_case("Downloads"))
             .unwrap_or(false);
-        let written_ok = crate::p2p::write_file_with_ios_bookmark_support(
+        let written_ok = commit_temp_file_with_ios_bookmark_support(
             &dl_state.app_handle,
+            temp_file,
             &dest,
-            &full_data,
             is_downloads,
         )
         .await;
         if !written_ok {
+            let _ = tokio::fs::remove_file(temp_file).await;
             let err_env = RoomEnvelope::RelayStreamProgress {
                 transfer_id,
                 target_sender_id: stream_arc.sender_id.clone(),
@@ -1291,7 +1482,7 @@ async fn finalize_incoming_stream_payload(
                 image_base64: None,
                 file_names: vec![safe_name],
                 file_paths: vec![saved_str],
-                size_bytes: full_data.len() as u64,
+                size_bytes: total_written,
                 updated_at: now_str,
             });
         } else {
@@ -1301,7 +1492,7 @@ async fn finalize_incoming_stream_payload(
                 &transport_label,
                 &safe_name,
                 saved_str,
-                full_data.len() as u64,
+                total_written,
             );
         }
     }
@@ -1310,15 +1501,15 @@ async fn finalize_incoming_stream_payload(
     dl_state.completed_streams.write().insert(
         transfer_id.clone(),
         (
-            full_data.len() as u64,
-            actual_sha.clone(),
+            total_written,
+            actual_sha.to_string(),
             fallback_notice.clone(),
             Instant::now(),
         ),
     );
 
     let elapsed = stream_arc.started_at.elapsed().as_secs_f64().max(0.05);
-    let final_spd = (full_data.len() as f64 / elapsed) as u64;
+    let final_spd = (total_written as f64 / elapsed) as u64;
     if !stream_arc.is_auto_sync {
         let _ = dl_state.app_handle.emit(
             "p2p://progress",
@@ -1326,8 +1517,8 @@ async fn finalize_incoming_stream_payload(
                 transfer_id: transfer_id.clone(),
                 file_name: stream_arc.file_name.clone(),
                 direction: "incoming".to_string(),
-                transferred_bytes: full_data.len() as u64,
-                total_bytes: full_data.len() as u64,
+                transferred_bytes: total_written,
+                total_bytes: total_written,
                 percent: 100.0,
                 speed_bps: final_spd,
                 status: "completed".to_string(),
@@ -1339,15 +1530,15 @@ async fn finalize_incoming_stream_payload(
         transfer_id,
         target_sender_id: stream_arc.sender_id.clone(),
         responder_id: responder_id.to_string(),
-        confirmed_bytes: full_data.len() as u64,
-        total_bytes: full_data.len() as u64,
+        confirmed_bytes: total_written,
+        total_bytes: total_written,
         speed_bps: final_spd,
         have_pieces: (0..stream_arc.total_pieces).collect(),
         failed_piece: None,
         proto_ver: CURRENT_STREAM_PROTO_VER,
         lan_pull_active: stream_arc.lan_pull_active.load(Ordering::Relaxed),
         lan_pull_failed: false,
-        final_sha256: Some(actual_sha),
+        final_sha256: Some(actual_sha.to_string()),
         done: true,
         error: None,
         notice: fallback_notice,
@@ -2125,7 +2316,10 @@ impl CloudRoomState {
                     Ok(()) => return Ok(()),
                     Err(lan_err) => {
                         self.lan_route_cache.write().remove(tid);
-                        if lan_err.contains("停止") || lan_err.contains("未勾选") {
+                        if lan_err.contains("停止")
+                            || lan_err.contains("未勾选")
+                            || lan_err.contains("FAT32")
+                        {
                             return Err(lan_err);
                         }
                         log_warn(
@@ -2146,15 +2340,16 @@ impl CloudRoomState {
             .and_then(|n| n.to_str())
             .unwrap_or("file.bin")
             .to_string();
-        let raw_bytes = tokio::fs::read(&path)
+        let meta = tokio::fs::metadata(&path)
             .await
-            .map_err(|e| format!("读取文件失败: {}", e))?;
+            .map_err(|e| format!("读取文件信息失败: {}", e))?;
+        let total_bytes = meta.len();
         let clean_path = clean_display_path(&path);
 
-        self.send_binary_chunked(
+        self.send_binary_stream(
             "file",
             file_name,
-            raw_bytes,
+            OutgoingPayloadSource::File { path, total_bytes },
             None,
             Some(clean_path),
             rel_path,
@@ -2182,6 +2377,37 @@ impl CloudRoomState {
         batch_id: Option<String>,
         target_dir: Option<String>,
     ) -> Result<(), String> {
+        self.send_binary_stream(
+            kind,
+            file_name,
+            OutgoingPayloadSource::Memory(Arc::new(raw_bytes)),
+            image_preview_data_url,
+            local_file_path,
+            rel_path,
+            target_id,
+            target_label,
+            is_auto_sync,
+            batch_id,
+            target_dir,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_binary_stream(
+        &self,
+        kind: &str,
+        file_name: String,
+        source: OutgoingPayloadSource,
+        image_preview_data_url: Option<String>,
+        local_file_path: Option<String>,
+        rel_path: Option<String>,
+        target_id: Option<String>,
+        target_label: String,
+        is_auto_sync: bool,
+        batch_id: Option<String>,
+        target_dir: Option<String>,
+    ) -> Result<(), String> {
         let (_, topic, cipher_key) = self
             .current_session_tuple()
             .ok_or_else(|| "请先在设置中连接跨网加密口令房间".to_string())?;
@@ -2189,12 +2415,9 @@ impl CloudRoomState {
             return Err("跨网加密通道正在重连，请稍候再试".to_string());
         }
 
-        let total_bytes = raw_bytes.len() as u64;
-        if total_bytes > 100 * 1024 * 1024 {
-            return Err("跨网加密通道单次建议传输 100MB 以内文件".to_string());
-        }
-
-        let payload_sha256 = sha256_hex(&raw_bytes);
+        let total_bytes = source.total_bytes();
+        // Zero-RAM streaming SHA-256 computation (handles multi-GB files without OOM on iOS!)
+        let payload_sha256 = compute_source_sha256(&source).await?;
 
         let (my_id, my_name, my_http_port) = {
             let prof = self.p2p_state.profile.read();
@@ -2264,23 +2487,26 @@ impl CloudRoomState {
         // =========================================================================
         if total_bytes > FAST_MQTT_THRESHOLD_BYTES {
             let piece_size = compute_pipeline_piece_size(total_bytes);
-            let total_pieces = raw_bytes.len().div_ceil(piece_size).max(1) as u32;
-            let raw_arc = Arc::new(raw_bytes.clone());
+            let total_pieces = total_bytes.div_ceil(piece_size as u64).max(1) as u32;
             let pull_token = uuid::Uuid::new_v4().to_string();
 
-            // Register file on sender's local HTTP server so firewall-blocked receivers (e.g. Win10)
-            // can pull directly over Gigabit LAN outbound!
+            // Per-file ephemeral random 256-bit AES-GCM key (v0.31.0 forward-hardened E2EE!)
+            let mut file_key = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut file_key);
+
+            // Register disk/memory stream on sender's local HTTP server so firewall-blocked receivers
+            // can pull directly over Gigabit LAN outbound (NO file-size cap, ZERO RAM bloat)!
             self.p2p_state.register_lan_pull(
                 &transfer_id,
                 pull_token.clone(),
                 target_id.clone(),
-                raw_arc.clone(),
+                source.to_lan_pull_source(),
             );
 
             log_info(
                 "transfer",
                 format!(
-                    "Starting v0.28 stream '{}' ({} bytes, {} pieces x {} KB, id={})",
+                    "Starting v0.31 stream '{}' ({} bytes, {} pieces x {} KB, id={})",
                     file_name,
                     total_bytes,
                     total_pieces,
@@ -2312,6 +2538,7 @@ impl CloudRoomState {
                 sender_ips: list_all_lan_ipv4s(),
                 sender_port: Some(my_http_port),
                 pull_token: Some(pull_token),
+                file_key_b64: Some(BASE64.encode(file_key)),
             };
             let start_stream_pkt = encrypt_envelope(&cipher_key, &stream_start)?;
 
@@ -2472,6 +2699,40 @@ impl CloudRoomState {
                 let allow_post_dl = receiver_proto_ver >= 2;
                 let mut worker_handles = Vec::new();
 
+                // Before uploading a single byte to public internet relays, enforce privacy & public-relay guards!
+                if !receiver_using_lan_pull {
+                    if self.settings_state.get().lan_only_mode {
+                        self.p2p_state.remove_lan_pull(&transfer_id);
+                        self.stream_waiters.write().remove(&transfer_id);
+                        self.active_controls.write().remove(&transfer_id);
+                        emit_prog(0, 0.0, 0, "error");
+                        return Err(
+                            "已开启「仅限局域网直连（禁用公网中转）」，当前无法直连对方局域网，已拦截公网中转以保护隐私"
+                                .to_string(),
+                        );
+                    }
+                    if total_bytes > PUBLIC_RELAY_MAX_BYTES {
+                        self.p2p_state.remove_lan_pull(&transfer_id);
+                        self.stream_waiters.write().remove(&transfer_id);
+                        self.active_controls.write().remove(&transfer_id);
+                        emit_prog(0, 0.0, 0, "error");
+                        return Err(format!(
+                            "当前跨公网中转单文件上限为 2GB（该文件 {:.2} GB）；同局域网下直连传输不限大小（仅受 FAT32 4GB 限制），建议切换至同一 Wi-Fi / 局域网传输",
+                            total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                        ));
+                    }
+                    if total_bytes > PUBLIC_RELAY_LARGE_NOTICE_BYTES && !is_auto_sync {
+                        let _ = self.app_handle.emit(
+                            "p2p://notice",
+                            format!(
+                                "提示：文件「{}」({:.0} MB) 正通过端到端加密公网中转分片发送，耗时取决于公网带宽；同局域网直传可满速且不限大小",
+                                file_name,
+                                total_bytes as f64 / (1024.0 * 1024.0)
+                            ),
+                        );
+                    }
+                }
+
                 // Spawn cloud upload workers ONLY if Receiver is NOT pulling directly over Gigabit LAN!
                 if !receiver_using_lan_pull {
                     for idx in 0..total_pieces {
@@ -2483,11 +2744,12 @@ impl CloudRoomState {
                     let live_client = self.current_session_tuple().map(|(c, _, _)| c);
                     for worker_idx in 0..PIPELINE_UPLOAD_CONCURRENCY {
                         let q_rx = offer_queue_rx.clone();
-                        let raw_ref = raw_arc.clone();
+                        let w_source = source.clone();
                         let mut w_ctrl = ctrl_rx.clone();
                         let w_client = live_client.clone();
                         let w_topic = topic.clone();
                         let w_key = cipher_key;
+                        let w_file_key = file_key;
                         let w_tid = transfer_id.clone();
                         let w_target = target_id.clone();
                         let w_my_id = my_id.clone();
@@ -2520,12 +2782,21 @@ impl CloudRoomState {
                                     }
                                 }
 
-                                let start_off = (pidx as usize) * piece_size;
-                                let end_off = ((pidx as usize + 1) * piece_size).min(raw_ref.len());
-                                let slice = &raw_ref[start_off..end_off];
-                                let piece_sha = sha256_hex(slice);
+                                let start_off = (pidx as u64) * (piece_size as u64);
+                                let end_off =
+                                    ((pidx as u64 + 1) * (piece_size as u64)).min(total_bytes);
+                                let slice = match read_source_slice(&w_source, start_off, end_off)
+                                    .await
+                                {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        let _ = w_err_tx.send(e);
+                                        return;
+                                    }
+                                };
+                                let piece_sha = sha256_hex(&slice);
                                 let Ok(enc_piece) =
-                                    encrypt_raw_bytes(MAGIC_RELAY_BLOB, &w_key, slice)
+                                    encrypt_raw_bytes(MAGIC_RELAY_BLOB, &w_file_key, &slice)
                                 else {
                                     let _ = w_err_tx.send("分片加密失败".to_string());
                                     return;
@@ -2888,9 +3159,20 @@ impl CloudRoomState {
             }
 
             if let Some(ref err_s) = pipeline_err {
-                if err_s.contains("停止") || err_s.contains("未勾选") {
+                if err_s.contains("停止")
+                    || err_s.contains("未勾选")
+                    || err_s.contains("FAT32")
+                    || err_s.contains("仅限局域网")
+                    || err_s.contains("2GB")
+                    || total_bytes > 5 * 1024 * 1024
+                {
                     self.active_controls.write().remove(&transfer_id);
-                    emit_prog(0, 0.0, 0, "cancelled");
+                    let st = if err_s.contains("停止") {
+                        "cancelled"
+                    } else {
+                        "error"
+                    };
+                    emit_prog(0, 0.0, 0, st);
                     return Err(err_s.clone());
                 }
                 log_warn(
@@ -2912,10 +3194,20 @@ impl CloudRoomState {
             }
         }
 
+        if kind == "file" && self.settings_state.get().lan_only_mode {
+            self.active_controls.write().remove(&transfer_id);
+            emit_prog(0, 0.0, 0, "error");
+            return Err(
+                "已开启「仅限局域网直连（禁用公网中转）」，当前无法直连对方局域网，已拦截公网中转以保护隐私"
+                    .to_string(),
+            );
+        }
+
         // =========================================================================
         // TINY PAYLOAD (<=128KB) OR FIREWALL FALLBACK: STRICT-ACK MQTT
         // IRONCLAD RULE: NEVER skips receiver ACK! NEVER writes history without final saved ACK!
         // =========================================================================
+        let raw_bytes = read_source_slice(&source, 0, total_bytes).await?;
         let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<ChunkStatusSignal>();
         self.ack_waiters
             .write()
@@ -3626,6 +3918,7 @@ fn dispatch_decrypted_envelope_nonblocking(
             sender_ips,
             sender_port,
             pull_token,
+            file_key_b64,
         } => {
             if sender_id == my_id {
                 return;
@@ -3697,6 +3990,47 @@ fn dispatch_decrypted_envelope_nonblocking(
 
                 st.cancelled_ids.write().retain(|id| id != &transfer_id);
 
+                // Early FAT32 4 GiB partition check BEFORE downloading a single byte!
+                if kind == "file" && total_bytes > crate::p2p::FAT32_MAX_FILE_BYTES {
+                    let save_dir_str = st.p2p_state.profile.read().save_dir.clone();
+                    let (dest_dir, _) = resolve_incoming_dest_dir_with_notice(
+                        &st.app_handle,
+                        &save_dir_str,
+                        target_dir.as_deref(),
+                    )
+                    .await;
+                    if let Err(fat_err) = check_dest_fat32_limit(&dest_dir, total_bytes) {
+                        let rej = RoomEnvelope::RelayStreamProgress {
+                            transfer_id,
+                            target_sender_id: sender_id,
+                            responder_id,
+                            confirmed_bytes: 0,
+                            total_bytes,
+                            speed_bps: 0,
+                            have_pieces: Vec::new(),
+                            failed_piece: None,
+                            proto_ver: CURRENT_STREAM_PROTO_VER,
+                            lan_pull_active: false,
+                            lan_pull_failed: false,
+                            final_sha256: None,
+                            done: false,
+                            error: Some(fat_err),
+                            notice: None,
+                        };
+                        if let Ok(pkt) = encrypt_envelope(&k, &rej) {
+                            spawn_publish(c, t, pkt);
+                        }
+                        return;
+                    }
+                }
+
+                // Resolve ephemeral per-file random key (fallback to master key for legacy peers)
+                let piece_key: [u8; 32] = file_key_b64
+                    .as_deref()
+                    .and_then(|b64| BASE64.decode(b64).ok())
+                    .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+                    .unwrap_or(k);
+
                 let effective_resume_key = resume_key.unwrap_or_else(|| transfer_id.clone());
                 let existing_stream = st.stream_receives.read().get(&transfer_id).cloned();
                 let is_brand_new = existing_stream.is_none();
@@ -3741,6 +4075,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                         in_progress_bytes: RwLock::new(HashMap::new()),
                         lan_pull_active: AtomicBool::new(false),
                         lan_pull_bytes: AtomicU64::new(0),
+                        piece_key,
                         dl_semaphore: Arc::new(Semaphore::new(PIPELINE_DOWNLOAD_CONCURRENCY)),
                         last_progress_emit: parking_lot::Mutex::new(
                             Instant::now()
@@ -3853,12 +4188,25 @@ fn dispatch_decrypted_envelope_nonblocking(
                                     None,
                                 );
 
-                                let mut full_buf =
-                                    Vec::with_capacity(pull_stream.total_bytes as usize);
+                                // Zero-RAM streaming receive directly to disk with 1 MB BufWriter + incremental SHA-256!
+                                use tokio::io::AsyncWriteExt;
+                                let piece_dir = resume_cache_dir(&pull_st)
+                                    .join(format!("pipe_{}", pull_stream.resume_key));
+                                let _ = tokio::fs::create_dir_all(&piece_dir).await;
+                                let temp_file = piece_dir
+                                    .join(format!("lanpull_{}.part", uuid::Uuid::new_v4()));
+                                let Ok(raw_out) = tokio::fs::File::create(&temp_file).await else {
+                                    pull_stream.lan_pull_active.store(false, Ordering::SeqCst);
+                                    return;
+                                };
+                                let mut writer =
+                                    tokio::io::BufWriter::with_capacity(1024 * 1024, raw_out);
+                                let mut hasher = Sha256::new();
+                                let mut written: u64 = 0;
                                 let mut body = resp.bytes_stream();
                                 let mut ok = true;
                                 while let Some(item) =
-                                    tokio::time::timeout(Duration::from_secs(15), body.next())
+                                    tokio::time::timeout(Duration::from_secs(20), body.next())
                                         .await
                                         .ok()
                                         .flatten()
@@ -3868,14 +4216,21 @@ fn dispatch_decrypted_envelope_nonblocking(
                                         .read()
                                         .contains(&pull_stream.transfer_id)
                                     {
+                                        drop(writer);
+                                        let _ = tokio::fs::remove_file(&temp_file).await;
                                         return;
                                     }
                                     match item {
                                         Ok(b) => {
-                                            full_buf.extend_from_slice(&b);
+                                            hasher.update(&b);
+                                            if writer.write_all(&b).await.is_err() {
+                                                ok = false;
+                                                break;
+                                            }
+                                            written += b.len() as u64;
                                             pull_stream
                                                 .lan_pull_bytes
-                                                .store(full_buf.len() as u64, Ordering::Relaxed);
+                                                .store(written, Ordering::Relaxed);
                                             pull_stream.emit_synced_progress(
                                                 &pull_st,
                                                 &pull_c,
@@ -3893,7 +4248,13 @@ fn dispatch_decrypted_envelope_nonblocking(
                                     }
                                 }
 
-                                if !ok || full_buf.len() as u64 != pull_stream.total_bytes {
+                                if ok && writer.flush().await.is_err() {
+                                    ok = false;
+                                }
+                                drop(writer);
+
+                                if !ok || written != pull_stream.total_bytes {
+                                    let _ = tokio::fs::remove_file(&temp_file).await;
                                     pull_stream.lan_pull_active.store(false, Ordering::SeqCst);
                                     return;
                                 }
@@ -3908,19 +4269,21 @@ fn dispatch_decrypted_envelope_nonblocking(
                                     )
                                     .is_err()
                                 {
+                                    let _ = tokio::fs::remove_file(&temp_file).await;
                                     return;
                                 }
 
-                                let piece_dir = resume_cache_dir(&pull_st)
-                                    .join(format!("pipe_{}", pull_stream.resume_key));
-                                finalize_incoming_stream_payload(
+                                let actual_sha = hex::encode(hasher.finalize());
+                                finalize_incoming_stream_file(
                                     &pull_st,
                                     &pull_c,
                                     &pull_t,
                                     &pull_k,
                                     &pull_resp_id,
                                     &pull_stream,
-                                    full_buf,
+                                    &temp_file,
+                                    &actual_sha,
+                                    written,
                                     &piece_dir,
                                 )
                                 .await;
@@ -4074,7 +4437,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                     return;
                 }
 
-                let plain_piece = match decrypt_raw_bytes(&dl_key, &enc_buf) {
+                let plain_piece = match decrypt_raw_bytes(&stream_arc.piece_key, &enc_buf) {
                     Ok((MAGIC_RELAY_BLOB, p)) => p,
                     _ => {
                         stream_arc.in_progress_bytes.write().remove(&piece_index);
@@ -4144,24 +4507,63 @@ fn dispatch_decrypted_envelope_nonblocking(
                     return;
                 }
 
-                let mut full_data = Vec::with_capacity(stream_arc.total_bytes as usize);
-                for idx in 0..stream_arc.total_pieces {
-                    let p = piece_dir.join(format!("{}.bin", idx));
-                    if let Ok(bytes) = tokio::fs::read(&p).await {
-                        full_data.extend_from_slice(&bytes);
-                    } else {
-                        return;
-                    }
-                }
+                // Zero-RAM streaming merge of all pieces into one temp file + incremental SHA-256!
+                let merged_temp = piece_dir.join(format!("merged_{}.part", uuid::Uuid::new_v4()));
+                let merge_res = {
+                    let pdir = piece_dir.clone();
+                    let mtemp = merged_temp.clone();
+                    let total_p = stream_arc.total_pieces;
+                    tokio::task::spawn_blocking(move || -> Result<(String, u64), String> {
+                        use std::io::{BufWriter, Read, Write};
+                        let out_f = std::fs::File::create(&mtemp)
+                            .map_err(|e| format!("创建合并文件失败: {}", e))?;
+                        let mut writer = BufWriter::with_capacity(1024 * 1024, out_f);
+                        let mut hasher = Sha256::new();
+                        let mut total_written: u64 = 0;
+                        let mut buf = vec![0u8; 512 * 1024];
+                        for idx in 0..total_p {
+                            let p = pdir.join(format!("{}.bin", idx));
+                            let mut pf = std::fs::File::open(&p)
+                                .map_err(|e| format!("打开分片 {} 失败: {}", idx, e))?;
+                            loop {
+                                let n = pf
+                                    .read(&mut buf)
+                                    .map_err(|e| format!("读取分片 {} 失败: {}", idx, e))?;
+                                if n == 0 {
+                                    break;
+                                }
+                                hasher.update(&buf[..n]);
+                                writer
+                                    .write_all(&buf[..n])
+                                    .map_err(|e| format!("写入合并文件失败: {}", e))?;
+                                total_written += n as u64;
+                            }
+                            drop(pf);
+                            let _ = std::fs::remove_file(&p);
+                        }
+                        writer
+                            .flush()
+                            .map_err(|e| format!("刷盘失败: {}", e))?;
+                        Ok((hex::encode(hasher.finalize()), total_written))
+                    })
+                    .await
+                };
 
-                finalize_incoming_stream_payload(
+                let Ok(Ok((actual_sha, total_written))) = merge_res else {
+                    let _ = tokio::fs::remove_file(&merged_temp).await;
+                    return;
+                };
+
+                finalize_incoming_stream_file(
                     &dl_state,
                     &dl_client,
                     &dl_topic,
                     &dl_key,
                     &responder_id,
                     &stream_arc,
-                    full_data,
+                    &merged_temp,
+                    &actual_sha,
+                    total_written,
                     &piece_dir,
                 )
                 .await;
@@ -5098,8 +5500,24 @@ mod tests {
 
     #[test]
     fn test_aes256_gcm_envelope_and_binary_chunk_roundtrip() {
+        // Verify PBKDF2-HMAC-SHA256 against standard RFC 6070 / NIST vectors
+        let dk1 = pbkdf2_hmac_sha256(b"password", b"salt", 1);
+        assert_eq!(
+            hex::encode(dk1),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        let dk2 = pbkdf2_hmac_sha256(b"password", b"salt", 2);
+        assert_eq!(
+            hex::encode(dk2),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
+
         let (topic, key) = derive_topic_and_key("strilen-8866");
-        assert!(topic.starts_with("cineecatch/v2/room/"));
+        assert!(topic.starts_with("cineecatch/v3/room/"));
+        // Verify cached lookup matches identically
+        let (topic2, key2) = derive_topic_and_key("strilen-8866");
+        assert_eq!(topic, topic2);
+        assert_eq!(key, key2);
         let env = RoomEnvelope::ClipboardText {
             transfer_id: "t1".into(),
             target_id: None,

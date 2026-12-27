@@ -55,6 +55,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   ui_mode: "compact",
   saved_room_passphrase: "",
   relay_endpoint: "mqtts://broker.emqx.io:8883",
+  lan_only_mode: false,
 };
 
 export async function getPlatformInfo(): Promise<PlatformInfo> {
