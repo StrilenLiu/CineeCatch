@@ -807,7 +807,7 @@ fn collect_snap_rects(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<Sna
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumChildWindows, EnumWindows, GetClassNameW, GetTitleBarInfo, GetWindowRect,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, TITLEBARINFO,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, TITLEBARINFO,
     };
 
     struct CollectCtx {
@@ -944,8 +944,39 @@ fn collect_snap_rects(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<Sna
         };
 
         let mut title_buf = [0u16; 128];
-        let tlen = GetWindowTextW(hwnd, &mut title_buf);
-        let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
+        let title = {
+            #[link(name = "user32")]
+            extern "system" {
+                fn SendMessageTimeoutW(
+                    hwnd: *mut std::ffi::c_void,
+                    msg: u32,
+                    wparam: usize,
+                    lparam: isize,
+                    fu_flags: u32,
+                    u_timeout: u32,
+                    lpdw_result: *mut usize,
+                ) -> isize;
+            }
+            const WM_GETTEXT: u32 = 0x000D;
+            const SMTO_ABORTIFHUNG: u32 = 0x0002;
+            const SMTO_BLOCK: u32 = 0x0001;
+            let mut out_len: usize = 0;
+            let ok = SendMessageTimeoutW(
+                hwnd.0 as *mut std::ffi::c_void,
+                WM_GETTEXT,
+                title_buf.len(),
+                title_buf.as_mut_ptr() as isize,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                25,
+                &mut out_len,
+            );
+            if ok != 0 && out_len > 0 {
+                let n = out_len.min(title_buf.len().saturating_sub(1));
+                String::from_utf16_lossy(&title_buf[..n])
+            } else {
+                String::new()
+            }
+        };
 
         let mut cls_buf = [0u16; 64];
         let clen = GetClassNameW(hwnd, &mut cls_buf);
@@ -966,7 +997,7 @@ fn collect_snap_rects(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<Sna
         } else if kind == "taskbar" {
             "Taskbar / 任务栏".to_string()
         } else {
-            cls
+            cls.clone()
         };
 
         ctx.win_count += 1;
@@ -979,8 +1010,12 @@ fn collect_snap_rects(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<Sna
             kind: kind.to_string(),
         });
 
-        // Add Titlebar rect for normal windows
-        if kind == "window" && h > 72.0 {
+        // Add Titlebar rect for normal windows (skip Chromium/WebView2/UWP hosts to avoid synchronous WM_GETTITLEBARINFOEX stalls)
+        if kind == "window"
+            && h > 72.0
+            && !cls.starts_with("Chrome_")
+            && cls != "ApplicationFrameWindow"
+        {
             let mut tbi = TITLEBARINFO {
                 cbSize: std::mem::size_of::<TITLEBARINFO>() as u32,
                 ..Default::default()
@@ -1758,8 +1793,11 @@ pub async fn trigger_region_capture_flow(
                 }
             }
         } else {
-            // Brief yield so global Alt+S key event completes cleanly on main window before creating overlay
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            // On Windows, asynchronously post WM_CANCELMODE to abort any lingering Alt-key SC_KEYMENU modal trap
+            // on the visible main/foreground window WITHOUT blocking the UI thread! (v0.34.0 Item #3)
+            #[cfg(target_os = "windows")]
+            post_cancel_mode_win(&app);
+            tokio::time::sleep(Duration::from_millis(45)).await;
         }
 
         let app_for_snap = app.clone();
@@ -1810,13 +1848,15 @@ pub async fn trigger_region_capture_flow(
         *cap_state.latest_snapshot.write() = Some(snapshot);
         *cap_state.restore_main_on_close.write() = restore_main;
 
-        // CRITICAL (Tauri v2 Windows WebView2 deadlock fix):
-        // Building a WebviewWindow from a Tokio worker thread while `main` is visible & focused
-        // deadlocks Win32 STA COM! Always execute WebviewWindowBuilder::build() on the main GUI thread!
+        // CRITICAL (v0.34.0 Win11 Zero-Deadlock Fix):
+        // NEVER call WebviewWindowBuilder::build() inside `app.run_on_main_thread(...)`!
+        // Tauri v2's `create_window` dispatches cleanly onto tao's top-level event loop from a background thread;
+        // building from `spawn_blocking` with `.visible(false).focused(false)` lets the main thread freely pump
+        // WebView2 CreateCoreWebView2Controller COM callbacks without re-entrant WM_KILLFOCUS deadlocks!
         let app_for_build = app.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
-        app.run_on_main_thread(move || {
-            let res = (|| -> Result<(), String> {
+        let build_res = tokio::time::timeout(
+            Duration::from_secs(6),
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
                 let overlay = tauri::WebviewWindowBuilder::new(
                     &app_for_build,
                     "capture-overlay",
@@ -1831,7 +1871,7 @@ pub async fn trigger_region_capture_flow(
                 .shadow(false)
                 .resizable(false)
                 .visible(false)
-                .focused(true)
+                .focused(false)
                 .build()
                 .map_err(|e| format!("创建全屏框选窗口失败: {}", e))?;
 
@@ -1892,16 +1932,21 @@ pub async fn trigger_region_capture_flow(
                     }
                 }
                 Ok(())
-            })();
-            let _ = tx.send(res);
-        })
-        .map_err(|e| format!("无法调度主线程创建截图窗口: {}", e))?;
+            }),
+        )
+        .await;
 
-        match tokio::time::timeout(Duration::from_secs(5), rx).await {
+        match build_res {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(e))) => return Err(e),
-            _ => return Err("创建截图叠加窗口超时".to_string()),
+            Ok(Err(e)) => return Err(format!("截图窗口创建线程异常: {}", e)),
+            Err(_) => return Err("创建截图叠加窗口超时".to_string()),
         }
+
+        // Start native 60fps OS cursor tracker on Windows so hover auto-snap & 12x loupe respond
+        // instantaneously with ZERO click required even before WebView2 fires its first DOM pointermove! (v0.34.0 Item #3)
+        #[cfg(target_os = "windows")]
+        spawn_windows_cursor_tracker(app.clone(), mon_x, mon_y);
 
         // Fallback safety show in case frontend paint signal is delayed > 900ms
         let fallback_app = app.clone();
@@ -1909,7 +1954,7 @@ pub async fn trigger_region_capture_flow(
             tokio::time::sleep(Duration::from_millis(900)).await;
             if let Some(w) = fallback_app.get_webview_window("capture-overlay") {
                 if !w.is_visible().unwrap_or(true) {
-                    activate_capture_overlay(&fallback_app);
+                    activate_capture_overlay(fallback_app).await;
                 }
             }
         });
@@ -1941,134 +1986,137 @@ pub fn get_latest_capture_snapshot(
     cap_state.latest_snapshot.read().clone()
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn activate_capture_overlay(app: &AppHandle) {
-    let app_c = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(overlay) = app_c.get_webview_window("capture-overlay") {
-            let _ = overlay.show();
-            // On Windows (especially Win11 when Alt+S runs with hide_main=false):
-            // 1. Send WM_CANCELMODE to BOTH main & overlay to immediately abort any lingering Alt menu-bar trap!
-            // 2. Explicitly ShowWindow(SW_SHOWNORMAL) + SetWindowPos(HWND_TOPMOST, SWP_SHOWWINDOW) so tao never
-            //    leaves the overlay unactivated (SW_SHOWNOACTIVATE) behind an active main window!
-            // 3. AttachThreadInput + BringWindowToTop + SetForegroundWindow + SetActiveWindow (+ SwitchToThisWindow
-            //    fallback if another app held Win11 foreground lock).
-            // 4. NEVER call Win32 SetFocus(outer_hwnd) (which steals focus OUT of inner WebView2 Chrome_RenderWidgetHostHWND!).
-            // 5. Call Tauri's `overlay.set_focus()` AFTER SetForegroundWindow (plus 60ms & 160ms retries) so WebView2's
-            //    ICoreWebView2Controller::MoveFocus immediately receives hover auto-snap & drag-draw with ZERO click! (v0.33.0 Item #10)
-            #[cfg(target_os = "windows")]
-            if let Ok(hwnd) = overlay.hwnd() {
-                #[link(name = "user32")]
-                extern "system" {
-                    fn GetForegroundWindow() -> *mut std::ffi::c_void;
-                    fn GetWindowThreadProcessId(
-                        hwnd: *mut std::ffi::c_void,
-                        pid: *mut u32,
-                    ) -> u32;
-                    fn AttachThreadInput(
-                        id_attach: u32,
-                        id_attach_to: u32,
-                        f_attach: i32,
-                    ) -> i32;
-                    fn ShowWindow(hwnd: *mut std::ffi::c_void, n_cmd_show: i32) -> i32;
-                    fn SetWindowPos(
-                        hwnd: *mut std::ffi::c_void,
-                        hwnd_insert_after: *mut std::ffi::c_void,
-                        x: i32,
-                        y: i32,
-                        cx: i32,
-                        cy: i32,
-                        u_flags: u32,
-                    ) -> i32;
-                    fn BringWindowToTop(hwnd: *mut std::ffi::c_void) -> i32;
-                    fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
-                    fn SetActiveWindow(hwnd: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-                    fn SwitchToThisWindow(hwnd: *mut std::ffi::c_void, f_alt_tab: i32);
-                    fn SendMessageW(
-                        hwnd: *mut std::ffi::c_void,
-                        msg: u32,
-                        wparam: usize,
-                        lparam: isize,
-                    ) -> isize;
-                }
-                #[link(name = "kernel32")]
-                extern "system" {
-                    fn GetCurrentThreadId() -> u32;
-                }
-                const WM_CANCELMODE: u32 = 0x001F;
-                const SW_SHOWNORMAL: i32 = 1;
-                const HWND_TOPMOST: isize = -1;
-                const SWP_NOSIZE: u32 = 0x0001;
-                const SWP_NOMOVE: u32 = 0x0002;
-                const SWP_SHOWWINDOW: u32 = 0x0040;
-                unsafe {
-                    let target = hwnd.0 as *mut std::ffi::c_void;
-                    if let Some(main_win) = app_c.get_webview_window("main") {
-                        if let Ok(m_hwnd) = main_win.hwnd() {
-                            let _ = SendMessageW(
-                                m_hwnd.0 as *mut std::ffi::c_void,
-                                WM_CANCELMODE,
-                                0,
-                                0,
-                            );
-                        }
-                    }
-                    let _ = SendMessageW(target, WM_CANCELMODE, 0, 0);
-                    let fg = GetForegroundWindow();
-                    let fg_tid = if !fg.is_null() {
-                        GetWindowThreadProcessId(fg, std::ptr::null_mut())
-                    } else {
-                        0
-                    };
-                    let cur_tid = GetCurrentThreadId();
-                    if fg_tid != 0 && fg_tid != cur_tid {
-                        let _ = AttachThreadInput(fg_tid, cur_tid, 1);
-                    }
-                    let _ = ShowWindow(target, SW_SHOWNORMAL);
-                    let _ = SetWindowPos(
-                        target,
-                        HWND_TOPMOST as *mut std::ffi::c_void,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                    );
-                    let _ = BringWindowToTop(target);
-                    let _ = SetForegroundWindow(target);
-                    let _ = SetActiveWindow(target);
-                    if GetForegroundWindow() != target {
-                        SwitchToThisWindow(target, 1);
-                        let _ = SetForegroundWindow(target);
-                    }
-                    if fg_tid != 0 && fg_tid != cur_tid {
-                        let _ = AttachThreadInput(fg_tid, cur_tid, 0);
-                    }
-                }
+#[cfg(target_os = "windows")]
+fn post_cancel_mode_win(app: &AppHandle) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut std::ffi::c_void;
+        fn PostMessageW(
+            hwnd: *mut std::ffi::c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> i32;
+    }
+    const WM_CANCELMODE: u32 = 0x001F;
+    unsafe {
+        if let Some(main_win) = app.get_webview_window("main") {
+            if let Ok(m_hwnd) = main_win.hwnd() {
+                let _ = PostMessageW(m_hwnd.0 as *mut std::ffi::c_void, WM_CANCELMODE, 0, 0);
             }
-            // Move WebView2 internal focus AFTER SetForegroundWindow!
-            let _ = overlay.set_focus();
-            for delay_ms in [60u64, 160u64] {
-                let app_retry = app_c.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    let app_retry2 = app_retry.clone();
-                    let _ = app_retry.run_on_main_thread(move || {
-                        if let Some(ov) = app_retry2.get_webview_window("capture-overlay") {
-                            let _ = ov.set_focus();
-                        }
-                    });
-                });
+        }
+        let fg = GetForegroundWindow();
+        if !fg.is_null() {
+            let _ = PostMessageW(fg, WM_CANCELMODE, 0, 0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_cursor_tracker(app: AppHandle, mon_x: i32, mon_y: i32) {
+    tauri::async_runtime::spawn(async move {
+        #[repr(C)]
+        struct WinPoint {
+            x: i32,
+            y: i32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetCursorPos(lp_point: *mut WinPoint) -> i32;
+        }
+        let started = std::time::Instant::now();
+        let mut last_x = i32::MIN;
+        let mut last_y = i32::MIN;
+        while started.elapsed() < Duration::from_secs(300) {
+            let Some(overlay) = app.get_webview_window("capture-overlay") else {
+                break;
+            };
+            let mut pt = WinPoint { x: 0, y: 0 };
+            let ok = unsafe { GetCursorPos(&mut pt) != 0 };
+            if ok && (pt.x != last_x || pt.y != last_y) {
+                last_x = pt.x;
+                last_y = pt.y;
+                let _ = overlay.emit("capture://cursor", (pt.x - mon_x, pt.y - mon_y));
             }
+            tokio::time::sleep(Duration::from_millis(16)).await;
         }
     });
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn activate_capture_overlay(app: AppHandle) {
+    let Some(overlay) = app.get_webview_window("capture-overlay") else {
+        return;
+    };
+
+    // Deadlock-free, click-free activation (v0.34.0 Item #3):
+    // 1. NEVER use synchronous SendMessageW / AttachThreadInput / SwitchToThisWindow / run_on_main_thread!
+    // 2. Async PostMessageW(WM_CANCELMODE) exits any Alt-key SC_KEYMENU modal loop on main/foreground without blocking.
+    // 3. Call BOTH `overlay.set_focus()` (outer tao window) AND `webview.set_focus()` (ICoreWebView2Controller::MoveFocus!)
+    //    so WebView2 immediately receives hover + first-click crop dragging with ZERO wasted click and ZERO freeze!
+    #[cfg(target_os = "windows")]
+    post_cancel_mode_win(&app);
+
+    let _ = overlay.show();
+
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = overlay.hwnd() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn ShowWindow(hwnd: *mut std::ffi::c_void, n_cmd_show: i32) -> i32;
+            fn SetWindowPos(
+                hwnd: *mut std::ffi::c_void,
+                hwnd_insert_after: *mut std::ffi::c_void,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                u_flags: u32,
+            ) -> i32;
+            fn BringWindowToTop(hwnd: *mut std::ffi::c_void) -> i32;
+            fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+        }
+        const SW_SHOWNORMAL: i32 = 1;
+        const HWND_TOPMOST: isize = -1;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_SHOWWINDOW: u32 = 0x0040;
+        unsafe {
+            let target = hwnd.0 as *mut std::ffi::c_void;
+            let _ = ShowWindow(target, SW_SHOWNORMAL);
+            let _ = SetWindowPos(
+                target,
+                HWND_TOPMOST as *mut std::ffi::c_void,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
+        }
+    }
+
+    let _ = overlay.set_focus();
+    let wv: &tauri::Webview = overlay.as_ref();
+    let _ = wv.set_focus();
+
+    for delay_ms in [35u64, 120u64] {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        if let Some(ov) = app.get_webview_window("capture-overlay") {
+            let _ = ov.set_focus();
+            let ov_wv: &tauri::Webview = ov.as_ref();
+            let _ = ov_wv.set_focus();
+        }
+    }
+}
+
 #[tauri::command]
-pub fn overlay_ready_show(app: AppHandle) {
+pub async fn overlay_ready_show(app: AppHandle) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        activate_capture_overlay(&app);
+        activate_capture_overlay(app).await;
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let _ = app;

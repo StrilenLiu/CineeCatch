@@ -31,6 +31,7 @@ import {
   makeId,
   overlayReadyShow,
   saveImageWithDialog,
+  subscribeTauriEvent,
 } from "../services/tauriBridge";
 import { drawSingleShape } from "../utils/canvasEngine";
 
@@ -234,9 +235,26 @@ export const CaptureOverlayWindow: React.FC = () => {
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("mousemove", onMove);
+
+    // Native 60fps OS cursor feed on Windows (`capture://cursor`) so hover auto-snap & 12x loupe
+    // start instantaneously with ZERO click required even before WebView2 fires its first DOM pointermove! (v0.34.0)
+    let unlistenCursor: (() => void) | null = null;
+    subscribeTauriEvent<[number, number]>("capture://cursor", ([rx, ry]) => {
+      if (window.innerWidth <= 0 || window.innerHeight <= 0) return;
+      const sx = imgEl.naturalWidth / window.innerWidth;
+      const sy = imgEl.naturalHeight / window.innerHeight;
+      const mx = Math.max(0, Math.min(window.innerWidth - 1, rx / sx));
+      const my = Math.max(0, Math.min(window.innerHeight - 1, ry / sy));
+      const pt = { x: mx, y: my };
+      setCursorPos(pt);
+      setHoverSnap(findBestSnapAt(mx, my));
+      setLoupePoint(pt);
+    }).then((fn) => (unlistenCursor = fn));
+
     return () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("mousemove", onMove);
+      unlistenCursor?.();
     };
   }, [imgEl, snapshot, crop, dragAction]);
 

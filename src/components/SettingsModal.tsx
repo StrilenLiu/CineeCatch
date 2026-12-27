@@ -533,7 +533,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.33.0)
+            (v0.34.0)
           </h3>
         </div>
 
@@ -657,7 +657,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                     {!isCompact && (
                       <div className="relay-privacy-notes">
-                        {isZh ? (
+                        {platform.is_mobile &&
+                        (form.ui_mode || "compact") === "compact" ? (
+                          isZh ? (
+                            <>
+                              <p>
+                                • 同局域网直传不限大小（仅受 FAT32 4GB 限制）。
+                              </p>
+                              <p>
+                                • 开启后禁用公网加密中转（跨公网上限 2GB），涉密场景推荐开启。
+                              </p>
+                            </>
+                          ) : (
+                            <>
+                              <p>
+                                • Same-LAN direct transfer has no size cap (FAT32 4 GB limit only).
+                              </p>
+                              <p>
+                                • Enable to block encrypted public relays (2 GB cap) for confidential files.
+                              </p>
+                            </>
+                          )
+                        ) : isZh ? (
                           <>
                             <p>
                               <strong>• 同局域网直传（不限大小）</strong>：同一局域网下优先自动直连（正向推送 / 反向拉取），文件内容<strong>不经过任何公网中转站</strong>且不设单文件大小上限（仅当目标目录所在分区为 FAT32 及以下时检测并提示 4GB 上限）。

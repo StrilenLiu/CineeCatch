@@ -35,7 +35,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.33.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.34.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底根治「文件传输总卡在 99.5%」的严重同步缺陷（6 项底层修复）</strong>：① 修复发送端 2.2s 反向局域网等待循环先判断 <code>lan_pull_active</code> 直接 <code>break</code> 导致快速传完的 <code>done: true</code> 被丢弃的致命竞态；② 新增局域网直连完成回执接口 <code>POST /api/v1/lan-pull-done/:id</code>（1ms TCP 直达发送端，彻底摆脱公网 MQTT 丢包影响），且反向拉取临时文件直写目标目录实现 0ms 原子改名；③ 跨网 <code>done: true</code> 完成信号移除冗余 <code>have_pieces</code> 全量数组（压缩至 ~280B），改用实时存活 MQTT 会话 + <strong>QoS 1（<code>AtLeastOnce</code>）</strong> 3 次冗余投递并将防丢缓存延长至 300s；④ 修复接收端收到已拥有分片的重发 Offer 时静默忽略、流下载超时误判 EOF 以及合并/落盘异常未上报错误的问题；⑤ 未通过 AES-GCM 与 SHA-256 校验前将进度限制在单分片末字节之前，避免假满值锁死 99.5%。
+                  </li>
+                  <li>
+                    <strong>彻底根治 Win11「截图时隐藏窗口关闭」按 <code>Alt + S</code> 死机或需先点鼠标才吸附画框的问题</strong>：将 <code>capture-overlay</code> 窗口构建从主线程 <code>run_on_main_thread</code> 移出至后台线程（彻底消除 Tauri v2 + WebView2 <code>CreateWindow</code> / <code>WM_KILLFOCUS</code> 重入死锁），移除全部同步 <code>SendMessageW</code> / <code>AttachThreadInput</code> / <code>SwitchToThisWindow</code> 及阻塞 <code>GetWindowTextW</code>（改用 25ms 非阻塞 <code>SendMessageTimeoutW</code> 与异步 <code>PostMessageW(WM_CANCELMODE)</code> 清除 <code>Alt</code> 菜单态）；同步调用 <code>overlay.set_focus()</code> 与底层 <code>webview.set_focus()</code>（<code>ICoreWebView2Controller::MoveFocus</code>），并新增 Windows 原生 60 FPS <code>GetCursorPos</code> 实时坐标推送——按 <code>Alt + S</code> 绝不死机、零额外点击、立即吸附与画框！
+                  </li>
+                  <li>
+                    <strong>手机版简洁模式精简「仅限局域网直连」说明文字</strong>：移动端在简洁模式下将「仅限局域网直连」下方的大段文字精简为 2 条极简短句（标准模式仍保留完整详尽说明，桌面简洁模式继续收纳至悬停气球提示）。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.33.0</h4>
                 <ul>
                   <li>
                     <strong>树莓派 / Debian / Raspbian Wayland 托盘图标深度适配</strong>：在 Linux Wayland + XWayland（如 Raspberry Pi OS <code>labwc</code> / <code>wayfire</code> + <code>wf-panel-pi</code>）下自动优先使用兼容 <code>libayatana-appindicator3</code> 的后端，补齐 <code>.deb</code> 安装包的 <code>libdbusmenu-gtk3-4</code> 依赖，安装 32×32 / 128×128 标准应用图标至用户 <code>hicolor</code> 主题目录，并严格校验 DBus <code>IsStatusNotifierHostRegistered</code> 与注册条目，确保关闭窗口最小化到托盘后稳定显示清晰图标（极简无托盘桌面自动最小化到任务栏，绝不丢失）。
@@ -641,7 +656,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.33.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.34.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Eliminated the Critical 99.5% Transfer Stall Bug (6 Root-Cause Fixes)</strong>: (1) Fixed sender&apos;s 2.2s Reverse LAN Pull wait loop breaking on <code>lan_pull_active</code> before checking <code>done: true</code> on fast LAN files; (2) Added direct LAN TCP completion callback <code>POST /api/v1/lan-pull-done/:id</code> (~1 ms, zero MQTT dependency) and wrote Reverse LAN Pull temp files directly in destination dir for instant 0 ms atomic rename; (3) Shrunk MQTT <code>done: true</code> payloads to ~280 bytes (empty <code>have_pieces</code>), switched to live MQTT session + <strong>QoS 1 (<code>AtLeastOnce</code>)</strong> with 3 retries and 300s heal cache; (4) Fixed receiver silently dropping re-offers for already-owned pieces, treating stream timeouts as EOF, and silently returning on merge/disk errors; (5) Held in-flight piece progress 1 byte below full until AES-GCM + SHA-256 verification succeeds.
+                  </li>
+                  <li>
+                    <strong>Eliminated Win11 Freeze &amp; Extra-Click Bug on <code>Alt + S</code> When "Hide Window on Capture" is OFF</strong>: Moved <code>WebviewWindowBuilder::build()</code> out of <code>run_on_main_thread</code> into <code>spawn_blocking</code> (eliminating Tauri v2 WebView2 re-entrant <code>CreateWindow</code> / <code>WM_KILLFOCUS</code> deadlocks), replaced all blocking Win32 calls with async <code>PostMessageW(WM_CANCELMODE)</code> and 25 ms <code>SendMessageTimeoutW</code>, invoked both <code>overlay.set_focus()</code> and <code>webview.set_focus()</code> (<code>ICoreWebView2Controller::MoveFocus</code>), and added a native 60 FPS Win32 <code>GetCursorPos</code> cursor feed—zero freeze, zero wasted click, instant hover auto-snap &amp; box drawing.
+                  </li>
+                  <li>
+                    <strong>Concise Mobile Compact Mode LAN-Only Note</strong>: Reduced the lengthy explanation under &quot;LAN-Only Direct Mode&quot; in Mobile Compact Mode to 2 concise one-line bullets (Mobile Standard Mode keeps full details; Desktop Compact Mode keeps it in the hover tooltip).
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.33.0</h4>
                 <ul>
                   <li>
                     <strong>Debian / Raspberry Pi OS Wayland System Tray Fix</strong>: Automatically selects an XWayland-compatible GTK backend when both Wayland and XWayland are available (Raspberry Pi OS <code>labwc</code> / <code>wayfire</code> + <code>wf-panel-pi</code>), adds <code>libdbusmenu-gtk3-4</code> to <code>.deb</code> dependencies, installs 32×32 / 128×128 hicolor icons, and verifies live DBus <code>IsStatusNotifierHostRegistered</code> status so minimizing to tray always keeps a crisp, visible tray icon (or cleanly minimizes to taskbar when no tray host exists).

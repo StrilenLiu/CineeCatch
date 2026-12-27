@@ -342,6 +342,20 @@ struct ClipboardPushRequest {
     is_auto_sync: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanPullDoneNotice {
+    pub responder_id: String,
+    pub confirmed_bytes: u64,
+    #[serde(default)]
+    pub final_sha256: Option<String>,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub notice: Option<String>,
+}
+
 #[derive(Clone)]
 pub enum LanPullSource {
     Memory(Arc<Vec<u8>>),
@@ -352,6 +366,7 @@ pub struct LanPullEntry {
     pub token: String,
     pub expected_receiver_id: Option<String>,
     pub source: LanPullSource,
+    pub done_tx: Option<tokio::sync::mpsc::UnboundedSender<LanPullDoneNotice>>,
     pub created_at: Instant,
 }
 
@@ -867,6 +882,7 @@ impl P2pState {
         token: String,
         expected_receiver_id: Option<String>,
         source: LanPullSource,
+        done_tx: Option<tokio::sync::mpsc::UnboundedSender<LanPullDoneNotice>>,
     ) {
         let mut map = self.lan_pulls.write();
         map.retain(|_, e| e.created_at.elapsed() < Duration::from_secs(3600));
@@ -876,6 +892,7 @@ impl P2pState {
                 token,
                 expected_receiver_id,
                 source,
+                done_tx,
                 created_at: Instant::now(),
             },
         );
@@ -1196,6 +1213,7 @@ async fn start_http_server(state: Arc<P2pState>) {
         .route("/api/v1/shared", get(handle_shared_feed))
         .route("/api/v1/download/:id", get(handle_file_download))
         .route("/api/v1/lan-pull/:id", get(handle_lan_pull))
+        .route("/api/v1/lan-pull-done/:id", post(handle_lan_pull_done))
         .route("/api/v1/cancel/:id", post(handle_remote_cancel))
         .route("/api/v1/transfer-progress/:id", get(handle_transfer_progress))
         .route(
@@ -1330,6 +1348,35 @@ async fn handle_lan_pull(
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
+}
+
+/// Direct LAN completion callback for Reverse LAN Pull (v0.34.0):
+/// Delivers receiver-verified SHA-256 + disk-save `done: true` in ~1ms over direct LAN TCP
+/// so transfers NEVER stall at 99.5% even if public MQTT drops QoS-0 packets or reconnects!
+async fn handle_lan_pull_done(
+    State(state): State<Arc<P2pState>>,
+    AxumPath(transfer_id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(payload): Json<LanPullDoneNotice>,
+) -> StatusCode {
+    let token_hdr = headers
+        .get("x-pull-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let tx_opt = {
+        let map = state.lan_pulls.read();
+        let Some(entry) = map.get(&transfer_id) else {
+            return StatusCode::NOT_FOUND;
+        };
+        if entry.token != token_hdr {
+            return StatusCode::FORBIDDEN;
+        }
+        entry.done_tx.clone()
+    };
+    if let Some(tx) = tx_opt {
+        let _ = tx.send(payload);
+    }
+    StatusCode::OK
 }
 
 /// Bidirectional LAN remote cancel endpoint (v0.32.0):
