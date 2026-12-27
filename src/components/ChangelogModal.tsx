@@ -35,7 +35,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.29.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.30.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>文件传输排队机制与多任务进度队列卡片</strong>：传输文件进行中时不再禁用文件/文件夹选择、拖拽投递、推送文件与历史重传按钮，可随时继续追加同设备或跨设备传输任务；任务自动按提交顺序进入 <strong>FIFO 传输队列</strong>（各自快照目标设备与目标目录标签），当前进度条右上实时提示「后续 N 个任务排队中」，下方同步展开独立的排队进度条卡片（展示顺位编号、文件名、目标设备、等待进度条及单项取消/一键清空队列），当前任务完成或停止后自动无缝衔接下一任务；同时支持收发双向独立进度条并行展示不闪烁。
+                  </li>
+                  <li>
+                    <strong>拖拽悬停高亮「选择文件 文件夹」按钮</strong>：从系统资源管理器或 Finder 拖拽文件/文件夹悬停至快传区「选择文件 文件夹」按钮上、松手之前，按钮立即切换为醒目青蓝荧光高亮与发光外框，并提示「松开即可载入待推送区」，操作反馈一目了然。
+                  </li>
+                  <li>
+                    <strong>优化 macOS 云端出包并发调度</strong>：将 macOS Universal 桌面构建与 iOS 构建分离至独立 Apple Silicon Runner 池，避免同池排队超时，四端发版更稳更快。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.29.0</h4>
                 <ul>
                   <li>
                     <strong>大幅提速局域网满速传输（50–100 MB/s）与多 TCP 并发跨网流水线</strong>：局域网直传升级全局复用 <code>TCP_NODELAY</code> 连接池 + 零拷贝 1MB 分片流 + 接收端 1MB <code>BufWriter</code> 写缓冲（移除多余同步刷盘阻塞，几十 MB 文件同网段秒传）；跨网流水线强制 <code>HTTP/1.1</code> 独立多 TCP 套接字并提升至 <strong>6 并发上传 + 6 并发下载</strong>（避免 HTTP/2 单连接队头阻塞，跨网吞吐成倍提升）；反向局域网拉取新增 1.35s 休眠 Wi-Fi 唤醒探测与失败即时回报信号。
@@ -572,7 +587,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.29.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.30.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>FIFO File Transfer Queue &amp; Queued Progress Cards</strong>: File/folder pickers, drag-and-drop targets, Push Files (dynamically labeled "Add to Queue" while busy), and History Resend stay active during ongoing transfers; additional transfers to the same or different devices snapshot their target peers and folder tag and enter a serialized FIFO queue with an inline queued counter on the active bar plus dedicated queued progress cards below (showing queue rank, filename, target device, waiting bar, per-item cancel, and Clear Queue) that auto-start in order. Simultaneous incoming and outgoing progress bars also render independently without flickering.
+                  </li>
+                  <li>
+                    <strong>Vivid Drag-Hover Highlight on Select Files / Folders Button</strong>: Dragging files or folders over the AirSync "Select Files / Folders" button now illuminates it with a luminous cyan-emerald highlight and glowing outline before mouse release for unmistakable drop feedback.
+                  </li>
+                  <li>
+                    <strong>Improved macOS CI Runner Reliability</strong>: Separated macOS Universal Desktop and iOS builds across distinct Apple Silicon runner pools to prevent runner contention timeouts during releases.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.29.0</h4>
                 <ul>
                   <li>
                     <strong>Major Transfer Speed Boost (50–100 MB/s LAN + Multi-TCP Cross-Network Pipeline)</strong>: Upgraded LAN transfers to a persistent pooled <code>TCP_NODELAY</code> client, zero-copy 1MB slice streaming, and 1MB <code>BufWriter</code> disk buffering (tens-of-MB files finish in ~1s on LAN); forced independent <code>HTTP/1.1</code> TCP sockets with <strong>6-worker upload + 6-worker download</strong> cross-network pipelining (eliminating HTTP/2 single-TCP head-of-line throttling) plus fast <code>lan_pull_failed</code> signaling.
