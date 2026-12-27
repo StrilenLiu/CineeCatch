@@ -1,8 +1,12 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowDownLeft,
+  ArrowDownToLine,
+  ArrowUp,
   ArrowUpRight,
+  ArrowUpToLine,
   Camera,
   ClipboardCheck,
   ClipboardList,
@@ -14,6 +18,7 @@ import {
   FileUp,
   FolderOpen,
   FolderPlus,
+  GripVertical,
   History,
   Images,
   Laptop,
@@ -33,6 +38,7 @@ import {
   Trash2,
   Wifi,
   X,
+  Zap,
 } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type {
@@ -133,6 +139,7 @@ interface QueuedTransferJob {
   targetSummary: string;
   targetDir: string | null;
   fileSummary: string;
+  pausedByPreempt?: boolean;
 }
 
 function formatBytes(bytes: number): string {
@@ -449,6 +456,34 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const transferQueueRef = useRef<QueuedTransferJob[]>([]);
   const isTransferBusyRef = useRef(false);
   const [activeOutgoingTarget, setActiveOutgoingTarget] = useState<string>("");
+  const activeOutgoingRunRef = useRef<{
+    job: QueuedTransferJob;
+    currentFileIdx: number;
+  } | null>(null);
+  const activeOutgoingTransferIdRef = useRef<string | null>(null);
+  const preemptingFlagRef = useRef(false);
+  const cancelledTransferIdsRef = useRef<Set<string>>(new Set());
+
+  // Multi-task queue drag-reorder + preempt state & right-click menu (v0.32.0 Item #4)
+  const [queueCtxMenu, setQueueCtxMenu] = useState<{
+    x: number;
+    y: number;
+    jobId: string;
+  } | null>(null);
+  const [queueDrag, setQueueDrag] = useState<{
+    jobId: string;
+    fromIndex: number;
+    hoverTarget: { kind: "top" } | { kind: "index"; index: number } | null;
+  } | null>(null);
+  const queueDragStartRef = useRef<{
+    jobId: string;
+    fromIndex: number;
+    startX: number;
+    startY: number;
+    active: boolean;
+  } | null>(null);
+  const queueDragRef = useRef(queueDrag);
+  queueDragRef.current = queueDrag;
 
   const activeTransferList = useMemo(
     () => Object.values(activeTransfers),
@@ -771,11 +806,38 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
     subscribeTauriEvent<TransferProgressPayload>("p2p://progress", (prog) => {
       const tid = prog.transfer_id;
-      if (prog.status === "cancelled" || prog.status === "error") {
-        if (prog.status === "cancelled") {
-          resumeFloorByFileRef.current.delete(tid);
+      if (prog.status === "cancelled") {
+        // Strict immediate bidirectional cancel cleanup (v0.32.0 Item #5):
+        // Never allow late zombie progress packets for a cancelled transfer to resurrect its bar!
+        cancelledTransferIdsRef.current.add(tid);
+        if (cancelledTransferIdsRef.current.size > 160) {
+          const first = cancelledTransferIdsRef.current.values().next().value;
+          if (first) cancelledTransferIdsRef.current.delete(first);
         }
-        if (prog.direction === "incoming" && prog.status === "error") {
+        resumeFloorByFileRef.current.delete(tid);
+        if (activeOutgoingTransferIdRef.current === tid) {
+          activeOutgoingTransferIdRef.current = null;
+        }
+        setActiveTransfers((prev) => {
+          if (!prev[tid]) return prev;
+          const next = { ...prev };
+          delete next[tid];
+          return next;
+        });
+        return;
+      }
+
+      if (cancelledTransferIdsRef.current.has(tid)) {
+        return;
+      }
+
+      if (prog.status === "error") {
+        cancelledTransferIdsRef.current.add(tid);
+        resumeFloorByFileRef.current.delete(tid);
+        if (activeOutgoingTransferIdRef.current === tid) {
+          activeOutgoingTransferIdRef.current = null;
+        }
+        if (prog.direction === "incoming") {
           setIncomingInterrupted({
             fileName: prog.file_name,
             percent: Math.max(
@@ -784,16 +846,17 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             ),
           });
         }
-        setTimeout(() => {
-          setActiveTransfers((prev) => {
-            if (!prev[tid]) return prev;
-            const next = { ...prev };
-            delete next[tid];
-            return next;
-          });
-        }, 900);
+        setActiveTransfers((prev) => {
+          if (!prev[tid]) return prev;
+          const next = { ...prev };
+          delete next[tid];
+          return next;
+        });
       } else if (prog.status === "completed" || prog.percent >= 100) {
         resumeFloorByFileRef.current.delete(tid);
+        if (activeOutgoingTransferIdRef.current === tid) {
+          activeOutgoingTransferIdRef.current = null;
+        }
         if (prog.direction === "incoming") {
           setIncomingInterrupted(null);
         }
@@ -807,11 +870,29 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           });
         }, 900);
       } else {
-        if (prog.direction === "incoming") {
+        if (prog.direction === "outgoing") {
+          activeOutgoingTransferIdRef.current = tid;
+        } else if (prog.direction === "incoming") {
           setIncomingInterrupted(null);
         }
         setActiveTransfers((prev) => {
           const existing = prev[tid];
+          // Anti-duplicate retry guard (v0.32.0 Item #5): when a fresh incoming transfer starts
+          // for the same filename (retry after interruption), immediately evict any stale older incoming bar!
+          const cleaned: Record<string, TransferProgressPayload> = { ...prev };
+          if (!existing && prog.direction === "incoming" && prog.file_name) {
+            for (const [oldId, oldP] of Object.entries(cleaned)) {
+              if (
+                oldId !== tid &&
+                oldP.direction === "incoming" &&
+                oldP.file_name === prog.file_name
+              ) {
+                cancelledTransferIdsRef.current.add(oldId);
+                resumeFloorByFileRef.current.delete(oldId);
+                delete cleaned[oldId];
+              }
+            }
+          }
           // Strict monotonic guard keyed by transfer_id so brand-new transfers always start strictly at 0.0%
           // in 1:1 lockstep while breakpoint resumes on the same transfer_id never jump backward!
           const prevFloor = resumeFloorByFileRef.current.get(tid) || 0;
@@ -822,7 +903,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               : prog.percent;
           resumeFloorByFileRef.current.set(tid, nextPct);
           return {
-            ...prev,
+            ...cleaned,
             [tid]: {
               ...prog,
               percent: nextPct,
@@ -1049,13 +1130,22 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   }, [incomingSharedFiles]);
 
   useEffect(() => {
-    if (!histCtxMenu && !batchMenu && !liveClipCtxMenu && !progCtxMenu && !peerCtxMenu) return;
+    if (
+      !histCtxMenu &&
+      !batchMenu &&
+      !liveClipCtxMenu &&
+      !progCtxMenu &&
+      !peerCtxMenu &&
+      !queueCtxMenu
+    )
+      return;
     const close = () => {
       setHistCtxMenu(null);
       setBatchMenu(null);
       setLiveClipCtxMenu(null);
       setProgCtxMenu(null);
       setPeerCtxMenu(null);
+      setQueueCtxMenu(null);
     };
     // NEVER close floating menus when scrolling INSIDE the menu itself! (Item #4)
     const closeOnScroll = (e: Event) => {
@@ -1070,7 +1160,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       window.removeEventListener("click", close);
       window.removeEventListener("scroll", closeOnScroll, true);
     };
-  }, [histCtxMenu, batchMenu, liveClipCtxMenu, progCtxMenu, peerCtxMenu]);
+  }, [histCtxMenu, batchMenu, liveClipCtxMenu, progCtxMenu, peerCtxMenu, queueCtxMenu]);
 
   const openHistMenuAt = (clientX: number, clientY: number, id: string) => {
     const x = Math.min(clientX, window.innerWidth - 176);
@@ -1169,13 +1259,18 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const handleStopTransfer = async (transferId: string) => {
     try {
       const targetDir = activeTransfers[transferId]?.direction;
-      await cancelActiveTransfer(transferId);
+      cancelledTransferIdsRef.current.add(transferId);
+      resumeFloorByFileRef.current.delete(transferId);
+      if (activeOutgoingTransferIdRef.current === transferId) {
+        activeOutgoingTransferIdRef.current = null;
+      }
       setActiveTransfers((prev) => {
         if (!prev[transferId]) return prev;
         const next = { ...prev };
         delete next[transferId];
         return next;
       });
+      await cancelActiveTransfer(transferId);
       const queuedLeft =
         targetDir === "outgoing" ? transferQueueRef.current.length : 0;
       onToast(
@@ -1184,8 +1279,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             ? `已停止当前任务，自动开始下一个排队任务（队列剩余 ${queuedLeft} 个）`
             : `Stopped current task — starting next queued task (${queuedLeft} remaining)`
           : lang === "zh"
-          ? "已停止当前文件传输"
-          : "Transfer stopped",
+          ? "已停止传输（双方进度已同步清理）"
+          : "Transfer stopped on both ends",
         "info"
       );
     } catch (err) {
@@ -1194,13 +1289,18 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   };
 
   const handleRetryStalledTransfer = async (transferId: string) => {
-    await cancelActiveTransfer(transferId).catch(() => {});
+    cancelledTransferIdsRef.current.add(transferId);
+    resumeFloorByFileRef.current.delete(transferId);
+    if (activeOutgoingTransferIdRef.current === transferId) {
+      activeOutgoingTransferIdRef.current = null;
+    }
     setActiveTransfers((prev) => {
       if (!prev[transferId]) return prev;
       const next = { ...prev };
       delete next[transferId];
       return next;
     });
+    await cancelActiveTransfer(transferId).catch(() => {});
     if (lastFileBatch) {
       executeSendFilePaths(
         lastFileBatch.filePaths,
@@ -1209,6 +1309,152 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       );
     }
   };
+
+  const handleMoveQueuedJob = (jobId: string, toIndex: number) => {
+    const list = [...transferQueueRef.current];
+    const fromIdx = list.findIndex((j) => j.id === jobId);
+    if (fromIdx === -1) return;
+    const clamped = Math.max(0, Math.min(list.length - 1, toIndex));
+    if (fromIdx === clamped) return;
+    const [moved] = list.splice(fromIdx, 1);
+    list.splice(clamped, 0, moved);
+    transferQueueRef.current = list;
+    setTransferQueue(list);
+  };
+
+  /**
+   * Drag-to-Top / Prioritize Immediately (v0.32.0 Item #4):
+   * Pauses/yields the currently transferring top job (moving its remaining files right behind to Queue #1),
+   * cancels its active socket cleanly on both sides, and starts `jobId` IMMEDIATELY!
+   */
+  const handlePreemptWithQueuedJob = async (jobId: string) => {
+    const list = [...transferQueueRef.current];
+    const idx = list.findIndex((j) => j.id === jobId);
+    if (idx === -1) return;
+    const [chosen] = list.splice(idx, 1);
+    const priorityJob: QueuedTransferJob = { ...chosen, pausedByPreempt: false };
+
+    const running = activeOutgoingRunRef.current;
+    if (running && isTransferBusyRef.current) {
+      const remFiles = running.job.filePaths.slice(running.currentFileIdx);
+      const pausedFiles = remFiles.length > 0 ? remFiles : running.job.filePaths;
+      const pausedSummary =
+        pausedFiles.length === 1
+          ? baseName(pausedFiles[0])
+          : lang === "zh"
+          ? `${baseName(pausedFiles[0])} 等 ${pausedFiles.length} 个文件`
+          : `${baseName(pausedFiles[0])} (+${pausedFiles.length - 1} files)`;
+      const pausedJob: QueuedTransferJob = {
+        ...running.job,
+        id: `qjob-paused-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        filePaths: pausedFiles,
+        fileSummary: pausedSummary,
+        pausedByPreempt: true,
+      };
+      transferQueueRef.current = [priorityJob, pausedJob, ...list];
+      setTransferQueue([...transferQueueRef.current]);
+      preemptingFlagRef.current = true;
+
+      const curTid = activeOutgoingTransferIdRef.current;
+      if (curTid) {
+        cancelledTransferIdsRef.current.add(curTid);
+        resumeFloorByFileRef.current.delete(curTid);
+        activeOutgoingTransferIdRef.current = null;
+        setActiveTransfers((prev) => {
+          if (!prev[curTid]) return prev;
+          const next = { ...prev };
+          delete next[curTid];
+          return next;
+        });
+        await cancelActiveTransfer(curTid).catch(() => {});
+      }
+      onToast(
+        lang === "zh"
+          ? `已将「${priorityJob.fileSummary}」置顶立即传输，原任务已暂停并排至队列第 1 位`
+          : `Prioritized "${priorityJob.fileSummary}" — previous task paused at Queue #1`,
+        "info"
+      );
+    } else {
+      transferQueueRef.current = [priorityJob, ...list];
+      setTransferQueue([...transferQueueRef.current]);
+      void drainTransferQueue();
+    }
+  };
+
+  // Pointer-based drag-to-reorder & drag-to-top preemption for queued transfers (v0.32.0 Item #4)
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      const st = queueDragStartRef.current;
+      if (!st) return;
+      if ((e.buttons & 1) === 0) {
+        queueDragStartRef.current = null;
+        setQueueDrag(null);
+        return;
+      }
+      if (!st.active) {
+        if (Math.hypot(e.clientX - st.startX, e.clientY - st.startY) < 6) {
+          return;
+        }
+        st.active = true;
+      }
+
+      let hoverTarget: { kind: "top" } | { kind: "index"; index: number } | null = null;
+      const activeBanner = document.querySelector("[data-active-outgoing-banner='true']");
+      if (activeBanner) {
+        const ar = activeBanner.getBoundingClientRect();
+        if (e.clientY <= ar.bottom + 8 && e.clientY >= ar.top - 40) {
+          hoverTarget = { kind: "top" };
+        }
+      }
+
+      if (!hoverTarget) {
+        const rows = Array.from(
+          document.querySelectorAll<HTMLElement>("[data-queue-item-index]")
+        );
+        if (rows.length > 0) {
+          let chosenIdx = rows.length - 1;
+          for (let i = 0; i < rows.length; i++) {
+            const r = rows[i].getBoundingClientRect();
+            if (e.clientY < r.top + r.height / 2) {
+              chosenIdx = i;
+              break;
+            }
+          }
+          hoverTarget = { kind: "index", index: chosenIdx };
+        }
+      }
+
+      setQueueDrag({
+        jobId: st.jobId,
+        fromIndex: st.fromIndex,
+        hoverTarget,
+      });
+    };
+
+    const onPointerUp = () => {
+      const st = queueDragStartRef.current;
+      const dragState = queueDragRef.current;
+      queueDragStartRef.current = null;
+      setQueueDrag(null);
+      if (!st || !st.active || !dragState || !dragState.hoverTarget) return;
+
+      if (dragState.hoverTarget.kind === "top") {
+        void handlePreemptWithQueuedJob(st.jobId);
+      } else if (dragState.hoverTarget.index !== st.fromIndex) {
+        handleMoveQueuedJob(st.jobId, dragState.hoverTarget.index);
+      }
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lang]);
 
   const handleRemoveQueuedJob = (jobId: string) => {
     transferQueueRef.current = transferQueueRef.current.filter(
@@ -1503,6 +1749,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
     setLastFileBatch({ filePaths: files, directTarget });
     setActiveOutgoingTarget(job.targetSummary);
+    activeOutgoingRunRef.current = { job, currentFileIdx: 0 };
+    preemptingFlagRef.current = false;
     setRetryJob(null);
     let currentIdx = 0;
 
@@ -1512,6 +1760,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
       for (let i = 0; i < files.length; i++) {
         currentIdx = i;
+        if (activeOutgoingRunRef.current) {
+          activeOutgoingRunRef.current.currentFileIdx = i;
+        }
         const filePath = files[i];
         const relPath =
           job.relPaths[filePath] || relPathMapRef.current.get(filePath) || null;
@@ -1652,8 +1903,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       }
     } catch (err) {
       const msg = String(err);
+      const isPreempt = preemptingFlagRef.current;
       const isCancelled = msg.includes("停止") || msg.includes("cancel");
-      if (!isCancelled) {
+      if (!isPreempt && !isCancelled) {
         const remaining = files.slice(currentIdx);
         setRetryJob({
           kind: "files",
@@ -1662,8 +1914,17 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           errorMsg: msg,
         });
         onToast(msg, "error");
+      } else if (!isPreempt && msg.includes("对方已停止")) {
+        onToast(
+          lang === "zh"
+            ? "对方已停止本次文件接收（双方进度已同步清理）"
+            : "Peer stopped the transfer (both sides cleared)",
+          "info"
+        );
       }
     } finally {
+      activeOutgoingRunRef.current = null;
+      preemptingFlagRef.current = false;
       setBatchProgress(null);
     }
   };
@@ -2436,19 +2697,24 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         )}
       </section>
 
-      {/* Live File Streaming Progress Bar(s) — supports simultaneous incoming + outgoing & FIFO queued cards */}
-      {activeTransferList.map((prog) => (
+      {/* Live File Streaming Progress Bar(s) — supports simultaneous incoming + outgoing & drag-to-top preemption */}
+      {activeTransferList.map((prog) => {
+        const isPreemptHovered =
+          prog.direction === "outgoing" && queueDrag?.hoverTarget?.kind === "top";
+        return (
         <div
           key={prog.transfer_id}
+          data-active-outgoing-banner={prog.direction === "outgoing" ? "true" : undefined}
           className={`glass-card transfer-progress-banner flowing-active-border ${
             prog.status === "stalled" ? "stalled" : ""
-          }`}
+          } ${isPreemptHovered ? "queue-preempt-drop-active" : ""}`}
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
             setHistCtxMenu(null);
             setBatchMenu(null);
             setLiveClipCtxMenu(null);
+            setQueueCtxMenu(null);
             setProgCtxMenu({
               x: Math.max(8, Math.min(e.clientX, window.innerWidth - 186)),
               y: Math.max(8, Math.min(e.clientY, window.innerHeight - 220)),
@@ -2456,6 +2722,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             });
           }}
         >
+          {isPreemptHovered && (
+            <div className="queue-preempt-ribbon">
+              <Zap size={12} />{" "}
+              {lang === "zh"
+                ? "松开立即优先传输（当前任务将暂停并排至队列第 1 位）"
+                : "Release to start immediately (current task pauses at Queue #1)"}
+            </div>
+          )}
           <div className="prog-info">
             <span className="prog-filename">
               {prog.direction === "outgoing"
@@ -2602,9 +2876,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             )}
           </div>
         </div>
-      ))}
+        );
+      })}
 
-      {/* Queued File Transfer Tasks Stack (v0.30.0 Item #2: FIFO Queue + Individual Queued Progress Bars) */}
+      {/* Queued File Transfer Tasks Stack (v0.32.0 Item #4: Drag-to-Reorder, Drag-to-Top Preemption & Context Menu) */}
       {transferQueue.length > 0 && (
         <div className="glass-card transfer-queue-card">
           <div className="transfer-queue-header">
@@ -2617,8 +2892,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               </strong>
               <span className="transfer-queue-hint">
                 {lang === "zh"
-                  ? "当前任务完成后自动按序发送"
-                  : "Starts automatically after current finishes"}
+                  ? "可拖动调整顺序（拖到最顶部立即优先），右键更多选项"
+                  : "Drag to reorder (drop onto top bar to start immediately) · Right-click for options"}
               </span>
             </div>
             <button
@@ -2639,13 +2914,82 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   : job.targetDir
                   ? baseName(job.targetDir)
                   : "";
+              const isDraggingThis = queueDrag?.jobId === job.id;
+              const isHoverIndex =
+                queueDrag &&
+                queueDrag.jobId !== job.id &&
+                queueDrag.hoverTarget?.kind === "index" &&
+                queueDrag.hoverTarget.index === idx;
+              const dropIndicatorClass = isHoverIndex
+                ? queueDrag.fromIndex > idx
+                  ? "queue-drop-before"
+                  : "queue-drop-after"
+                : "";
               return (
-                <div key={job.id} className="transfer-queue-item">
+                <div
+                  key={job.id}
+                  data-queue-item-index={idx}
+                  className={`transfer-queue-item queue-draggable-item ${
+                    isDraggingThis ? "queue-item-dragging" : ""
+                  } ${dropIndicatorClass}`}
+                  onPointerDown={(e) => {
+                    if (e.button !== 0) return;
+                    if ((e.target as HTMLElement).closest("button")) return;
+                    queueDragStartRef.current = {
+                      jobId: job.id,
+                      fromIndex: idx,
+                      startX: e.clientX,
+                      startY: e.clientY,
+                      active: false,
+                    };
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setHistCtxMenu(null);
+                    setBatchMenu(null);
+                    setLiveClipCtxMenu(null);
+                    setProgCtxMenu(null);
+                    setPeerCtxMenu(null);
+                    setQueueCtxMenu({
+                      x: Math.max(8, Math.min(e.clientX, window.innerWidth - 236)),
+                      y: Math.max(8, Math.min(e.clientY, window.innerHeight - 260)),
+                      jobId: job.id,
+                    });
+                  }}
+                  onTouchStart={(e) => {
+                    const touch = e.touches[0];
+                    if (!touch) return;
+                    clearLongPress();
+                    const cx = touch.clientX;
+                    const cy = touch.clientY;
+                    longPressTimerRef.current = window.setTimeout(() => {
+                      setHistCtxMenu(null);
+                      setBatchMenu(null);
+                      setLiveClipCtxMenu(null);
+                      setProgCtxMenu(null);
+                      setQueueCtxMenu({
+                        x: Math.max(8, Math.min(cx, window.innerWidth - 236)),
+                        y: Math.max(8, Math.min(cy, window.innerHeight - 260)),
+                        jobId: job.id,
+                      });
+                    }, 480);
+                  }}
+                  onTouchEnd={clearLongPress}
+                  onTouchMove={clearLongPress}
+                  onTouchCancel={clearLongPress}
+                >
                   <div className="queue-item-head">
                     <div className="queue-item-left">
+                      <GripVertical size={13} className="queue-drag-grip" />
                       <span className="queue-rank-pill">
                         {lang === "zh" ? `排队 #${idx + 1}` : `#${idx + 1}`}
                       </span>
+                      {job.pausedByPreempt && (
+                        <span className="status-pill wait">
+                          {lang === "zh" ? "已暂停" : "Paused"}
+                        </span>
+                      )}
                       <span className="queue-item-name" title={job.fileSummary}>
                         {job.fileSummary}
                       </span>
@@ -2660,7 +3004,13 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     </div>
                     <div className="queue-item-right">
                       <span className="queue-status-text">
-                        {lang === "zh" ? "等待中 · 0%" : "Waiting · 0%"}
+                        {job.pausedByPreempt
+                          ? lang === "zh"
+                            ? "已暂停 · 排后等待"
+                            : "Paused · Queued"
+                          : lang === "zh"
+                          ? "等待中 · 0%"
+                          : "Waiting · 0%"}
                       </span>
                       <button
                         className="queue-remove-btn"
@@ -3991,6 +4341,111 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 <RefreshCw size={14} />{" "}
                 {lang === "zh" ? "刷新重连" : "Refresh & Reconnect"}
               </button>
+            </div>
+          );
+        })()}
+
+      {/* Queued Transfer Task Right-Click Context Menu (v0.32.0 Item #4) */}
+      {queueCtxMenu &&
+        (() => {
+          const idx = transferQueue.findIndex((j) => j.id === queueCtxMenu.jobId);
+          if (idx === -1) return null;
+          const total = transferQueue.length;
+          return (
+            <div
+              className="floating-context-menu"
+              style={{ left: queueCtxMenu.x, top: queueCtxMenu.y }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                className="ctx-menu-item accent-item"
+                onClick={() => {
+                  const jid = queueCtxMenu.jobId;
+                  setQueueCtxMenu(null);
+                  void handlePreemptWithQueuedJob(jid);
+                }}
+              >
+                <Zap size={14} />{" "}
+                {lang === "zh"
+                  ? "立即优先传输（置顶并暂停当前）"
+                  : "Start Now (Preempt Current)"}
+              </button>
+              {idx > 0 && (
+                <>
+                  <button
+                    className="ctx-menu-item"
+                    onClick={() => {
+                      const jid = queueCtxMenu.jobId;
+                      setQueueCtxMenu(null);
+                      handleMoveQueuedJob(jid, 0);
+                    }}
+                  >
+                    <ArrowUpToLine size={14} />{" "}
+                    {lang === "zh" ? "提到最前（队列首位）" : "Move to Front"}
+                  </button>
+                  <button
+                    className="ctx-menu-item"
+                    onClick={() => {
+                      const jid = queueCtxMenu.jobId;
+                      setQueueCtxMenu(null);
+                      handleMoveQueuedJob(jid, idx - 1);
+                    }}
+                  >
+                    <ArrowUp size={14} />{" "}
+                    {lang === "zh" ? "提前一位" : "Move Up"}
+                  </button>
+                </>
+              )}
+              {idx < total - 1 && (
+                <>
+                  <button
+                    className="ctx-menu-item"
+                    onClick={() => {
+                      const jid = queueCtxMenu.jobId;
+                      setQueueCtxMenu(null);
+                      handleMoveQueuedJob(jid, idx + 1);
+                    }}
+                  >
+                    <ArrowDown size={14} />{" "}
+                    {lang === "zh" ? "推后一位" : "Move Down"}
+                  </button>
+                  <button
+                    className="ctx-menu-item"
+                    onClick={() => {
+                      const jid = queueCtxMenu.jobId;
+                      setQueueCtxMenu(null);
+                      handleMoveQueuedJob(jid, total - 1);
+                    }}
+                  >
+                    <ArrowDownToLine size={14} />{" "}
+                    {lang === "zh" ? "推到最后" : "Move to Back"}
+                  </button>
+                </>
+              )}
+              <div className="ctx-menu-divider" />
+              <button
+                className="ctx-menu-item danger"
+                onClick={() => {
+                  const jid = queueCtxMenu.jobId;
+                  setQueueCtxMenu(null);
+                  handleRemoveQueuedJob(jid);
+                }}
+              >
+                <X size={14} />{" "}
+                {lang === "zh" ? "取消此排队任务" : "Cancel Queued Task"}
+              </button>
+              {total > 1 && (
+                <button
+                  className="ctx-menu-item danger"
+                  onClick={() => {
+                    setQueueCtxMenu(null);
+                    handleClearTransferQueue();
+                  }}
+                >
+                  <Trash2 size={14} />{" "}
+                  {lang === "zh" ? "清空全部排队队列" : "Clear All Queued"}
+                </button>
+              )}
             </div>
           );
         })()}

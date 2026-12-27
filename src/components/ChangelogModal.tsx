@@ -35,7 +35,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.31.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.32.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>多任务排队列表自由拖动排序、拖到最顶部抢占优先传输 &amp; 完整右键调度菜单</strong>：排队任务支持鼠标/触控直接拖动至队列任意位置实时重排，将任意排队任务<strong>直接拖到最顶部正在传输的进度条上</strong>，立即优先开始新任务，原最顶部任务自动暂停并移至队列第 1 位（标注「已暂停」，新任务完成后自动续传）；同时为每个排队卡片新增完整右键/长按菜单（立即优先传输、提到最前、提前一位、推后一位、推到最后、取消此任务、清空全部队列）。
+                  </li>
+                  <li>
+                    <strong>彻底根治「重试产生多条重复进度条」与「一方停止、另一方进度不清理」的同步缺陷</strong>：修复跨网 <code>ChunkCancel</code> 未写入 <code>cancelled_ids</code> 导致 6 个下载线程复活僵尸进度条的深层漏洞，新增局域网 <code>POST /api/v1/cancel/:id</code> 双向即时取消通道与冗余 MQTT 取消通知，且接收端收到同文件重试握手时自动废止旧任务、前端对已取消 ID 永久屏蔽复活——<strong>发送方或接收方任意一方点击停止，另一方均在毫秒内同步中止并彻底清理全部进度条</strong>。
+                  </li>
+                  <li>
+                    <strong>深度重构底层传输算法，解决大文件降速与断流隐患（5 项核心加速与稳定性优化）</strong>：① 将正向/反向局域网 IP 探测由等待所有死虚拟网卡超时的 <code>join_all</code> 彻底改为<strong>首胜竞速（5–15ms 秒锁真实局域网 IP，不再因 Hyper-V/WSL/VPN 虚拟网卡拖慢而误退公网中转！）</strong>；② 正向局域网推送同步升级为全磁盘零内存流式读写（支持多 GB 大文件）；③ 跨网流水线引入 <strong>12 片滑动窗口背压控制 + 4 路稳态上传 / 6 路并发下载 + 2MB 超大文件分片</strong>，并修复上传线程捕获过期 MQTT 客户端与误封禁 <code>temp.sh</code> 的核心缺陷，大文件传输不再触发限流雪崩；④ 接收端进度回执改为<strong>增量 Delta <code>have_pieces</code></strong>（降低 90%+ MQTT 信令流量，根治大文件传输中 EMQX 限流断连）；⑤ 放宽单片总超时至 45s、缩短单次抖动冷却至 20s，弱网稳定性大幅跃升。
+                  </li>
+                  <li>
+                    <strong>简洁模式设置窗减负</strong>：「仅限局域网直连（禁用公网中转）」开关下方的大段公网中转说明仅在<strong>标准模式</strong>中展开展示；在<strong>简洁模式</strong>中自动隐藏并收纳至悬停气球提示信息中，界面更清爽。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.31.0</h4>
                 <ul>
                   <li>
                     <strong>彻底打破 100 MB 传输限制，全链路升级低内存 GB 级磁盘流式传输（同局域网不限大小 + FAT32 4GB 分区检测）</strong>：移除旧版 100 MB 硬编码拦截，将发送端反向局域网拉取（<code>/api/v1/lan-pull/:id</code>）、跨网 6 并发分片读取、SHA-256 校验以及接收端拼盘/落盘全部重构为磁盘流式读写（内存恒定 &lt;10 MB，iPhone 传大文件不再爆内存）；<strong>同局域网直连彻底不设文件大小上限</strong>，仅自动检测目标目录所在磁盘是否为 <strong>FAT32（及 FAT16/FAT12）</strong> 并对 &gt;4GB 文件弹出明确更换分区提示；跨公网免费中转上限放开至 <strong>2GB</strong>（&gt;500MB 弹出温馨耗时提示）。
@@ -605,7 +623,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.31.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.32.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Drag-to-Reorder Transfer Queue, Drag-to-Top Preemption &amp; Queue Context Menu</strong>: Drag any queued transfer to any slot freely, or drop it onto the top active transfer banner to start it immediately while the previous top task pauses and moves to Queue #1 (resuming automatically afterward); right-click or long-press any queued card for Start Now (Preempt), Move to Front, Move Up, Move Down, Move to Back, Cancel Task, or Clear Queue.
+                  </li>
+                  <li>
+                    <strong>Fixed Duplicate Receiver Progress Bars on Retry &amp; Strict Bidirectional Stop Sync</strong>: Fixed zombie download workers resurrecting cancelled bars by recording remote <code>ChunkCancel</code> in <code>cancelled_ids</code>, added direct LAN <code>POST /api/v1/cancel/:id</code> + redundant MQTT cancel notifications, superseded stale incoming streams on retry, and added immediate frontend cancel cleanup—stopping on either side now stops and clears both sides in lockstep.
+                  </li>
+                  <li>
+                    <strong>Major Transfer Engine Speed &amp; Stability Overhaul (5 Core Algorithmic Fixes)</strong>: (1) Replaced blocking <code>join_all</code> LAN probes with an instant <strong>First-Win IP Race</strong> (locks onto real LAN IP in 5–15 ms instead of timing out on dead Hyper-V/WSL/VPN virtual adapters and falling back to public relay!); (2) Upgraded Forward LAN Push to zero-RAM disk streaming for multi-GB files; (3) Added <strong>12-piece sliding-window backpressure</strong>, 4-upload / 6-download HTTP/1.1 tuning, 2 MB pieces for &gt;200 MB files, live dynamic MQTT client lookup in workers, and removed false host blacklisting; (4) Switched receiver <code>have_pieces</code> ACKs to compact delta ticks (&gt;90% less EMQX signaling load); (5) Raised piece timeout to 45s with gentle 20s transient cooldown.
+                  </li>
+                  <li>
+                    <strong>Cleaner Compact Mode Settings</strong>: The lengthy public-relay disclosure under &quot;LAN-Only Direct Mode&quot; now displays inline in <strong>Standard Mode</strong> only and moves into a clean hover tooltip in <strong>Compact Mode</strong>.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.31.0</h4>
                 <ul>
                   <li>
                     <strong>Removed 100 MB Cap — True Low-RAM GB-Scale Disk Streaming, Unlimited Same-LAN &amp; FAT32 4 GB Guard</strong>: Eliminated the legacy 100 MB limit and rewrote sender Reverse LAN Pull, 6-worker piece reads, SHA-256 hashing, and receiver stream assembly/commit to pure disk streaming (&lt;10 MB RAM even for multi-GB files on iOS); <strong>same-LAN transfers now have zero size limit</strong>, only checking for <strong>FAT32 / FAT16 / FAT12</strong> destination volumes and alerting at the 4 GB filesystem ceiling; public cross-network relay ceiling raised to <strong>2 GB</strong>.

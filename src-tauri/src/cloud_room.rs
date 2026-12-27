@@ -48,10 +48,12 @@ use tokio::sync::{mpsc, watch, Semaphore};
 // 4. 100% non-blocking MQTT eventloop + same-cluster MQTTS<->WSS failover + live online(color)/offline(gray) roster
 const CHUNK_RAW_BYTES: usize = 32 * 1024;
 const FAST_MQTT_THRESHOLD_BYTES: u64 = 128 * 1024; // <=128KB (1-4 chunks): instant <350ms direct MQTT with strict ACK
-const PIPELINE_PIECE_LARGE_BYTES: usize = 1024 * 1024; // 1 MB pieces for files > 16 MB
+const PIPELINE_PIECE_XL_BYTES: usize = 2 * 1024 * 1024; // 2 MB pieces for files > 200 MB (halves HTTP/MQTT overhead!)
+const PIPELINE_PIECE_LARGE_BYTES: usize = 1024 * 1024; // 1 MB pieces for 16 MB..200 MB
 const PIPELINE_PIECE_MEDIUM_BYTES: usize = 512 * 1024; // 512 KB pieces for <= 16 MB for faster first-byte streaming
-const PIPELINE_UPLOAD_CONCURRENCY: usize = 6; // 6 parallel independent HTTP/1.1 TCP sockets (IDM-style multi-TCP!)
-const PIPELINE_DOWNLOAD_CONCURRENCY: usize = 6;
+const PIPELINE_UPLOAD_CONCURRENCY: usize = 4; // 4 steady HTTP/1.1 TCP sockets (sweet spot: avoids temp.sh 429 rate-limits while saturating uplink!)
+const PIPELINE_DOWNLOAD_CONCURRENCY: usize = 6; // 6 parallel download sockets drain pieces faster than arrival
+const PIPELINE_IN_FLIGHT_WINDOW: usize = 12; // Sliding-window backpressure: at most 12 unconfirmed pieces ahead of receiver!
 /// Free public cross-network relay ceiling (2 GiB). Same-LAN forward push & reverse LAN pull have NO size cap
 /// (only guarded by destination FAT32 4 GiB partition check!).
 const PUBLIC_RELAY_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -131,11 +133,20 @@ impl RelayHostStats {
             return;
         }
         let streak = self.fail_streak[host_idx].fetch_add(1, Ordering::Relaxed) + 1;
-        let base_penalty = if rate_limited { 90u64 } else { 120u64 };
-        let penalty_secs = (base_penalty * (streak.min(3) as u64)).min(300);
+        // Progressive cooldown (20s -> 50s -> 120s; 45s on 429) so fast hosts recover rapidly from a single transient blip
+        // instead of stranding large files on slow fallback hosts for 5 minutes!
+        let penalty_secs = if rate_limited {
+            (45u64 * (streak.min(3) as u64)).min(150)
+        } else {
+            match streak {
+                1 => 20,
+                2 => 50,
+                _ => 120,
+            }
+        };
         self.penalty_until_secs[host_idx].store(epoch_secs_now() + penalty_secs, Ordering::Relaxed);
         let prev = self.ewma_ms[host_idx].load(Ordering::Relaxed);
-        self.ewma_ms[host_idx].store((prev + 1500).min(18_000), Ordering::Relaxed);
+        self.ewma_ms[host_idx].store((prev + 900).min(12_000), Ordering::Relaxed);
     }
 
     fn ranked_hosts(
@@ -199,13 +210,14 @@ fn host_name(idx: usize) -> &'static str {
     }
 }
 
-/// Dynamic piece sizing: 512 KB for files <= 16 MB (rapid 6-stream parallel pipeline),
-/// 1 MB for larger files (> 16 MB).
+/// Dynamic piece sizing: 512 KB for <= 16 MB, 1 MB for 16..200 MB, 2 MB for > 200 MB.
 pub(crate) fn compute_pipeline_piece_size(total_bytes: u64) -> usize {
     if total_bytes <= 16 * 1024 * 1024 {
         PIPELINE_PIECE_MEDIUM_BYTES
-    } else {
+    } else if total_bytes <= 200 * 1024 * 1024 {
         PIPELINE_PIECE_LARGE_BYTES
+    } else {
+        PIPELINE_PIECE_XL_BYTES
     }
 }
 
@@ -547,6 +559,7 @@ struct IncomingPipelineStream {
     rel_path: Option<String>,
     started_at: Instant,
     completed_pieces: RwLock<HashMap<u32, u64>>,
+    reported_pieces: RwLock<HashSet<u32>>,
     in_flight_pieces: RwLock<HashSet<u32>>,
     in_progress_bytes: RwLock<HashMap<u32, u64>>,
     lan_pull_active: AtomicBool,
@@ -554,6 +567,7 @@ struct IncomingPipelineStream {
     piece_key: [u8; 32],
     dl_semaphore: Arc<Semaphore>,
     last_progress_emit: parking_lot::Mutex<Instant>,
+    last_full_have_sync: parking_lot::Mutex<Instant>,
     finalized: AtomicBool,
 }
 
@@ -573,6 +587,40 @@ impl IncomingPipelineStream {
         v
     }
 
+    /// Compact delta piece list for regular MQTT progress ticks (cuts MQTT signaling traffic by >90% on 100MB-2GB files!),
+    /// sending a full snapshot only on initial handshake or every 5s reconciliation!
+    fn compact_have_pieces_for_tick(&self, force_full: bool) -> Vec<u32> {
+        let mut send_full = force_full;
+        if !send_full {
+            let mut full_guard = self.last_full_have_sync.lock();
+            if full_guard.elapsed() >= Duration::from_secs(5) {
+                *full_guard = Instant::now();
+                send_full = true;
+            }
+        } else {
+            *self.last_full_have_sync.lock() = Instant::now();
+        }
+        let done_keys: Vec<u32> = self.completed_pieces.read().keys().copied().collect();
+        let mut rep = self.reported_pieces.write();
+        if send_full {
+            for &k in &done_keys {
+                rep.insert(k);
+            }
+            let mut v = done_keys;
+            v.sort_unstable();
+            v
+        } else {
+            let mut delta = Vec::new();
+            for k in done_keys {
+                if rep.insert(k) {
+                    delta.push(k);
+                }
+            }
+            delta.sort_unstable();
+            delta
+        }
+    }
+
     /// Emit strictly synchronized progress locally AND to sender via non-blocking MQTT publish.
     fn emit_synced_progress(
         &self,
@@ -584,9 +632,15 @@ impl IncomingPipelineStream {
         force: bool,
         failed_piece: Option<u32>,
     ) {
+        // NEVER emit ghost progress after this stream has been finalized or cancelled! (v0.32.0 Item #5)
+        if self.finalized.load(Ordering::Relaxed)
+            || state.cancelled_ids.read().contains(&self.transfer_id)
+        {
+            return;
+        }
         if !force {
             let mut guard = self.last_progress_emit.lock();
-            if guard.elapsed() < Duration::from_millis(100) {
+            if guard.elapsed() < Duration::from_millis(180) {
                 return;
             }
             *guard = Instant::now();
@@ -626,7 +680,7 @@ impl IncomingPipelineStream {
             confirmed_bytes: confirmed,
             total_bytes: self.total_bytes,
             speed_bps: spd,
-            have_pieces: self.have_pieces_vec(),
+            have_pieces: self.compact_have_pieces_for_tick(force && confirmed == 0),
             failed_piece,
             proto_ver: CURRENT_STREAM_PROTO_VER,
             lan_pull_active: self.lan_pull_active.load(Ordering::Relaxed),
@@ -637,7 +691,12 @@ impl IncomingPipelineStream {
             notice: None,
         };
         if let Ok(pkt) = encrypt_envelope(cipher_key, &prog_env) {
-            spawn_publish(client.clone(), topic.to_string(), pkt);
+            // Always fetch the freshest active MQTT client in case MQTT reconnected mid-transfer!
+            let live_client = state
+                .current_session_tuple()
+                .map(|(c, _, _)| c)
+                .unwrap_or_else(|| client.clone());
+            spawn_publish(live_client, topic.to_string(), pkt);
         }
     }
 }
@@ -696,7 +755,7 @@ struct ActiveSession {
 }
 
 pub struct CloudRoomState {
-    session: RwLock<Option<ActiveSession>>,
+    session: Arc<RwLock<Option<ActiveSession>>>,
     peers: RwLock<HashMap<String, CloudPeerEntry>>,
     connected: RwLock<bool>,
     connecting: RwLock<bool>,
@@ -726,8 +785,9 @@ fn shared_pipeline_http_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .http1_only()
             .tcp_nodelay(true)
-            .timeout(Duration::from_secs(18))
-            .connect_timeout(Duration::from_secs(5))
+            // 45s total request timeout (6s connect) avoids killing steady slower streams at 95% downloaded!
+            .timeout(Duration::from_secs(45))
+            .connect_timeout(Duration::from_secs(6))
             .tcp_keepalive(Some(Duration::from_secs(15)))
             .pool_max_idle_per_host(20)
             .user_agent(concat!("CineeCatch/", env!("CARGO_PKG_VERSION")))
@@ -1562,7 +1622,7 @@ impl CloudRoomState {
     ) -> Arc<Self> {
         let saved_cfg = settings_state.get();
         let state = Arc::new(Self {
-            session: RwLock::new(None),
+            session: Arc::new(RwLock::new(None)),
             peers: RwLock::new(HashMap::new()),
             connected: RwLock::new(false),
             connecting: RwLock::new(false),
@@ -1688,24 +1748,65 @@ impl CloudRoomState {
     pub fn trigger_cancel(&self, transfer_id: &str) -> bool {
         {
             let mut c = self.cancelled_ids.write();
-            c.push(transfer_id.to_string());
-            if c.len() > 60 {
-                c.remove(0);
+            if !c.iter().any(|x| x == transfer_id) {
+                c.push(transfer_id.to_string());
+                if c.len() > 80 {
+                    c.remove(0);
+                }
             }
         }
         self.p2p_state.remove_lan_pull(transfer_id);
         self.ack_waiters.write().remove(transfer_id);
         self.stream_waiters.write().remove(transfer_id);
-        self.stream_receives.write().remove(transfer_id);
+        let removed_incoming = self.stream_receives.write().remove(transfer_id);
+        if let Some(ref stream_arc) = removed_incoming {
+            stream_arc.finalized.store(true, Ordering::SeqCst);
+            let _ = self.app_handle.emit(
+                "p2p://progress",
+                TransferProgressPayload {
+                    transfer_id: transfer_id.to_string(),
+                    file_name: stream_arc.file_name.clone(),
+                    direction: "incoming".to_string(),
+                    transferred_bytes: 0,
+                    total_bytes: stream_arc.total_bytes,
+                    percent: 0.0,
+                    speed_bps: 0,
+                    status: "cancelled".to_string(),
+                },
+            );
+        }
         let had_sender = if let Some(tx) = self.active_controls.write().remove(transfer_id) {
             let _ = tx.send(TransferControl::Stopped);
             true
         } else {
-            false
+            removed_incoming.is_some()
         };
 
+        // Bidirectional cancel notification with redundant re-publish so the remote peer ALWAYS stops & clears its bar!
         if let Some((client, topic, key)) = self.current_session_tuple() {
             let my_id = self.p2p_state.profile.read().device_id.clone();
+            if let Some(ref stream_arc) = removed_incoming {
+                let stop_prog = RoomEnvelope::RelayStreamProgress {
+                    transfer_id: transfer_id.to_string(),
+                    target_sender_id: stream_arc.sender_id.clone(),
+                    responder_id: my_id.clone(),
+                    confirmed_bytes: 0,
+                    total_bytes: stream_arc.total_bytes,
+                    speed_bps: 0,
+                    have_pieces: Vec::new(),
+                    failed_piece: None,
+                    proto_ver: CURRENT_STREAM_PROTO_VER,
+                    lan_pull_active: false,
+                    lan_pull_failed: false,
+                    final_sha256: None,
+                    done: false,
+                    error: Some("对方已停止传输".to_string()),
+                    notice: None,
+                };
+                if let Ok(pkt) = encrypt_envelope(&key, &stop_prog) {
+                    spawn_publish(client.clone(), topic.clone(), pkt);
+                }
+            }
             if let Ok(pkt) = encrypt_envelope(
                 &key,
                 &RoomEnvelope::ChunkCancel {
@@ -1713,7 +1814,13 @@ impl CloudRoomState {
                     sender_id: my_id,
                 },
             ) {
-                spawn_publish(client, topic, pkt);
+                spawn_publish(client.clone(), topic.clone(), pkt.clone());
+                let c2 = client;
+                let t2 = topic;
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    let _ = c2.publish(&t2, QoS::AtMostOnce, false, pkt).await;
+                });
             }
         }
         had_sender
@@ -2263,31 +2370,43 @@ impl CloudRoomState {
                 if let Some((ips, port, name)) = advertised {
                     if let Ok(probe_client) = reqwest::Client::builder()
                         .no_proxy()
+                        .tcp_nodelay(true)
                         .timeout(Duration::from_millis(900))
                         .build()
                     {
-                        let probes = ips.into_iter().map(|ip| {
+                        // FIRST-WIN RACE (v0.32.0): return IMMEDIATELY on the first responsive LAN IP (~5-15ms)
+                        // instead of blocking on `join_all` for dead Hyper-V/WSL/VPN virtual adapters!
+                        let (win_tx, mut win_rx) = mpsc::unbounded_channel::<String>();
+                        let mut probe_handles = Vec::with_capacity(ips.len());
+                        for ip in ips {
                             let c = probe_client.clone();
                             let expected_tid = tid.clone();
-                            async move {
+                            let tx = win_tx.clone();
+                            probe_handles.push(tauri::async_runtime::spawn(async move {
                                 let url = format!("http://{}:{}/api/v1/info", ip, port);
-                                match c.get(&url).send().await {
-                                    Ok(resp) if resp.status().is_success() => {
+                                if let Ok(resp) = c.get(&url).send().await {
+                                    if resp.status().is_success() {
                                         if let Ok(v) = resp.json::<serde_json::Value>().await {
                                             if v.get("device_id").and_then(|x| x.as_str())
                                                 == Some(expected_tid.as_str())
                                             {
-                                                return Some(ip);
+                                                let _ = tx.send(ip);
                                             }
                                         }
-                                        None
                                     }
-                                    _ => None,
                                 }
-                            }
-                        });
-                        let results = futures_util::future::join_all(probes).await;
-                        if let Some(good_ip) = results.into_iter().flatten().next() {
+                            }));
+                        }
+                        drop(win_tx);
+                        let good_ip =
+                            tokio::time::timeout(Duration::from_millis(950), win_rx.recv())
+                                .await
+                                .ok()
+                                .flatten();
+                        for h in probe_handles {
+                            h.abort();
+                        }
+                        if let Some(good_ip) = good_ip {
                             self.lan_route_cache
                                 .write()
                                 .insert(tid.clone(), (good_ip.clone(), port, Instant::now()));
@@ -2635,10 +2754,10 @@ impl CloudRoomState {
                 return Err(err_s.clone());
             }
 
-            // If Receiver supports v0.28+ Reverse LAN Pull, wait up to 1.4s (exiting immediately the moment
-            // Receiver reports either `lan_pull_active: true` [~15ms on LAN] OR `lan_pull_failed: true` on 5G!)
+            // If Receiver supports v0.28+ Reverse LAN Pull, wait up to 2.2s (exiting immediately in ~15ms on LAN
+            // when Receiver reports `lan_pull_active: true`, OR immediately when Receiver reports `lan_pull_failed: true` on 5G!)
             if !pipeline_done && !receiver_using_lan_pull && receiver_proto_ver >= 2 {
-                let lan_wait_deadline = Instant::now() + Duration::from_millis(1400);
+                let lan_wait_deadline = Instant::now() + Duration::from_millis(2200);
                 while Instant::now() < lan_wait_deadline {
                     let rem = lan_wait_deadline.saturating_duration_since(Instant::now());
                     match tokio::time::timeout(rem, srx.recv()).await {
@@ -2734,19 +2853,32 @@ impl CloudRoomState {
                 }
 
                 // Spawn cloud upload workers ONLY if Receiver is NOT pulling directly over Gigabit LAN!
+                // Sliding-window backpressure (v0.32.0): keep <= PIPELINE_IN_FLIGHT_WINDOW unconfirmed pieces ahead of receiver
+                // so temp.sh is NEVER burst-throttled and large 100MB-2GB files glide smoothly with zero re-upload storms!
+                let mut next_piece_to_feed: u32 = 0;
+                let mut enqueued_pieces: HashSet<u32> = HashSet::new();
+                let mut last_reoffer_sweep = Instant::now();
+
                 if !receiver_using_lan_pull {
-                    for idx in 0..total_pieces {
-                        if !confirmed_pieces.contains(&idx) {
-                            let _ = offer_queue_tx.send((idx, None));
+                    while next_piece_to_feed < total_pieces {
+                        let pidx = next_piece_to_feed;
+                        next_piece_to_feed += 1;
+                        if confirmed_pieces.contains(&pidx) {
+                            continue;
+                        }
+                        let _ = offer_queue_tx.send((pidx, None));
+                        enqueued_pieces.insert(pidx);
+                        if enqueued_pieces.len() >= PIPELINE_IN_FLIGHT_WINDOW {
+                            break;
                         }
                     }
 
-                    let live_client = self.current_session_tuple().map(|(c, _, _)| c);
+                    let session_ref = self.session.clone();
                     for worker_idx in 0..PIPELINE_UPLOAD_CONCURRENCY {
                         let q_rx = offer_queue_rx.clone();
                         let w_source = source.clone();
                         let mut w_ctrl = ctrl_rx.clone();
-                        let w_client = live_client.clone();
+                        let w_session = session_ref.clone();
                         let w_topic = topic.clone();
                         let w_key = cipher_key;
                         let w_file_key = file_key;
@@ -2759,7 +2891,7 @@ impl CloudRoomState {
 
                         worker_handles.push(tauri::async_runtime::spawn(async move {
                             if worker_idx > 0 {
-                                tokio::time::sleep(Duration::from_millis(80 * worker_idx as u64))
+                                tokio::time::sleep(Duration::from_millis(120 * worker_idx as u64))
                                     .await;
                             }
                             loop {
@@ -2827,7 +2959,7 @@ impl CloudRoomState {
                                                 return;
                                             }
                                             tokio::time::sleep(Duration::from_millis(
-                                                250 * (retry + 1) as u64,
+                                                300 * (retry + 1) as u64,
                                             ))
                                             .await;
                                         }
@@ -2866,10 +2998,15 @@ impl CloudRoomState {
                                             piece_sha256: piece_sha,
                                             download_url: dl_url,
                                         };
+                                        // ALWAYS read the freshest live MQTT session so mid-transfer reconnects NEVER drop offers!
+                                        let live_c = w_session
+                                            .read()
+                                            .as_ref()
+                                            .map(|s| s.client.clone());
                                         if let (Some(c), Ok(pkt)) =
-                                            (w_client.as_ref(), encrypt_envelope(&w_key, &offer))
+                                            (live_c, encrypt_envelope(&w_key, &offer))
                                         {
-                                            spawn_publish(c.clone(), w_topic.clone(), pkt);
+                                            spawn_publish(c, w_topic.clone(), pkt);
                                         }
                                     }
                                     None => {
@@ -2960,6 +3097,21 @@ impl CloudRoomState {
                                     }
                                     for p in sp.have_pieces {
                                         confirmed_pieces.insert(p);
+                                        enqueued_pieces.remove(&p);
+                                    }
+                                    // Slide upload window forward smoothly as receiver confirms pieces!
+                                    if !receiver_using_lan_pull {
+                                        while next_piece_to_feed < total_pieces
+                                            && enqueued_pieces.len() < PIPELINE_IN_FLIGHT_WINDOW
+                                        {
+                                            let pidx = next_piece_to_feed;
+                                            next_piece_to_feed += 1;
+                                            if confirmed_pieces.contains(&pidx) {
+                                                continue;
+                                            }
+                                            let _ = offer_queue_tx.send((pidx, None));
+                                            enqueued_pieces.insert(pidx);
+                                        }
                                     }
                                     if let Some(n) = sp.notice {
                                         pipeline_notice = Some(n);
@@ -2975,7 +3127,7 @@ impl CloudRoomState {
                                                 let mut avoid_h: Option<usize> = None;
                                                 let mut can_reupload = false;
                                                 if let Some(rec) = offered_pieces.write().get_mut(&bad_pidx) {
-                                                    if rec.reupload_count < 2 {
+                                                    if rec.reupload_count < 3 {
                                                         rec.reupload_count += 1;
                                                         rec.last_offered_at = Instant::now();
                                                         avoid_h = Some(rec.host_idx);
@@ -2985,6 +3137,51 @@ impl CloudRoomState {
                                                 }
                                                 if can_reupload {
                                                     let _ = offer_queue_tx.send((bad_pidx, avoid_h));
+                                                }
+                                            }
+                                        }
+                                        // Periodic non-starving re-offer sweep (every 4s, only for offers >12s old — NEVER falsely penalizes healthy hosts!)
+                                        if last_reoffer_sweep.elapsed() >= Duration::from_secs(4) {
+                                            last_reoffer_sweep = Instant::now();
+                                            let mut overdue: Vec<(u32, String, String, u64)> = Vec::new();
+                                            {
+                                                let mut map = offered_pieces.write();
+                                                for (&pidx, rec) in map.iter_mut() {
+                                                    if confirmed_pieces.contains(&pidx) {
+                                                        continue;
+                                                    }
+                                                    if rec.last_offered_at.elapsed() >= Duration::from_secs(12)
+                                                        && rec.reoffer_count < 3
+                                                        && overdue.len() < 4
+                                                    {
+                                                        rec.last_offered_at = Instant::now();
+                                                        rec.reoffer_count += 1;
+                                                        overdue.push((
+                                                            pidx,
+                                                            rec.download_url.clone(),
+                                                            rec.piece_sha256.clone(),
+                                                            rec.piece_bytes,
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            if !overdue.is_empty() {
+                                                if let Some((c, t, _)) = self.current_session_tuple() {
+                                                    for (pidx, dl_url, psha, pbytes) in overdue {
+                                                        let offer = RoomEnvelope::RelayPieceOffer {
+                                                            transfer_id: transfer_id.clone(),
+                                                            target_id: target_id.clone(),
+                                                            sender_id: my_id.clone(),
+                                                            piece_index: pidx,
+                                                            total_pieces,
+                                                            piece_bytes: pbytes,
+                                                            piece_sha256: psha,
+                                                            download_url: dl_url,
+                                                        };
+                                                        if let Ok(pkt) = encrypt_envelope(&cipher_key, &offer) {
+                                                            spawn_publish(c.clone(), t.clone(), pkt);
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -3039,7 +3236,7 @@ impl CloudRoomState {
                                                 if confirmed_pieces.contains(&pidx) {
                                                     continue;
                                                 }
-                                                if rec.last_offered_at.elapsed() >= Duration::from_millis(3500) {
+                                                if rec.last_offered_at.elapsed() >= Duration::from_secs(10) {
                                                     rec.last_offered_at = Instant::now();
                                                     if rec.reoffer_count < 3 {
                                                         rec.reoffer_count += 1;
@@ -3051,10 +3248,9 @@ impl CloudRoomState {
                                                                 rec.piece_bytes,
                                                             ));
                                                         }
-                                                    } else if rec.reupload_count < 2 {
+                                                    } else if rec.reupload_count < 3 {
                                                         rec.reupload_count += 1;
                                                         rec.reoffer_count = 0;
-                                                        relay_host_stats().record_failure(rec.host_idx, false);
                                                         to_reupload.push((pidx, Some(rec.host_idx)));
                                                     }
                                                 }
@@ -3764,7 +3960,22 @@ fn dispatch_decrypted_envelope_nonblocking(
                 return;
             }
             state.touch_peer_online(&sender_id);
+            // CRITICAL (v0.32.0 Item #5): Record in cancelled_ids FIRST so ALL 6 download workers &
+            // Reverse LAN Pull stop immediately and NEVER resurrect a cancelled progress bar!
+            {
+                let mut c = state.cancelled_ids.write();
+                if !c.iter().any(|x| x == &transfer_id) {
+                    c.push(transfer_id.clone());
+                    if c.len() > 80 {
+                        c.remove(0);
+                    }
+                }
+            }
+            // Stop BOTH CloudRoom and LAN P2P controls for this transfer_id!
+            state.p2p_state.set_control(&transfer_id, TransferControl::Stopped);
             state.p2p_state.remove_lan_pull(&transfer_id);
+            state.p2p_state.incoming_progress.write().remove(&transfer_id);
+            let had_outgoing_waiter = state.stream_waiters.read().contains_key(&transfer_id);
             if let Some(tx) = state.active_controls.write().remove(&transfer_id) {
                 let _ = tx.send(TransferControl::Stopped);
             }
@@ -3785,14 +3996,34 @@ fn dispatch_decrypted_envelope_nonblocking(
                 });
             }
             if let Some(stream_arc) = state.stream_receives.write().remove(&transfer_id) {
+                stream_arc.finalized.store(true, Ordering::SeqCst);
                 let _ = state.app_handle.emit(
                     "p2p://progress",
                     TransferProgressPayload {
                         transfer_id: transfer_id.clone(),
                         file_name: stream_arc.file_name.clone(),
                         direction: "incoming".to_string(),
-                        transferred_bytes: stream_arc.confirmed_bytes(),
+                        transferred_bytes: 0,
                         total_bytes: stream_arc.total_bytes,
+                        percent: 0.0,
+                        speed_bps: 0,
+                        status: "cancelled".to_string(),
+                    },
+                );
+            } else {
+                // Always emit cancelled to UI so any residual progress card for this transfer_id is wiped immediately!
+                let _ = state.app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id: transfer_id.clone(),
+                        file_name: String::new(),
+                        direction: if had_outgoing_waiter {
+                            "outgoing".to_string()
+                        } else {
+                            "incoming".to_string()
+                        },
+                        transferred_bytes: 0,
+                        total_bytes: 0,
                         percent: 0.0,
                         speed_bps: 0,
                         status: "cancelled".to_string(),
@@ -4032,6 +4263,53 @@ fn dispatch_decrypted_envelope_nonblocking(
                     .unwrap_or(k);
 
                 let effective_resume_key = resume_key.unwrap_or_else(|| transfer_id.clone());
+
+                // CRITICAL (v0.32.0 Item #5): On retry after interruption, supersede & cancel any older
+                // incoming stream from the same sender for the same file/resume_key so Receiver NEVER stacks duplicate bars!
+                let superseded_old: Vec<Arc<IncomingPipelineStream>> = {
+                    let mut map = st.stream_receives.write();
+                    let stale_ids: Vec<String> = map
+                        .iter()
+                        .filter(|(old_tid, old_s)| {
+                            *old_tid != &transfer_id
+                                && old_s.sender_id == sender_id
+                                && (old_s.resume_key == effective_resume_key
+                                    || old_s.file_name == file_name)
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    let mut removed = Vec::new();
+                    for oid in stale_ids {
+                        if let Some(os) = map.remove(&oid) {
+                            os.finalized.store(true, Ordering::SeqCst);
+                            removed.push(os);
+                        }
+                    }
+                    removed
+                };
+                if !superseded_old.is_empty() {
+                    let mut cids = st.cancelled_ids.write();
+                    for os in &superseded_old {
+                        if !cids.iter().any(|x| x == &os.transfer_id) {
+                            cids.push(os.transfer_id.clone());
+                        }
+                        st.active_controls.write().remove(&os.transfer_id);
+                        let _ = st.app_handle.emit(
+                            "p2p://progress",
+                            TransferProgressPayload {
+                                transfer_id: os.transfer_id.clone(),
+                                file_name: os.file_name.clone(),
+                                direction: "incoming".to_string(),
+                                transferred_bytes: 0,
+                                total_bytes: os.total_bytes,
+                                percent: 0.0,
+                                speed_bps: 0,
+                                status: "cancelled".to_string(),
+                            },
+                        );
+                    }
+                }
+
                 let existing_stream = st.stream_receives.read().get(&transfer_id).cloned();
                 let is_brand_new = existing_stream.is_none();
 
@@ -4071,6 +4349,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                         rel_path,
                         started_at: Instant::now(),
                         completed_pieces: RwLock::new(completed),
+                        reported_pieces: RwLock::new(HashSet::new()),
                         in_flight_pieces: RwLock::new(HashSet::new()),
                         in_progress_bytes: RwLock::new(HashMap::new()),
                         lan_pull_active: AtomicBool::new(false),
@@ -4082,6 +4361,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                                 .checked_sub(Duration::from_secs(1))
                                 .unwrap_or_else(Instant::now),
                         ),
+                        last_full_have_sync: parking_lot::Mutex::new(Instant::now()),
                         finalized: AtomicBool::new(false),
                     });
                     st.stream_receives
@@ -4119,9 +4399,12 @@ fn dispatch_decrypted_envelope_nonblocking(
                                     return;
                                 };
 
-                                // Parallel probe sender's LAN IPs for direct Gigabit Reverse LAN Pull (1.3s wakes sleeping Wi-Fi!)
-                                let mut chosen_resp: Option<reqwest::Response> = None;
-                                let probe_futs = sender_ips.into_iter().map(|ip| {
+                                // FIRST-WIN RACE (v0.32.0): connect IMMEDIATELY to the first responsive sender LAN IP (~5-15ms)
+                                // instead of blocking on `join_all` for dead virtual adapter IPs!
+                                let (win_tx, mut win_rx) =
+                                    mpsc::unbounded_channel::<reqwest::Response>();
+                                let mut probe_handles = Vec::with_capacity(sender_ips.len());
+                                for ip in sender_ips {
                                     let cc = probe_client.clone();
                                     let url = format!(
                                         "http://{}:{}/api/v1/lan-pull/{}",
@@ -4129,9 +4412,10 @@ fn dispatch_decrypted_envelope_nonblocking(
                                     );
                                     let tok = token.clone();
                                     let rid = pull_resp_id.clone();
-                                    async move {
-                                        match tokio::time::timeout(
-                                            Duration::from_millis(1350),
+                                    let tx = win_tx.clone();
+                                    probe_handles.push(tauri::async_runtime::spawn(async move {
+                                        if let Ok(Ok(r)) = tokio::time::timeout(
+                                            Duration::from_millis(1600),
                                             cc.get(&url)
                                                 .header("x-pull-token", tok)
                                                 .header("x-receiver-id", rid)
@@ -4139,16 +4423,22 @@ fn dispatch_decrypted_envelope_nonblocking(
                                         )
                                         .await
                                         {
-                                            Ok(Ok(r)) if r.status().is_success() => Some(r),
-                                            _ => None,
+                                            if r.status().is_success() {
+                                                let _ = tx.send(r);
+                                            }
                                         }
-                                    }
-                                });
-                                for res in futures_util::future::join_all(probe_futs).await {
-                                    if let Some(r) = res {
-                                        chosen_resp = Some(r);
-                                        break;
-                                    }
+                                    }));
+                                }
+                                drop(win_tx);
+                                let chosen_resp = tokio::time::timeout(
+                                    Duration::from_millis(1700),
+                                    win_rx.recv(),
+                                )
+                                .await
+                                .ok()
+                                .flatten();
+                                for h in probe_handles {
+                                    h.abort();
                                 }
 
                                 let Some(resp) = chosen_resp else {

@@ -1196,6 +1196,7 @@ async fn start_http_server(state: Arc<P2pState>) {
         .route("/api/v1/shared", get(handle_shared_feed))
         .route("/api/v1/download/:id", get(handle_file_download))
         .route("/api/v1/lan-pull/:id", get(handle_lan_pull))
+        .route("/api/v1/cancel/:id", post(handle_remote_cancel))
         .route("/api/v1/transfer-progress/:id", get(handle_transfer_progress))
         .route(
             "/api/v1/clipboard",
@@ -1329,6 +1330,31 @@ async fn handle_lan_pull(
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
+}
+
+/// Bidirectional LAN remote cancel endpoint (v0.32.0):
+/// Allows either peer to immediately stop an active LAN transfer & clear progress bars on both ends.
+async fn handle_remote_cancel(
+    State(state): State<Arc<P2pState>>,
+    AxumPath(transfer_id): AxumPath<String>,
+) -> StatusCode {
+    state.set_control(&transfer_id, TransferControl::Stopped);
+    state.remove_lan_pull(&transfer_id);
+    state.incoming_progress.write().remove(&transfer_id);
+    let _ = state.app_handle.emit(
+        "p2p://progress",
+        TransferProgressPayload {
+            transfer_id,
+            file_name: String::new(),
+            direction: "incoming".to_string(),
+            transferred_bytes: 0,
+            total_bytes: 0,
+            percent: 0.0,
+            speed_bps: 0,
+            status: "cancelled".to_string(),
+        },
+    );
+    StatusCode::OK
 }
 
 async fn handle_info(State(state): State<Arc<P2pState>>) -> Json<InfoResponse> {
@@ -3069,6 +3095,19 @@ async fn handle_file_upload(
                         state.incoming_progress.write().remove(&transfer_id);
                         drop(out_file);
                         let _ = tokio::fs::remove_file(&part_path).await;
+                        let _ = state.app_handle.emit(
+                            "p2p://progress",
+                            TransferProgressPayload {
+                                transfer_id,
+                                file_name: safe_name,
+                                direction: "incoming".to_string(),
+                                transferred_bytes: written,
+                                total_bytes,
+                                percent: 0.0,
+                                speed_bps: 0,
+                                status: "cancelled".to_string(),
+                            },
+                        );
                         return Err((StatusCode::BAD_REQUEST, format!("Stream interrupted: {}", e)));
                     }
                     None => break,
@@ -3085,7 +3124,21 @@ async fn handle_file_upload(
     drop(out_file);
 
     if total_bytes > 0 && written != total_bytes {
+        state.incoming_progress.write().remove(&transfer_id);
         let _ = tokio::fs::remove_file(&part_path).await;
+        let _ = state.app_handle.emit(
+            "p2p://progress",
+            TransferProgressPayload {
+                transfer_id,
+                file_name: safe_name,
+                direction: "incoming".to_string(),
+                transferred_bytes: written,
+                total_bytes,
+                percent: 0.0,
+                speed_bps: 0,
+                status: "cancelled".to_string(),
+            },
+        );
         return Err((
             StatusCode::BAD_REQUEST,
             format!("Incomplete file stream ({} / {} bytes)", written, total_bytes),
@@ -3095,7 +3148,21 @@ async fn handle_file_upload(
     if !expected_sha256.is_empty() {
         let actual_sha = hex::encode(hasher.finalize());
         if !actual_sha.eq_ignore_ascii_case(&expected_sha256) {
+            state.incoming_progress.write().remove(&transfer_id);
             let _ = tokio::fs::remove_file(&part_path).await;
+            let _ = state.app_handle.emit(
+                "p2p://progress",
+                TransferProgressPayload {
+                    transfer_id,
+                    file_name: safe_name,
+                    direction: "incoming".to_string(),
+                    transferred_bytes: written,
+                    total_bytes,
+                    percent: 0.0,
+                    speed_bps: 0,
+                    status: "error".to_string(),
+                },
+            );
             return Err((
                 StatusCode::BAD_REQUEST,
                 "SHA-256 checksum mismatch".to_string(),
@@ -3872,26 +3939,37 @@ pub async fn send_file_to_peer_with_target(
     target_dir: Option<String>,
 ) -> Result<(), String> {
     let path = normalize_local_file_path(file_path);
-    let raw_bytes = tokio::fs::read(&path)
+    let total_bytes = tokio::fs::metadata(&path)
         .await
-        .map_err(|e| format!("无法读取待发送文件: {}", e))?;
-    let total_bytes = raw_bytes.len() as u64;
+        .map_err(|e| format!("无法读取待发送文件信息: {}", e))?
+        .len();
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file.bin")
         .to_string();
 
-    // Offload SHA-256 to blocking pool + zero-copy Bytes for full 50-100 MB/s Gigabit LAN streaming!
-    let shared_payload = bytes::Bytes::from(raw_bytes);
-    let payload_for_sha = shared_payload.clone();
-    let file_sha256 = tokio::task::spawn_blocking(move || {
+    // Zero-RAM streaming SHA-256 on blocking pool -> supports unlimited multi-GB LAN transfers without OOM!
+    let sha_path = path.clone();
+    let file_sha256 = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        use std::io::Read;
+        let mut f =
+            std::fs::File::open(&sha_path).map_err(|e| format!("无法打开待发送文件: {}", e))?;
         let mut sha_hasher = Sha256::new();
-        sha_hasher.update(&payload_for_sha);
-        hex::encode(sha_hasher.finalize())
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            let n = f
+                .read(&mut buf)
+                .map_err(|e| format!("无法读取待发送文件: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            sha_hasher.update(&buf[..n]);
+        }
+        Ok(hex::encode(sha_hasher.finalize()))
     })
     .await
-    .map_err(|e| format!("SHA-256 计算失败: {}", e))?;
+    .map_err(|e| format!("SHA-256 计算失败: {}", e))??;
 
     let (sender_id, sender_name, local_pin) = {
         let prof = p2p.profile.read();
@@ -3918,18 +3996,25 @@ pub async fn send_file_to_peer_with_target(
     let (chunk_tx, chunk_rx) =
         tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
 
-    // Pausable & cancellable zero-copy 1MB chunk feeder task for full-speed LAN HTTP streaming
+    // Pausable & cancellable zero-RAM 1MB disk chunk feeder task for full-speed multi-GB LAN HTTP streaming
+    let feed_path = path.clone();
     tauri::async_runtime::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let Ok(mut file) = tokio::fs::File::open(&feed_path).await else {
+            return;
+        };
         let mut sent_bytes: u64 = 0;
         let started = Instant::now();
         let mut last_emit = Instant::now();
-        let total_len = shared_payload.len();
-        let mut offset = 0usize;
+        let mut read_buf = vec![0u8; 1024 * 1024];
 
-        while offset < total_len {
-            let end = (offset + 1024 * 1024).min(total_len);
-            let slice_bytes = shared_payload.slice(offset..end);
-            offset = end;
+        loop {
+            let n = match file.read(&mut read_buf).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => return,
+            };
+            let slice_bytes = bytes::Bytes::copy_from_slice(&read_buf[..n]);
             loop {
                 let ctrl_now = *stream_ctrl_rx.borrow();
                 match ctrl_now {
@@ -4108,7 +4193,17 @@ pub async fn send_file_to_peer_with_target(
         tokio::select! {
             _ = ctrl_rx.changed() => {
                 if *ctrl_rx.borrow() == TransferControl::Stopped {
+                    let _ = poll_stop_tx.send(true);
                     p2p.remove_control(&transfer_id);
+                    // Synchronously notify receiver over LAN HTTP so receiver clears its progress bar immediately!
+                    let cancel_url = format!("http://{}:{}/api/v1/cancel/{}", ip, port, transfer_id);
+                    tauri::async_runtime::spawn(async move {
+                        let _ = shared_lan_http_client()
+                            .post(&cancel_url)
+                            .timeout(Duration::from_millis(1200))
+                            .send()
+                            .await;
+                    });
                     let _ = p2p.app_handle.emit(
                         "p2p://progress",
                         TransferProgressPayload {
@@ -4127,6 +4222,7 @@ pub async fn send_file_to_peer_with_target(
             }
             r = &mut send_fut => {
                 break r.map_err(|e| {
+                    let _ = poll_stop_tx.send(true);
                     p2p.remove_control(&transfer_id);
                     format!("文件传输失败: {}", e)
                 })?;
@@ -4136,6 +4232,23 @@ pub async fn send_file_to_peer_with_target(
 
     let _ = poll_stop_tx.send(true);
     p2p.remove_control(&transfer_id);
+
+    if resp.status() == reqwest::StatusCode::GONE {
+        let _ = p2p.app_handle.emit(
+            "p2p://progress",
+            TransferProgressPayload {
+                transfer_id,
+                file_name,
+                direction: "outgoing".to_string(),
+                transferred_bytes: 0,
+                total_bytes,
+                percent: 0.0,
+                speed_bps: 0,
+                status: "cancelled".to_string(),
+            },
+        );
+        return Err("对方已停止传输".to_string());
+    }
 
     if !resp.status().is_success() {
         let status = resp.status();

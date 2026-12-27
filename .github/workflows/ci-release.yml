@@ -31,7 +31,7 @@ jobs:
             rust_targets: ""
           - platform: macos-15
             args: "--target universal-apple-darwin --bundles dmg"
-            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim"
           - platform: ubuntu-24.04-arm
             args: "--bundles deb"
             rust_targets: ""
@@ -123,6 +123,135 @@ jobs:
             echo "=== Code Signature ==="
             codesign -dv --verbose=2 "$(dirname "$(dirname "$APP_BIN")")" || true
           fi
+
+      # Build Unsigned iOS (.ipa) on the SAME already-acquired macos-15 runner (eliminates 2nd macOS runner queue timeout!)
+      - name: Initialize iOS Project, Apply Vector SVG Icon, Configure Permissions & Package Unsigned IPA
+        if: startsWith(matrix.platform, 'macos-')
+        run: |
+          unset MACOSX_DEPLOYMENT_TARGET CMAKE_OSX_DEPLOYMENT_TARGET CFLAGS CXXFLAGS
+          npm run build
+          npx tauri ios init --ci
+
+          # Apply blue-purple focus vector SVG icon directly into iOS Assets.xcassets!
+          npx tauri icon src-tauri/icons/app-icon-mobile.svg
+          if [ -d "src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset" ]; then
+            cp -f src-tauri/icons/ios/*.png src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/ || true
+          fi
+
+          # 1. Compile iOS arm64 static library with embedded web assets (custom-protocol)
+          cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --release --features custom-protocol
+
+          # 2. Stage libapp.a into Externals for Xcode linker and copy web assets
+          mkdir -p src-tauri/gen/apple/Externals/arm64/release
+          mkdir -p src-tauri/gen/apple/Externals/arm64/Release
+          cp src-tauri/target/aarch64-apple-ios/release/libcineecatch_lib.a src-tauri/gen/apple/Externals/arm64/release/libapp.a
+          cp src-tauri/target/aarch64-apple-ios/release/libcineecatch_lib.a src-tauri/gen/apple/Externals/arm64/Release/libapp.a
+          mkdir -p src-tauri/gen/apple/assets
+          cp -R dist/* src-tauri/gen/apple/assets/ || true
+
+          # 3. Replace cli-options-server dependent xcode-script in project.yml and regenerate xcodeproj
+          perl -pi -e 's|npm run -- tauri ios xcode-script.*|echo "Using prebuilt libapp.a"|g' src-tauri/gen/apple/project.yml
+          xcodegen generate --spec src-tauri/gen/apple/project.yml --project src-tauri/gen/apple
+
+          # 4. Configure iOS Local Network, Photo Library, Camera, Files App Sharing & ATS permissions
+          for PLIST in src-tauri/gen/apple/*/Info.plist; do
+            if [ -f "$PLIST" ]; then
+              /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 'CineeCatch 妙捕需要访问本地局域网以发现同网设备并高速同步剪贴板与文件。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryUsageDescription" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string 'CineeCatch 妙捕需要访问相册以多选照片或视频进行白板涂鸦、OCR 图转文字及隔空快传。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryAddUsageDescription" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string 'CineeCatch 妙捕需要保存图像至系统相册。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'CineeCatch 妙捕需要调用相机拍照并直接隔空快传或提取文字。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Delete :LSSupportsOpeningDocumentsInPlace" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
+              # Register "Open With CineeCatch" (e.g. from WeChat / Files App) via CFBundleDocumentTypes
+              /usr/libexec/PlistBuddy -c "Delete :CFBundleDocumentTypes" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0 dict" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string 'CineeCatch Transferable File'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string 'Viewer'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string 'Alternate'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string 'public.item'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:1 string 'public.data'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:2 string 'public.content'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:3 string 'public.image'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:4 string 'public.movie'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:5 string 'com.adobe.pdf'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:6 string 'public.text'" "$PLIST"
+              # Register custom URL Scheme cineecatch:// for iOS Shortcuts 1-tap Back-Tap screenshot linkage!
+              /usr/libexec/PlistBuddy -c "Delete :CFBundleURLTypes" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string 'com.strilenliu.cineecatch'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string 'cineecatch'" "$PLIST"
+            fi
+          done
+
+          XCODEPROJ=$(ls -d src-tauri/gen/apple/*.xcodeproj | head -n 1)
+          SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{flag=1;next} flag && NF {print $1; exit}')
+          CONFIG=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Build Configurations:/{flag=1;next} /^$/{flag=0} flag {print $1}' | grep -i '^release$' | head -n 1)
+          CONFIG=${CONFIG:-release}
+          echo "Building Xcode project: $XCODEPROJ | Scheme: $SCHEME | Config: $CONFIG"
+
+          xcodebuild build \
+            -project "$XCODEPROJ" \
+            -scheme "$SCHEME" \
+            -sdk iphoneos \
+            -configuration "$CONFIG" \
+            -derivedDataPath src-tauri/gen/apple/DerivedData \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+          APP_DIR=$(find src-tauri/gen/apple/DerivedData/Build/Products -name "*.app" | head -n 1)
+          echo "Packaged iOS app bundle found at: $APP_DIR"
+          VER=$(node -p "require('./package.json').version")
+          mkdir -p ipa_stage/Payload
+          cp -R "$APP_DIR" ipa_stage/Payload/
+          (cd ipa_stage && zip -qry "../CineeCatch_${VER}_ios_unsigned.ipa" Payload)
+          ls -lh "CineeCatch_${VER}_ios_unsigned.ipa"
+
+      - name: Upload Unsigned iOS IPA Artifact
+        if: startsWith(matrix.platform, 'macos-')
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineeCatch-iOS-Unsigned-IPA
+          path: CineeCatch_*_ios_unsigned.ipa
+
+      - name: Attach Unsigned iOS IPA to GitHub Release
+        if: startsWith(matrix.platform, 'macos-') && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER=$(node -p "require('./package.json').version")
+          FILE="CineeCatch_${VER}_ios_unsigned.ipa"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "CineeCatch 妙捕 $TAG" --generate-notes || true
+          fi
+          for i in $(seq 1 15); do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              if gh release upload "$TAG" "$FILE" --clobber; then
+                exit 0
+              fi
+            fi
+            sleep 10
+          done
+          echo "Failed to attach $FILE to $TAG after retries"
+          exit 1
 
   # 2. Mobile Build: Android (.apk) — only on full_suite dispatch
   build-android:
@@ -258,157 +387,4 @@ jobs:
           echo "Failed to attach $FILE to $TAG after retries"
           exit 1
 
-  # 3. Mobile Build: Unsigned iOS (.ipa) — runs right after build-desktop so macOS Universal .dmg always gets macos-15 FIRST without runner contention!
-  build-ios:
-    needs: [build-desktop]
-    if: always() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Setup Rust for iOS
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
-
-      - name: Rust Cargo Cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "./src-tauri -> target"
-          prefix-key: "v2-ios-macos15"
-
-      - name: Install frontend dependencies & build web assets
-        run: |
-          npm ci
-          npm run build
-
-      - name: Initialize iOS Project, Apply Vector SVG Icon, Configure Permissions & Package Unsigned IPA
-        run: |
-          npx tauri ios init --ci
-
-          # Apply blue-purple focus vector SVG icon directly into iOS Assets.xcassets!
-          npx tauri icon src-tauri/icons/app-icon-mobile.svg
-          if [ -d "src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset" ]; then
-            cp -f src-tauri/icons/ios/*.png src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/ || true
-          fi
-
-          # 1. Compile iOS arm64 static library with embedded web assets (custom-protocol)
-          cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --release --features custom-protocol
-
-          # 2. Stage libapp.a into Externals for Xcode linker and copy web assets
-          mkdir -p src-tauri/gen/apple/Externals/arm64/release
-          mkdir -p src-tauri/gen/apple/Externals/arm64/Release
-          cp src-tauri/target/aarch64-apple-ios/release/libcineecatch_lib.a src-tauri/gen/apple/Externals/arm64/release/libapp.a
-          cp src-tauri/target/aarch64-apple-ios/release/libcineecatch_lib.a src-tauri/gen/apple/Externals/arm64/Release/libapp.a
-          mkdir -p src-tauri/gen/apple/assets
-          cp -R dist/* src-tauri/gen/apple/assets/ || true
-
-          # 3. Replace cli-options-server dependent xcode-script in project.yml and regenerate xcodeproj
-          perl -pi -e 's|npm run -- tauri ios xcode-script.*|echo "Using prebuilt libapp.a"|g' src-tauri/gen/apple/project.yml
-          xcodegen generate --spec src-tauri/gen/apple/project.yml --project src-tauri/gen/apple
-
-          # 4. Configure iOS Local Network, Photo Library, Camera, Files App Sharing & ATS permissions
-          for PLIST in src-tauri/gen/apple/*/Info.plist; do
-            if [ -f "$PLIST" ]; then
-              /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 'CineeCatch 妙捕需要访问本地局域网以发现同网设备并高速同步剪贴板与文件。'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string 'CineeCatch 妙捕需要访问相册以多选照片或视频进行白板涂鸦、OCR 图转文字及隔空快传。'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryAddUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string 'CineeCatch 妙捕需要保存图像至系统相册。'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'CineeCatch 妙捕需要调用相机拍照并直接隔空快传或提取文字。'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Delete :LSSupportsOpeningDocumentsInPlace" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
-              # Register "Open With CineeCatch" (e.g. from WeChat / Files App) via CFBundleDocumentTypes
-              /usr/libexec/PlistBuddy -c "Delete :CFBundleDocumentTypes" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0 dict" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string 'CineeCatch Transferable File'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string 'Viewer'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string 'Alternate'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string 'public.item'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:1 string 'public.data'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:2 string 'public.content'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:3 string 'public.image'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:4 string 'public.movie'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:5 string 'com.adobe.pdf'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:6 string 'public.text'" "$PLIST"
-              # Register custom URL Scheme cineecatch:// for iOS Shortcuts 1-tap Back-Tap screenshot linkage!
-              /usr/libexec/PlistBuddy -c "Delete :CFBundleURLTypes" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string 'com.strilenliu.cineecatch'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string 'cineecatch'" "$PLIST"
-            fi
-          done
-
-          XCODEPROJ=$(ls -d src-tauri/gen/apple/*.xcodeproj | head -n 1)
-          SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{flag=1;next} flag && NF {print $1; exit}')
-          CONFIG=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Build Configurations:/{flag=1;next} /^$/{flag=0} flag {print $1}' | grep -i '^release$' | head -n 1)
-          CONFIG=${CONFIG:-release}
-          echo "Building Xcode project: $XCODEPROJ | Scheme: $SCHEME | Config: $CONFIG"
-
-          xcodebuild build \
-            -project "$XCODEPROJ" \
-            -scheme "$SCHEME" \
-            -sdk iphoneos \
-            -configuration "$CONFIG" \
-            -derivedDataPath src-tauri/gen/apple/DerivedData \
-            ARCHS=arm64 \
-            ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES
-
-          APP_DIR=$(find src-tauri/gen/apple/DerivedData/Build/Products -name "*.app" | head -n 1)
-          echo "Packaged iOS app bundle found at: $APP_DIR"
-          VER=$(node -p "require('./package.json').version")
-          mkdir -p ipa_stage/Payload
-          cp -R "$APP_DIR" ipa_stage/Payload/
-          (cd ipa_stage && zip -qry "../CineeCatch_${VER}_ios_unsigned.ipa" Payload)
-          ls -lh "CineeCatch_${VER}_ios_unsigned.ipa"
-
-      - name: Upload Unsigned iOS IPA Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: CineeCatch-iOS-Unsigned-IPA
-          path: CineeCatch_*_ios_unsigned.ipa
-
-      - name: Attach Unsigned iOS IPA to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          VER=$(node -p "require('./package.json').version")
-          FILE="CineeCatch_${VER}_ios_unsigned.ipa"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "CineeCatch 妙捕 $TAG" --generate-notes || true
-          fi
-          for i in $(seq 1 15); do
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              if gh release upload "$TAG" "$FILE" --clobber; then
-                exit 0
-              fi
-            fi
-            sleep 10
-          done
-          echo "Failed to attach $FILE to $TAG after retries"
-          exit 1
+  # (iOS .ipa is now built on the same macos-15 runner inside build-desktop to avoid 2nd macOS runner queue timeouts!)
