@@ -5,9 +5,11 @@ import {
   Circle,
   Copy,
   Download,
+  FileText,
   Grid,
   Hash,
   Highlighter,
+  Loader2,
   Maximize2,
   Pencil,
   ScanText,
@@ -25,10 +27,12 @@ import type {
   SnapRect,
 } from "../types";
 import {
+  copyTextToClipboard,
   finishRegionCapture,
   formatCineeCatchFilename,
   getLatestCaptureSnapshot,
   makeId,
+  ocrRecognizeNative,
   overlayReadyShow,
   saveImageWithDialog,
   subscribeTauriEvent,
@@ -156,6 +160,7 @@ export const CaptureOverlayWindow: React.FC = () => {
   const [badgeCounter, setBadgeCounter] = useState(1);
   const [textInputPos, setTextInputPos] = useState<Point | null>(null);
   const [textInputVal, setTextInputVal] = useState("");
+  const [quickOcrBusy, setQuickOcrBusy] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -666,7 +671,7 @@ export const CaptureOverlayWindow: React.FC = () => {
   };
 
   const handleComplete = async (
-    action: "copy" | "whiteboard" | "ocr" | "p2p" | "preview"
+    action: "copy" | "whiteboard" | "ocr" | "ocr_quick" | "p2p" | "preview"
   ) => {
     const exported = exportCroppedDataUrl();
     if (!exported) return;
@@ -676,6 +681,48 @@ export const CaptureOverlayWindow: React.FC = () => {
       exported.width,
       exported.height
     );
+  };
+
+  // v0.35.0 Item #1: Quick OCR directly from screenshot box toolbar — extracts text & copies straight to clipboard!
+  // Falls back automatically to full OCR panel if native offline OCR is unavailable or returns empty.
+  const handleQuickOcr = async (openPanelDirectly = false) => {
+    if (openPanelDirectly) {
+      await handleComplete("ocr");
+      return;
+    }
+    const exported = exportCroppedDataUrl();
+    if (!exported || quickOcrBusy) return;
+    setQuickOcrBusy(true);
+    try {
+      const res = await ocrRecognizeNative(exported.dataUrl);
+      const cleaned = (res?.text || "").trim();
+      if (cleaned) {
+        await copyTextToClipboard(cleaned);
+        await finishRegionCapture(
+          "ocr_quick",
+          exported.dataUrl,
+          exported.width,
+          exported.height
+        );
+        return;
+      }
+      // No native text extracted -> open full OCR view so user can switch WASM/AI engine!
+      await finishRegionCapture(
+        "ocr",
+        exported.dataUrl,
+        exported.width,
+        exported.height
+      );
+    } catch {
+      await finishRegionCapture(
+        "ocr",
+        exported.dataUrl,
+        exported.width,
+        exported.height
+      );
+    } finally {
+      setQuickOcrBusy(false);
+    }
   };
 
   const handleSaveFile = async () => {
@@ -947,7 +994,7 @@ export const CaptureOverlayWindow: React.FC = () => {
   };
 
   // Smart single-row toolbar placement: ALWAYS stays 100% inside viewport! (Item #6)
-  const estToolbarW = toolbarRef.current?.offsetWidth || 620;
+  const estToolbarW = toolbarRef.current?.offsetWidth || 700;
   const estToolbarH = toolbarRef.current?.offsetHeight || 42;
   const toolbarStyle: React.CSSProperties = crop
     ? (() => {
@@ -1214,11 +1261,24 @@ export const CaptureOverlayWindow: React.FC = () => {
               <Download size={15} />
             </button>
             <button
-              title="图转文字 OCR"
+              title="快捷图转文：识别框选文字并直接复制到剪贴板（按住 Shift 点击可打开图转文字面板）"
+              className="ov-btn ov-btn-quick-ocr"
+              disabled={quickOcrBusy}
+              onClick={(e) => handleQuickOcr(e.shiftKey)}
+            >
+              {quickOcrBusy ? (
+                <Loader2 size={14} className="spin" />
+              ) : (
+                <ScanText size={15} />
+              )}
+              <span>图转文</span>
+            </button>
+            <button
+              title="发送到图转文字面板查看/编辑"
               className="ov-btn"
               onClick={() => handleComplete("ocr")}
             >
-              <ScanText size={15} />
+              <FileText size={15} />
             </button>
             <button
               title="隔空投送"

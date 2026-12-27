@@ -1186,14 +1186,14 @@ fn collect_snap_rects_macos(
         if cf_str.is_null() {
             return String::new();
         }
-        let mut buf = [0i8; 256];
+        let mut buf = [0 as c_char; 256];
         if CFStringGetCString(
             cf_str,
-            buf.as_mut_ptr() as *mut c_char,
+            buf.as_mut_ptr(),
             buf.len() as isize,
             K_CF_STRING_ENCODING_UTF8,
         ) {
-            CStr::from_ptr(buf.as_ptr() as *const c_char)
+            CStr::from_ptr(buf.as_ptr())
                 .to_string_lossy()
                 .to_string()
         } else {
@@ -1904,32 +1904,58 @@ pub async fn trigger_region_capture_flow(
 
                 #[cfg(target_os = "macos")]
                 {
-                    if let Ok(ns_win) = overlay.ns_window() {
-                        use std::ffi::{c_char, c_void};
-                        extern "C" {
-                            fn sel_registerName(str: *const c_char) -> *mut c_void;
-                            fn objc_msgSend(receiver: *mut c_void, sel: *mut c_void, ...);
-                        }
-                        unsafe {
-                            let sel_behavior = sel_registerName(
-                                b"setCollectionBehavior:\0".as_ptr() as *const c_char,
-                            );
-                            let msg_u64: unsafe extern "C" fn(*mut c_void, *mut c_void, u64) =
-                                std::mem::transmute(objc_msgSend as *const c_void);
-                            msg_u64(ns_win, sel_behavior, (1 << 0) | (1 << 4) | (1 << 8));
+                    // CRITICAL (v0.35.0 macOS MacMini Crash Fix):
+                    // AppKit NSWindow selectors (`setCollectionBehavior:`, `setAnimationBehavior:`, `setLevel:`)
+                    // MUST run strictly on the macOS Main Thread! Calling them inside `spawn_blocking` throws
+                    // `NSInternalInconsistencyException` (SIGABRT) immediately after Screen Recording permission is granted!
+                    let app_mac = app_for_build.clone();
+                    let _ = app_for_build.run_on_main_thread(move || {
+                        if let Some(ov) = app_mac.get_webview_window("capture-overlay") {
+                            if let Ok(ns_win) = ov.ns_window() {
+                                if !ns_win.is_null() {
+                                    use std::ffi::{c_char, c_void};
+                                    extern "C" {
+                                        fn sel_registerName(str: *const c_char) -> *mut c_void;
+                                        fn objc_msgSend(
+                                            receiver: *mut c_void,
+                                            sel: *mut c_void,
+                                            ...
+                                        );
+                                    }
+                                    unsafe {
+                                        let sel_behavior = sel_registerName(
+                                            b"setCollectionBehavior:\0".as_ptr() as *const c_char,
+                                        );
+                                        let msg_u64: unsafe extern "C" fn(
+                                            *mut c_void,
+                                            *mut c_void,
+                                            u64,
+                                        ) = std::mem::transmute(objc_msgSend as *const c_void);
+                                        msg_u64(
+                                            ns_win,
+                                            sel_behavior,
+                                            (1 << 0) | (1 << 4) | (1 << 8),
+                                        );
 
-                            let sel_anim = sel_registerName(
-                                b"setAnimationBehavior:\0".as_ptr() as *const c_char,
-                            );
-                            let msg_i64: unsafe extern "C" fn(*mut c_void, *mut c_void, i64) =
-                                std::mem::transmute(objc_msgSend as *const c_void);
-                            msg_i64(ns_win, sel_anim, 2);
+                                        let sel_anim = sel_registerName(
+                                            b"setAnimationBehavior:\0".as_ptr() as *const c_char,
+                                        );
+                                        let msg_i64: unsafe extern "C" fn(
+                                            *mut c_void,
+                                            *mut c_void,
+                                            i64,
+                                        ) = std::mem::transmute(objc_msgSend as *const c_void);
+                                        msg_i64(ns_win, sel_anim, 2);
 
-                            let sel_level =
-                                sel_registerName(b"setLevel:\0".as_ptr() as *const c_char);
-                            msg_i64(ns_win, sel_level, 1000);
+                                        let sel_level = sel_registerName(
+                                            b"setLevel:\0".as_ptr() as *const c_char,
+                                        );
+                                        msg_i64(ns_win, sel_level, 1000);
+                                    }
+                                }
+                            }
                         }
-                    }
+                    });
                 }
                 Ok(())
             }),
@@ -2174,6 +2200,14 @@ pub fn finish_region_capture(
     if let Some(img) = image_base64 {
         if action == "copy" {
             write_image_clipboard_internal(&app, &img)?;
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if restore_main {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.show();
+                }
+            }
+        } else if action == "ocr_quick" {
+            // Quick OCR already copied recognized text into OS clipboard — do NOT overwrite clipboard with image!
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if restore_main {
                 if let Some(main_win) = app.get_webview_window("main") {

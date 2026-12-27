@@ -164,7 +164,7 @@ export async function saveLogWithDialog(content: string): Promise<string | null>
 }
 
 export async function finishRegionCapture(
-  action: "cancel" | "copy" | "whiteboard" | "ocr" | "p2p" | "preview",
+  action: "cancel" | "copy" | "whiteboard" | "ocr" | "ocr_quick" | "p2p" | "preview",
   imageBase64?: string,
   width?: number,
   height?: number

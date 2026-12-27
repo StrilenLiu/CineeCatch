@@ -2828,6 +2828,22 @@ textarea:focus,
   padding: 5px 10px;
 }
 
+/* v0.35.0 Item #1: Highlighted Quick OCR ("图转文") pill button on screenshot selection toolbar */
+.ov-btn.ov-btn-quick-ocr {
+  background: rgba(56, 189, 248, 0.18);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+  padding: 0 9px;
+  font-weight: 600;
+  font-size: 12px;
+  gap: 4px;
+}
+
+.ov-btn.ov-btn-quick-ocr:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.32);
+  color: #ffffff;
+}
+
 @media (max-width: 720px) {
   .hero-actions-grid.cols-4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -4445,6 +4461,8 @@ select.mini-select:focus {
   gap: 8px !important;
 }
 
+/* v0.35.0 Item #5: Replace WebKit mask-composite:xor + overflow:hidden clipping with bulletproof
+   dual-layer padding-box/border-box gradient border so ALL 4 edges render crisply on every row & DPI! */
 .peer-grid.peer-grid-uniform .peer-item {
   flex: 0 1 var(--peer-card-w, 256px) !important;
   width: var(--peer-card-w, 256px) !important;
@@ -4453,8 +4471,9 @@ select.mini-select:focus {
   min-height: 46px !important;
   box-sizing: border-box !important;
   border-radius: 10px !important;
-  overflow: hidden !important;
+  overflow: visible !important;
   align-items: center !important;
+  transform: translateZ(0);
 }
 
 .peer-grid.peer-grid-uniform .peer-item > * {
@@ -4462,9 +4481,44 @@ select.mini-select:focus {
   z-index: 1;
 }
 
+.peer-grid.peer-grid-uniform .peer-item.mutual-flowing {
+  border: 1.5px solid transparent !important;
+  background-image:
+    linear-gradient(rgba(79, 140, 255, 0.08), rgba(79, 140, 255, 0.08)),
+    linear-gradient(var(--bg-elevated), var(--bg-elevated)),
+    linear-gradient(
+      90deg,
+      #38bdf8 0%,
+      #60a5fa 20%,
+      #818cf8 40%,
+      #c084fc 60%,
+      #f0abfc 78%,
+      #38bdf8 100%
+    ) !important;
+  background-origin: padding-box, padding-box, border-box !important;
+  background-clip: padding-box, padding-box, border-box !important;
+  background-size: 100% 100%, 100% 100%, 240% 100% !important;
+  background-color: transparent !important;
+  animation: progFlowShift 4.2s linear infinite !important;
+  box-shadow: none !important;
+}
+
 .peer-grid.peer-grid-uniform .peer-item.mutual-flowing::before {
-  z-index: 0 !important;
-  border-radius: 10px !important;
+  display: none !important;
+}
+
+/* v0.35.0 Item #3: Mobile Compact Mode 2 single-line ultra-concise privacy bullets (strictly 2 lines max!) */
+.relay-privacy-notes.mobile-compact-notes {
+  gap: 2px;
+  margin-top: 4px;
+}
+
+.relay-privacy-notes.mobile-compact-notes p {
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .peer-grid.peer-grid-uniform .peer-item input[type="checkbox"] {

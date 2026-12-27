@@ -255,6 +255,12 @@ fn spawn_publish(client: AsyncClient, topic: String, payload: Vec<u8>) {
     });
 }
 
+fn spawn_publish_qos1(client: AsyncClient, topic: String, payload: Vec<u8>) {
+    tauri::async_runtime::spawn(async move {
+        let _ = client.publish(topic, QoS::AtLeastOnce, false, payload).await;
+    });
+}
+
 /// Publish critical control/completion packets using the LIVE MQTT session with QoS 1 (AtLeastOnce)
 /// and optional redundant retries so `done: true` / terminal errors NEVER get dropped at 99.5%! (v0.34.0)
 fn spawn_publish_live_reliable(
@@ -2193,7 +2199,8 @@ impl CloudRoomState {
                                 )
                                 .ok();
                                 tauri::async_runtime::spawn(async move {
-                                    let _ = sub_client.subscribe(&sub_topic, QoS::AtMostOnce).await;
+                                    // Subscribe at QoS 1 (AtLeastOnce) so broker NEVER downgrades QoS 1 `done: true` / `ChunkStatus` ACKs to QoS 0! (v0.35.0)
+                                    let _ = sub_client.subscribe(&sub_topic, QoS::AtLeastOnce).await;
                                     if let Some(pkt) = presence_pkt {
                                         let _ = sub_client.publish(&sub_topic, QoS::AtMostOnce, false, pkt).await;
                                     }
@@ -3648,7 +3655,11 @@ impl CloudRoomState {
             };
             let sync_pkt = encrypt_envelope(&cipher_key, &sync_env)?;
             if let Some((c, t, _)) = self.current_session_tuple() {
-                spawn_publish(c, t, sync_pkt.clone());
+                if is_final_win {
+                    spawn_publish_qos1(c, t, sync_pkt.clone());
+                } else {
+                    spawn_publish(c, t, sync_pkt.clone());
+                }
             }
 
             // ALWAYS wait for explicit Receiver ACK — NEVER bypass!
@@ -3764,9 +3775,16 @@ impl CloudRoomState {
                                     );
                                 }
                                 if let Some((c, t, _)) = self.current_session_tuple() {
-                                    spawn_publish(c.clone(), t.clone(), start_pkt.clone());
-                                    tokio::time::sleep(Duration::from_millis(60)).await;
-                                    spawn_publish(c, t, sync_pkt.clone());
+                                    if is_final_win {
+                                        // Do NOT re-send ChunkStart on final window timeout if chunks were already sent
+                                        // — send ONLY QoS-1 WindowSync(is_final: true) so receiver heals from `completed_streams`
+                                        // OR reports exact missing chunks! (v0.35.0 99.5% stall fix)
+                                        spawn_publish_qos1(c, t, sync_pkt.clone());
+                                    } else {
+                                        spawn_publish(c.clone(), t.clone(), start_pkt.clone());
+                                        tokio::time::sleep(Duration::from_millis(60)).await;
+                                        spawn_publish(c, t, sync_pkt.clone());
+                                    }
                                 }
                             }
                         }
@@ -5564,6 +5582,43 @@ async fn try_finalize_assembly_if_complete(
     assemblies: &mut HashMap<String, IncomingAssembly>,
     send_nack_if_missing: bool,
 ) {
+    let my_id = state.p2p_state.profile.read().device_id.clone();
+
+    // CRITICAL (v0.35.0 99.5% stall fix): If this transfer_id ALREADY finished and saved to disk,
+    // immediately heal the dropped final ACK using LIVE MQTT session + QoS 1!
+    if let Some((done_bytes, _done_sha, done_notice, _)) =
+        state.completed_streams.read().get(transfer_id).cloned()
+    {
+        let sender_id = assemblies
+            .get(transfer_id)
+            .map(|a| a.sender_id.clone())
+            .unwrap_or_default();
+        if !sender_id.is_empty() {
+            let ack = RoomEnvelope::ChunkStatus {
+                transfer_id: transfer_id.to_string(),
+                target_sender_id: sender_id,
+                responder_id: my_id,
+                complete: true,
+                saved_ok: true,
+                missing_chunks: Vec::new(),
+                have_chunks: Vec::new(),
+                received_bytes: done_bytes,
+                error: None,
+                notice: done_notice,
+            };
+            if let Ok(pkt) = encrypt_envelope(cipher_key, &ack) {
+                spawn_publish_live_reliable(
+                    state.clone(),
+                    client.clone(),
+                    topic.to_string(),
+                    pkt,
+                    &[350],
+                );
+            }
+        }
+        return;
+    }
+
     let missing: Vec<u32> = match assemblies.get(transfer_id) {
         Some(asm) => (0..asm.total_chunks)
             .filter(|idx| !asm.received_chunks.contains_key(idx))
@@ -5571,7 +5626,6 @@ async fn try_finalize_assembly_if_complete(
         None => return,
     };
 
-    let my_id = state.p2p_state.profile.read().device_id.clone();
     if !missing.is_empty() {
         if send_nack_if_missing {
             if let Some(asm) = assemblies.get(transfer_id) {
@@ -5588,7 +5642,13 @@ async fn try_finalize_assembly_if_complete(
                     notice: None,
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &nack) {
-                    spawn_publish(client.clone(), topic.to_string(), pkt);
+                    spawn_publish_live_reliable(
+                        state.clone(),
+                        client.clone(),
+                        topic.to_string(),
+                        pkt,
+                        &[],
+                    );
                 }
             }
         }
@@ -5722,6 +5782,42 @@ async fn try_finalize_assembly_if_complete(
                     dest.display()
                 ),
             );
+            if !asm.is_auto_sync {
+                let _ = state.app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id: transfer_id.to_string(),
+                        file_name: asm.file_name.clone(),
+                        direction: "incoming".to_string(),
+                        transferred_bytes: 0,
+                        total_bytes: asm.total_bytes,
+                        percent: 0.0,
+                        speed_bps: 0,
+                        status: "error".to_string(),
+                    },
+                );
+            }
+            let err_ack = RoomEnvelope::ChunkStatus {
+                transfer_id: transfer_id.to_string(),
+                target_sender_id: asm.sender_id.clone(),
+                responder_id: my_id,
+                complete: false,
+                saved_ok: false,
+                missing_chunks: Vec::new(),
+                have_chunks: Vec::new(),
+                received_bytes: 0,
+                error: Some("接收端写入磁盘失败".to_string()),
+                notice: None,
+            };
+            if let Ok(pkt) = encrypt_envelope(cipher_key, &err_ack) {
+                spawn_publish_live_reliable(
+                    state.clone(),
+                    client.clone(),
+                    topic.to_string(),
+                    pkt,
+                    &[350],
+                );
+            }
             return;
         }
 
@@ -5767,6 +5863,19 @@ async fn try_finalize_assembly_if_complete(
 
     cleanup_resume_pieces_on_disk(state, transfer_id);
 
+    // Cache verified completion under this unique transfer_id (300s) so any late ChunkStart / WindowSync(is_final)
+    // NEVER recreates a 0-chunk assembly and ALWAYS heals immediately! (v0.35.0 99.5% stall fix)
+    let saved_len = full_data.len() as u64;
+    let saved_sha = if asm.expected_sha256.is_empty() {
+        sha256_hex(&full_data)
+    } else {
+        asm.expected_sha256.clone()
+    };
+    state.completed_streams.write().insert(
+        transfer_id.to_string(),
+        (saved_len, saved_sha, fallback_notice.clone(), Instant::now()),
+    );
+
     let ack = RoomEnvelope::ChunkStatus {
         transfer_id: transfer_id.to_string(),
         target_sender_id: asm.sender_id.clone(),
@@ -5775,12 +5884,18 @@ async fn try_finalize_assembly_if_complete(
         saved_ok: true,
         missing_chunks: Vec::new(),
         have_chunks: Vec::new(),
-        received_bytes: full_data.len() as u64,
+        received_bytes: saved_len,
         error: None,
         notice: fallback_notice,
     };
     if let Ok(pkt) = encrypt_envelope(cipher_key, &ack) {
-        spawn_publish(client.clone(), topic.to_string(), pkt);
+        spawn_publish_live_reliable(
+            state.clone(),
+            client.clone(),
+            topic.to_string(),
+            pkt,
+            &[350, 900, 1800],
+        );
     }
 
     if !asm.is_auto_sync {
@@ -5827,6 +5942,9 @@ async fn handle_binary_chunk(
     state.touch_peer_online(&sender_uuid);
     if state.cancelled_ids.read().contains(&transfer_uuid) {
         assemblies.remove(&transfer_uuid);
+        return;
+    }
+    if state.completed_streams.read().contains_key(&transfer_uuid) {
         return;
     }
 
@@ -5938,6 +6056,32 @@ async fn handle_legacy_chunk_envelope(
                 }
                 return;
             }
+            if let Some((done_bytes, _, done_notice, _)) =
+                state.completed_streams.read().get(&transfer_id).cloned()
+            {
+                let ack = RoomEnvelope::ChunkStatus {
+                    transfer_id,
+                    target_sender_id: sender_id,
+                    responder_id: my_id,
+                    complete: true,
+                    saved_ok: true,
+                    missing_chunks: Vec::new(),
+                    have_chunks: Vec::new(),
+                    received_bytes: done_bytes,
+                    error: None,
+                    notice: done_notice,
+                };
+                if let Ok(pkt) = encrypt_envelope(cipher_key, &ack) {
+                    spawn_publish_live_reliable(
+                        state.clone(),
+                        client.clone(),
+                        topic.to_string(),
+                        pkt,
+                        &[350],
+                    );
+                }
+                return;
+            }
             if !assemblies.contains_key(&transfer_id) {
                 assemblies.insert(
                     transfer_id.clone(),
@@ -5995,6 +6139,32 @@ async fn handle_legacy_chunk_envelope(
                     return;
                 }
             }
+            if let Some((done_bytes, _, done_notice, _)) =
+                state.completed_streams.read().get(&transfer_id).cloned()
+            {
+                let ack = RoomEnvelope::ChunkStatus {
+                    transfer_id,
+                    target_sender_id: sender_id,
+                    responder_id: my_id,
+                    complete: true,
+                    saved_ok: true,
+                    missing_chunks: Vec::new(),
+                    have_chunks: Vec::new(),
+                    received_bytes: done_bytes,
+                    error: None,
+                    notice: done_notice,
+                };
+                if let Ok(pkt) = encrypt_envelope(cipher_key, &ack) {
+                    spawn_publish_live_reliable(
+                        state.clone(),
+                        client.clone(),
+                        topic.to_string(),
+                        pkt,
+                        &[350],
+                    );
+                }
+                return;
+            }
             if is_final {
                 if let Some(asm) = assemblies.get_mut(&transfer_id) {
                     asm.end_signaled = true;
@@ -6030,7 +6200,13 @@ async fn handle_legacy_chunk_envelope(
                     notice: None,
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &resp) {
-                    spawn_publish(client.clone(), topic.to_string(), pkt);
+                    spawn_publish_live_reliable(
+                        state.clone(),
+                        client.clone(),
+                        topic.to_string(),
+                        pkt,
+                        &[],
+                    );
                 }
             }
         }
@@ -6047,6 +6223,32 @@ async fn handle_legacy_chunk_envelope(
                 if tid != &my_id {
                     return;
                 }
+            }
+            if let Some((done_bytes, _, done_notice, _)) =
+                state.completed_streams.read().get(&transfer_id).cloned()
+            {
+                let ack = RoomEnvelope::ChunkStatus {
+                    transfer_id,
+                    target_sender_id: sender_id,
+                    responder_id: my_id,
+                    complete: true,
+                    saved_ok: true,
+                    missing_chunks: Vec::new(),
+                    have_chunks: Vec::new(),
+                    received_bytes: done_bytes,
+                    error: None,
+                    notice: done_notice,
+                };
+                if let Ok(pkt) = encrypt_envelope(cipher_key, &ack) {
+                    spawn_publish_live_reliable(
+                        state.clone(),
+                        client.clone(),
+                        topic.to_string(),
+                        pkt,
+                        &[350],
+                    );
+                }
+                return;
             }
             if let Some(asm) = assemblies.get_mut(&transfer_id) {
                 asm.end_signaled = true;

@@ -35,7 +35,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.34.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.35.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>截图框选工具条新增「快捷图转文」按钮与图标</strong>：在框选截图浮动工具条上新增醒目青蓝「图转文」快捷按钮（<code>ScanText</code> 图标 + 文字标签），点击即调用系统原生离线 OCR 极速识别框选区域并直接复制文字到系统剪贴板（若无原生引擎或无识别结果则自动转入图转文字面板，按住 <code>Shift</code> 点击或点旁侧文档图标也可直接进入图转文字面板查看编辑）。
+                  </li>
+                  <li>
+                    <strong>彻底修复 Mac 版（MacMini 等）截屏授权后必现闪退报错的问题</strong>：定位到 <code>v0.34.0</code> 将截图窗口创建迁至后台线程时，macOS 的 AppKit <code>NSWindow</code> 窗口层级/动画设置（<code>setCollectionBehavior:</code> / <code>setAnimationBehavior:</code> / <code>setLevel:</code>）仍在后台线程调用，触发 macOS 严格主线程校验异常（<code>SIGABRT</code>）导致授权后立退；现已将全部 <code>NSWindow</code> 调用严格派发回 macOS 主线程执行。
+                  </li>
+                  <li>
+                    <strong>根治 <code>99.5%</code> +「传输卡顿」的最后两处隐蔽根因</strong>：① 将 MQTT 房间订阅升级为 <strong>QoS 1（<code>AtLeastOnce</code>）</strong>，彻底解决此前仅发布 QoS 1 但订阅为 QoS 0 被 Broker 强制降级丢弃最终完成信号的问题；② 彻底修复 <code>&lt;= 5MB</code> 回退通道与 <code>&lt;= 128KB</code> 通道中 <code>try_finalize_assembly_if_complete</code> 未写入 <code>completed_streams</code> 缓存、单次 QoS 0 发送完成回执以及超时重发 <code>ChunkStart</code> 将已落盘任务重置为 0 分片空任务从而死锁在 <code>99.5%</code> 卡顿的问题。
+                  </li>
+                  <li>
+                    <strong>手机版（iOS / Android）简洁模式深度精简 &amp; 设备框 4 边完整渲染</strong>：手机版简洁模式同步隐藏全部括号注释与冗余说明段，并将「仅限局域网直连」下方说明压缩为<strong>单行×2 条（最多 2 行）</strong>极简短句；同时将在线设备框的渐变流动边框由易在 macOS WKWebView 子像素裁切底边的 <code>mask-composite: xor + overflow: hidden</code> 重构为双层 <code>padding-box / border-box</code> 渐变边框，彻底消除设备框下边缘缺失。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.34.0</h4>
                 <ul>
                   <li>
                     <strong>彻底根治「文件传输总卡在 99.5%」的严重同步缺陷（6 项底层修复）</strong>：① 修复发送端 2.2s 反向局域网等待循环先判断 <code>lan_pull_active</code> 直接 <code>break</code> 导致快速传完的 <code>done: true</code> 被丢弃的致命竞态；② 新增局域网直连完成回执接口 <code>POST /api/v1/lan-pull-done/:id</code>（1ms TCP 直达发送端，彻底摆脱公网 MQTT 丢包影响），且反向拉取临时文件直写目标目录实现 0ms 原子改名；③ 跨网 <code>done: true</code> 完成信号移除冗余 <code>have_pieces</code> 全量数组（压缩至 ~280B），改用实时存活 MQTT 会话 + <strong>QoS 1（<code>AtLeastOnce</code>）</strong> 3 次冗余投递并将防丢缓存延长至 300s；④ 修复接收端收到已拥有分片的重发 Offer 时静默忽略、流下载超时误判 EOF 以及合并/落盘异常未上报错误的问题；⑤ 未通过 AES-GCM 与 SHA-256 校验前将进度限制在单分片末字节之前，避免假满值锁死 99.5%。
@@ -656,7 +674,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.34.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.35.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Quick OCR Button &amp; Icon on Screenshot Selection Toolbar</strong>: Added a prominent cyan-tinted <strong>Quick OCR</strong> (<code>ScanText</code>) button right on the region capture floating toolbar—clicking runs fast native offline OCR on the cropped region and copies text straight to the clipboard (automatically falling back to the full OCR panel if needed, plus a dedicated panel icon right next to it).
+                  </li>
+                  <li>
+                    <strong>Fixed macOS Crash After Granting Screen Recording Permission (MacMini / macOS)</strong>: Moved macOS AppKit <code>NSWindow</code> selector calls (<code>setCollectionBehavior:</code>, <code>setAnimationBehavior:</code>, <code>setLevel:</code>) strictly back onto the macOS Main Thread (<code>run_on_main_thread</code>), eliminating the background-thread AppKit <code>SIGABRT</code> crash triggered immediately once Screen Recording permission succeeded.
+                  </li>
+                  <li>
+                    <strong>Eliminated the Final Root Causes of 99.5% &quot;Transfer Stalled&quot;</strong>: (1) Upgraded MQTT topic subscription to <strong>QoS 1 (<code>AtLeastOnce</code>)</strong> so brokers no longer downgrade QoS 1 completion ACKs back to QoS 0; (2) Cached completed <code>ChunkStart</code> / <code>WindowSync</code> transfers in <code>completed_streams</code> (300s), sent final <code>ChunkStatus</code> via live MQTT QoS 1 with 3 retries, and stopped final-window retries from re-sending <code>ChunkStart</code> to overwrite completed assemblies with 0 chunks.
+                  </li>
+                  <li>
+                    <strong>Ultra-Concise Mobile Compact Settings &amp; Crisp 4-Edge Peer Card Borders</strong>: Enabled clean compact stripping across mobile Settings and shortened the LAN-Only note to <strong>2 single-line bullets (2 lines max on iPhone)</strong>; replaced WebKit <code>mask-composite: xor + overflow: hidden</code> on active peer cards with a dual-layer <code>padding-box / border-box</code> gradient border so the bottom edge never clips on any row or DPI.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.34.0</h4>
                 <ul>
                   <li>
                     <strong>Eliminated the Critical 99.5% Transfer Stall Bug (6 Root-Cause Fixes)</strong>: (1) Fixed sender&apos;s 2.2s Reverse LAN Pull wait loop breaking on <code>lan_pull_active</code> before checking <code>done: true</code> on fast LAN files; (2) Added direct LAN TCP completion callback <code>POST /api/v1/lan-pull-done/:id</code> (~1 ms, zero MQTT dependency) and wrote Reverse LAN Pull temp files directly in destination dir for instant 0 ms atomic rename; (3) Shrunk MQTT <code>done: true</code> payloads to ~280 bytes (empty <code>have_pieces</code>), switched to live MQTT session + <strong>QoS 1 (<code>AtLeastOnce</code>)</strong> with 3 retries and 300s heal cache; (4) Fixed receiver silently dropping re-offers for already-owned pieces, treating stream timeouts as EOF, and silently returning on merge/disk errors; (5) Held in-flight piece progress 1 byte below full until AES-GCM + SHA-256 verification succeeds.

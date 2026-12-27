@@ -107,7 +107,7 @@ export interface LogEntry {
 }
 
 export interface CaptureCompletedEvent {
-  action: "copy" | "whiteboard" | "ocr" | "p2p" | "preview";
+  action: "copy" | "whiteboard" | "ocr" | "ocr_quick" | "p2p" | "preview";
   image_base64: string;
   width: number;
   height: number;

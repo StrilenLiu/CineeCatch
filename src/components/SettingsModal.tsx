@@ -189,9 +189,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const t = getText(form.language);
-  // Mobile (iOS/Android) has no mouse hover tooltips, so always keep inline descriptive text visible on mobile!
-  const isCompact =
-    !platform.is_mobile && (form.ui_mode || "compact") === "compact";
+  const isCompact = (form.ui_mode || "compact") === "compact";
   const isZh = form.language === "zh";
   const compactText = (s: string) =>
     isCompact
@@ -533,7 +531,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.34.0)
+            (v0.35.0)
           </h3>
         </div>
 
@@ -655,27 +653,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <span className="ios-toggle-knob" />
                       </span>
                     </div>
-                    {!isCompact && (
-                      <div className="relay-privacy-notes">
-                        {platform.is_mobile &&
-                        (form.ui_mode || "compact") === "compact" ? (
+                    {/* Desktop Compact: hidden into hover tooltip; Mobile Compact: ultra-concise 2 single-line bullets (2 lines total!); Standard: full notes */}
+                    {(!isCompact || platform.is_mobile) && (
+                      <div
+                        className={`relay-privacy-notes ${
+                          platform.is_mobile && isCompact
+                            ? "mobile-compact-notes"
+                            : ""
+                        }`}
+                      >
+                        {platform.is_mobile && isCompact ? (
                           isZh ? (
                             <>
-                              <p>
-                                • 同局域网直传不限大小（仅受 FAT32 4GB 限制）。
-                              </p>
-                              <p>
-                                • 开启后禁用公网加密中转（跨公网上限 2GB），涉密场景推荐开启。
-                              </p>
+                              <p>• 局域网直传不限大小，免公网中转</p>
+                              <p>• 开启后禁公网中转，适合涉密文件</p>
                             </>
                           ) : (
                             <>
-                              <p>
-                                • Same-LAN direct transfer has no size cap (FAT32 4 GB limit only).
-                              </p>
-                              <p>
-                                • Enable to block encrypted public relays (2 GB cap) for confidential files.
-                              </p>
+                              <p>• Unlimited LAN direct transfer</p>
+                              <p>• Blocks public relay for privacy</p>
                             </>
                           )
                         ) : isZh ? (

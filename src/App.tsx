@@ -128,7 +128,7 @@ export const App: React.FC = () => {
   // Keep OS window title strictly "CineeCatch v0.24.0" & expose data-lang for CSS layout centering (Item #15)
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.34.0";
+      document.title = "CineeCatch v0.35.0";
       document.documentElement.dataset.lang = lang;
     }
   }, [isCaptureOverlay, lang]);
@@ -366,6 +366,11 @@ export const App: React.FC = () => {
       if (ev.action === "copy") {
         showToast(
           "已写入内存剪贴板 (Ctrl+V 粘贴) / Copied to clipboard",
+          "success"
+        );
+      } else if (ev.action === "ocr_quick") {
+        showToast(
+          "快捷图转文完成，文字已写入剪贴板 (Ctrl+V 粘贴) / Quick OCR text copied",
           "success"
         );
       } else if (ev.action === "whiteboard") {
