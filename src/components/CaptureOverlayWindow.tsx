@@ -223,50 +223,58 @@ export const CaptureOverlayWindow: React.FC = () => {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // Global mousemove fallback so hover auto-snap starts immediately without needing a click! (Item #8)
+  // Global pointermove + mousemove fallback so hover auto-snap starts immediately without needing a click! (v0.33.0 Item #10)
   useEffect(() => {
     if (!imgEl || !snapshot || crop || dragAction) return;
-    const onWinMouseMove = (e: MouseEvent) => {
+    const onMove = (e: MouseEvent | PointerEvent) => {
       const pt = { x: e.clientX, y: e.clientY };
       setCursorPos(pt);
       setHoverSnap(findBestSnapAt(pt.x, pt.y));
       setLoupePoint(pt);
     };
-    window.addEventListener("mousemove", onWinMouseMove);
-    return () => window.removeEventListener("mousemove", onWinMouseMove);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("mousemove", onMove);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("mousemove", onMove);
+    };
   }, [imgEl, snapshot, crop, dragAction]);
 
   // Reveal overlay window ONLY AFTER screenshot has painted 1:1 onto full-monitor canvas (ZERO flash & ZERO zoom!)
   useEffect(() => {
     if (!imgEl || !snapshot || revealedRef.current) return;
     revealedRef.current = true;
-    // Immediately highlight auto-snapped window under initial cursor position (Item #5: works without click/move!)
-    if (
-      typeof snapshot.cursor_x === "number" &&
-      typeof snapshot.cursor_y === "number" &&
-      window.innerWidth > 0 &&
-      window.innerHeight > 0
-    ) {
-      const sx = imgEl.naturalWidth / window.innerWidth;
-      const sy = imgEl.naturalHeight / window.innerHeight;
-      const mx = Math.max(0, Math.min(window.innerWidth - 1, snapshot.cursor_x / sx));
-      const my = Math.max(0, Math.min(window.innerHeight - 1, snapshot.cursor_y / sy));
-      setCursorPos({ x: mx, y: my });
-      setHoverSnap(findBestSnapAt(mx, my));
-      setLoupePoint({ x: mx, y: my });
-    }
+    const applyInitialCursorSnap = () => {
+      if (
+        typeof snapshot.cursor_x === "number" &&
+        typeof snapshot.cursor_y === "number" &&
+        window.innerWidth > 0 &&
+        window.innerHeight > 0
+      ) {
+        const sx = imgEl.naturalWidth / window.innerWidth;
+        const sy = imgEl.naturalHeight / window.innerHeight;
+        const mx = Math.max(0, Math.min(window.innerWidth - 1, snapshot.cursor_x / sx));
+        const my = Math.max(0, Math.min(window.innerHeight - 1, snapshot.cursor_y / sy));
+        setCursorPos({ x: mx, y: my });
+        setHoverSnap(findBestSnapAt(mx, my));
+        setLoupePoint({ x: mx, y: my });
+      }
+    };
+    applyInitialCursorSnap();
     const expectedW = Math.round(snapshot.width / (window.devicePixelRatio || snapshot.scale_factor || 1));
     let tries = 0;
     const waitAndReveal = () => {
       tries += 1;
       if (Math.abs(window.innerWidth - expectedW) <= 4 || tries >= 12) {
         setViewportTick((t) => t + 1);
+        applyInitialCursorSnap();
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
             overlayReadyShow()
               .then(() => {
                 window.focus();
                 canvasRef.current?.focus();
+                applyInitialCursorSnap();
               })
               .catch(() => {});
           });
@@ -279,7 +287,17 @@ export const CaptureOverlayWindow: React.FC = () => {
   }, [imgEl, snapshot]);
 
   useEffect(() => {
+    // Suppress Alt key activation so releasing Alt after Alt+S NEVER puts Win11 WebView2 into menu-focus mode! (v0.33.0 Item #10)
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === "Alt") {
+        e.preventDefault();
+      }
+    };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Alt") {
+        e.preventDefault();
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         if (crop) {
@@ -327,7 +345,11 @@ export const CaptureOverlayWindow: React.FC = () => {
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
   });
 
   // Smart-snap hit test against Win32 / OS window & element rectangles
@@ -968,9 +990,11 @@ export const CaptureOverlayWindow: React.FC = () => {
       )}
       <canvas
         ref={canvasRef}
+        tabIndex={0}
         className="overlay-canvas"
         style={{
           cursor: cursorForHandle(hoverHandle, !!activeTool),
+          outline: "none",
         }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}

@@ -183,7 +183,7 @@ export const I18N = {
       themeDark: "深色模式",
       themeLight: "浅色模式 (Light)",
       themeSystem: "跟随系统 (默认)",
-      closeBehaviorLabel: "点击右上角关闭按钮 [×] 时",
+      closeBehaviorLabel: "关闭程序时",
       minToTrayTitle: "最小化到系统托盘（默认）",
       minToTrayDesc: "隐藏窗口到托盘，保持快捷键截图与后台隔空接收",
       quitAppTitle: "直接关闭退出程序",
@@ -417,7 +417,7 @@ export const I18N = {
       themeDark: "Dark",
       themeLight: "Light",
       themeSystem: "Follow System (Default)",
-      closeBehaviorLabel: "When clicking window close button [×]",
+      closeBehaviorLabel: "When closing the app",
       minToTrayTitle: "Minimize to System Tray (Default)",
       minToTrayDesc:
         "Keep running in tray for global capture shortcuts & background sync",

@@ -253,9 +253,9 @@ jobs:
           echo "Failed to attach $FILE to $TAG after retries"
           exit 1
 
-  # 2. Mobile Build: Android (.apk) — only on full_suite dispatch
+  # 2. Mobile Build: Android (.apk) — runs alongside Stage 1 on ubuntu-24.04 (zero contention with Win/macOS/ARM64!)
   build-android:
-    if: github.event_name == 'workflow_dispatch' && inputs.full_suite == true
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -387,4 +387,101 @@ jobs:
           echo "Failed to attach $FILE to $TAG after retries"
           exit 1
 
-  # (iOS .ipa is now built on the same macos-15 runner inside build-desktop to avoid 2nd macOS runner queue timeouts!)
+  # 3. Full-Suite Remaining Packages — runs AUTOMATICALLY AFTER the 4 Priority Artifacts + Android APK complete!
+  build-full-extras:
+    needs: [build-desktop, build-android]
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.full_suite == true))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: "--bundles nsis"
+            rust_targets: ""
+          - platform: macos-15
+            args: "--target x86_64-apple-darwin --bundles dmg"
+            rust_targets: "x86_64-apple-darwin"
+          - platform: ubuntu-24.04
+            args: "--bundles deb,rpm,appimage"
+            rust_targets: ""
+          - platform: ubuntu-24.04-arm
+            args: "--bundles rpm,appimage"
+            rust_targets: ""
+
+    runs-on: ${{ matrix.platform }}
+
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "10.15"
+      CMAKE_OSX_DEPLOYMENT_TARGET: "10.15"
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure macOS 10.15 Catalina C/C++ deployment flags for legacy Intel Macs
+        if: startsWith(matrix.platform, 'macos-')
+        run: |
+          echo "CFLAGS=-mmacosx-version-min=10.15" >> $GITHUB_ENV
+          echo "CXXFLAGS=-mmacosx-version-min=10.15" >> $GITHUB_ENV
+
+      - name: Install Linux system dependencies (Tauri + xcap + arboard)
+        if: matrix.platform == 'ubuntu-24.04' || matrix.platform == 'ubuntu-24.04-arm'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libxdo-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libdbus-1-dev \
+            rpm
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - name: Rust Cargo Cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          prefix-key: "v2-ios-macos15"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Full-Suite Extra Desktop Packages
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MACOSX_DEPLOYMENT_TARGET: "10.15"
+          CMAKE_OSX_DEPLOYMENT_TARGET: "10.15"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        with:
+          tagName: v__VERSION__
+          releaseName: "CineeCatch 妙捕 v__VERSION__"
+          releaseBody: "Cross-platform Screen Capture, Whiteboard, Hybrid OCR & Real-Time Multi-Format Shared Clipboard with Sliding-Window ARQ File Transfer."
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}
+
+  # (iOS .ipa is built on the same macos-15 runner inside build-desktop to avoid 2nd macOS runner queue timeouts!)

@@ -18,35 +18,90 @@ pub struct PendingShortcutAction(pub RwLock<Option<String>>);
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub struct TrayIconAvailable(pub std::sync::atomic::AtomicBool);
 
-/// On Linux (including Raspberry Pi OS Wayfire/labwc/LXDE & Debian), verify whether a live
-/// StatusNotifierWatcher / Ayatana AppIndicator tray daemon actually owns a DBus name.
-/// If no tray daemon is running, closing the window falls back to taskbar `minimize()` so the
-/// app icon ALWAYS remains accessible on the panel instead of disappearing invisibly!
+/// On Linux (including Raspberry Pi OS Wayland labwc/wayfire + wf-panel-pi & Debian),
+/// verify BOTH that a StatusNotifierWatcher exists AND that `IsStatusNotifierHostRegistered` is true
+/// with at least one registered tray item. Only hide the window to tray when a live panel host is
+/// genuinely displaying the tray icon; otherwise minimize to taskbar so CineeCatch never vanishes!
 #[cfg(target_os = "linux")]
 fn linux_status_notifier_active() -> bool {
-    for bus_name in [
-        "org.kde.StatusNotifierWatcher",
-        "org.freedesktop.StatusNotifierWatcher",
-        "org.ayatana.StatusNotifierWatcher",
+    for (bus_name, obj_path, iface) in [
+        (
+            "org.kde.StatusNotifierWatcher",
+            "/StatusNotifierWatcher",
+            "org.kde.StatusNotifierWatcher",
+        ),
+        (
+            "org.freedesktop.StatusNotifierWatcher",
+            "/StatusNotifierWatcher",
+            "org.freedesktop.StatusNotifierWatcher",
+        ),
+        (
+            "org.ayatana.StatusNotifierWatcher",
+            "/org/ayatana/StatusNotifierWatcher",
+            "org.ayatana.StatusNotifierWatcher",
+        ),
     ] {
-        if let Ok(out) = std::process::Command::new("dbus-send")
+        let host_ok = std::process::Command::new("dbus-send")
             .args([
                 "--session",
-                "--dest=org.freedesktop.DBus",
+                &format!("--dest={}", bus_name),
                 "--type=method_call",
                 "--print-reply",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus.NameHasOwner",
-                &format!("string:{}", bus_name),
+                obj_path,
+                "org.freedesktop.DBus.Properties.Get",
+                &format!("string:{}", iface),
+                "string:IsStatusNotifierHostRegistered",
             ])
             .output()
-        {
-            if String::from_utf8_lossy(&out.stdout).contains("boolean true") {
+            .map(|out| String::from_utf8_lossy(&out.stdout).contains("boolean true"))
+            .unwrap_or(false);
+
+        if host_ok {
+            let items_out = std::process::Command::new("dbus-send")
+                .args([
+                    "--session",
+                    &format!("--dest={}", bus_name),
+                    "--type=method_call",
+                    "--print-reply",
+                    obj_path,
+                    "org.freedesktop.DBus.Properties.Get",
+                    &format!("string:{}", iface),
+                    "string:RegisteredStatusNotifierItems",
+                ])
+                .output()
+                .ok();
+            if let Some(out) = items_out {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                // Confirm at least one registered item string exists inside the returned array
+                if txt.contains("string \"") {
+                    return true;
+                }
+            } else {
                 return true;
             }
         }
     }
     false
+}
+
+/// Ensure hicolor PNG app icons exist in ~/.local/share/icons so Wayland compositors (labwc / wayfire / GNOME / KDE)
+/// always resolve CineeCatch's icon for both the panel tray and taskbar!
+#[cfg(target_os = "linux")]
+fn ensure_linux_user_icons() {
+    if let Some(data_dir) = dirs::data_local_dir() {
+        let icon32_dir = data_dir.join("icons/hicolor/32x32/apps");
+        let icon128_dir = data_dir.join("icons/hicolor/128x128/apps");
+        let _ = std::fs::create_dir_all(&icon32_dir);
+        let _ = std::fs::create_dir_all(&icon128_dir);
+        let p32 = icon32_dir.join("cineecatch.png");
+        let p128 = icon128_dir.join("cineecatch.png");
+        if !p32.exists() {
+            let _ = std::fs::write(&p32, include_bytes!("../icons/32x32.png"));
+        }
+        if !p128.exists() {
+            let _ = std::fs::write(&p128, include_bytes!("../icons/128x128.png"));
+        }
+    }
 }
 
 pub mod intake {
@@ -377,7 +432,18 @@ pub fn run() {
                         }
                     }
                     if initial_cfg.start_minimized {
-                        let _ = main_win.hide();
+                        #[cfg(target_os = "linux")]
+                        {
+                            if tray_ok && linux_status_notifier_active() {
+                                let _ = main_win.hide();
+                            } else {
+                                let _ = main_win.minimize();
+                            }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = main_win.hide();
+                        }
                     }
                 }
 
@@ -588,18 +654,11 @@ pub fn register_desktop_capture_shortcut(
                     .try_state::<Arc<SettingsState>>()
                     .map(|s| s.get().hide_main_on_capture)
                     .unwrap_or(true);
-                let main_visible = handle
-                    .get_webview_window("main")
-                    .and_then(|w| w.is_visible().ok())
-                    .unwrap_or(false);
-                if !hide && main_visible {
-                    // Route through the exact same frontend invoke path as clicking the "Region Shot" button!
-                    let _ = handle.emit("shortcut://region-capture", true);
-                } else {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = capture::trigger_region_capture_flow(handle, cs, None, hide).await;
-                    });
-                }
+                // Always invoke trigger_region_capture_flow directly from Rust (same deterministic path whether
+                // hide_main_on_capture is ON or OFF; avoids WebView2 occlusion throttling & Win11 focus quirks!)
+                tauri::async_runtime::spawn(async move {
+                    let _ = capture::trigger_region_capture_flow(handle, cs, None, hide).await;
+                });
             }
         })
         .map_err(|e| format!("注册快捷键失败: {}", e))
@@ -678,12 +737,20 @@ fn setup_desktop_features(
     let menu = build_localized_tray_menu(app.handle(), lang)?;
 
     let tray_cap_state = cap_state.clone();
+    #[cfg(target_os = "linux")]
+    ensure_linux_user_icons();
+    #[cfg(target_os = "linux")]
+    let tray_icon_img = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
+        .ok()
+        .or_else(|| app.default_window_icon().cloned());
+    #[cfg(not(target_os = "linux"))]
     let tray_icon_img = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))
         .ok()
         .or_else(|| app.default_window_icon().cloned());
 
     let mut tray_ok = false;
     if let Some(icon_img) = tray_icon_img {
+        #[allow(unused_mut)]
         let mut builder = TrayIconBuilder::with_id("main-tray")
             .icon(icon_img)
             .tooltip(&format!("CineeCatch v{}", env!("CARGO_PKG_VERSION")))

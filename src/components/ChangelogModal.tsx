@@ -35,7 +35,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.32.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.33.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>树莓派 / Debian / Raspbian Wayland 托盘图标深度适配</strong>：在 Linux Wayland + XWayland（如 Raspberry Pi OS <code>labwc</code> / <code>wayfire</code> + <code>wf-panel-pi</code>）下自动优先使用兼容 <code>libayatana-appindicator3</code> 的后端，补齐 <code>.deb</code> 安装包的 <code>libdbusmenu-gtk3-4</code> 依赖，安装 32×32 / 128×128 标准应用图标至用户 <code>hicolor</code> 主题目录，并严格校验 DBus <code>IsStatusNotifierHostRegistered</code> 与注册条目，确保关闭窗口最小化到托盘后稳定显示清晰图标（极简无托盘桌面自动最小化到任务栏，绝不丢失）。
+                  </li>
+                  <li>
+                    <strong>彻底修复 Win11「截图时隐藏窗口关闭」下按 <code>Alt + S</code> 需先点鼠标才开始吸附画框的问题</strong>：移除快捷键经前端转跳的冗余路径，改为统一从 Rust 主线程直达创建激活；修复 <code>capture-overlay</code> 初始 <code>focused(false)</code> 触发 <code>SW_SHOWNOACTIVATE</code> 导致主窗滞留激活以及 Win32 <code>SetFocus(outer_hwnd)</code> 抢走 WebView2 内部渲染焦点的问题，并增加 <code>WM_CANCELMODE</code> 清除残留 <code>Alt</code> 菜单态、显式 <code>SW_SHOWNORMAL + SetForegroundWindow + SwitchToThisWindow</code> 置顶激活与 <code>pointermove</code> 监听——现在关闭隐藏窗口按 <code>Alt + S</code> 立刻开始智能吸附与画框截图，零额外点击！
+                  </li>
+                  <li>
+                    <strong>桌面端「软件设置」简洁模式极致减负 &amp; 移动端保留可读文字提示</strong>：桌面简洁模式下，将跨网口令说明、运行日志说明、最小化托盘/直接退出说明以及全部括号注释（如<code>（默认）</code>、<code>（主屏）</code>、<code>（极速）</code>、<code>（开启后…）</code>、<code>（保留点阵/方格）</code>、<code>（默认开启）</code>、<code>（默认子目录：CineeCatch）</code> 等）统一收纳至鼠标悬停气球提示；其中<code>（禁用公网中转）</code>与<code>（语言与主题实时预览）</code>精准置于对应悬停提示第一行；同时<strong>移动端（iOS / Android）自动保留完整内联提示文字</strong>，兼顾无悬停场景的可读性。
+                  </li>
+                  <li>
+                    <strong>设置窗交互与中文化细节全面打磨</strong>：关闭「点击设置窗外部任意区域直接退出」行为，改为仅可通过底部「保存并生效」或「取消」按钮关闭，防止误触丢失修改；为「切换口令」按钮新增双向切换图标；将「点击右上角关闭按钮 [×] 时」精简为「关闭程序时」；中文模式下「图转文字识别引擎」移除显眼 <code>(OCR)</code> 后缀并移入悬停提示，EMQX 节点默认标注由 <code>Default</code> 统一汉化为「默认」。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.32.0</h4>
                 <ul>
                   <li>
                     <strong>多任务排队列表自由拖动排序、拖到最顶部抢占优先传输 &amp; 完整右键调度菜单</strong>：排队任务支持鼠标/触控直接拖动至队列任意位置实时重排，将任意排队任务<strong>直接拖到最顶部正在传输的进度条上</strong>，立即优先开始新任务，原最顶部任务自动暂停并移至队列第 1 位（标注「已暂停」，新任务完成后自动续传）；同时为每个排队卡片新增完整右键/长按菜单（立即优先传输、提到最前、提前一位、推后一位、推到最后、取消此任务、清空全部队列）。
@@ -623,7 +641,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.32.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.33.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Debian / Raspberry Pi OS Wayland System Tray Fix</strong>: Automatically selects an XWayland-compatible GTK backend when both Wayland and XWayland are available (Raspberry Pi OS <code>labwc</code> / <code>wayfire</code> + <code>wf-panel-pi</code>), adds <code>libdbusmenu-gtk3-4</code> to <code>.deb</code> dependencies, installs 32×32 / 128×128 hicolor icons, and verifies live DBus <code>IsStatusNotifierHostRegistered</code> status so minimizing to tray always keeps a crisp, visible tray icon (or cleanly minimizes to taskbar when no tray host exists).
+                  </li>
+                  <li>
+                    <strong>Fixed Win11 <code>Alt + S</code> Requiring an Extra Click When "Hide Window on Capture" is OFF</strong>: Unified shortcut handling directly in Rust, switched overlay creation to <code>focused(true)</code> (preventing <code>SW_SHOWNOACTIVATE</code> behind the visible main window), replaced outer-HWND <code>SetFocus</code> with <code>WM_CANCELMODE</code> + <code>SW_SHOWNORMAL</code> + <code>SetForegroundWindow</code> + <code>SwitchToThisWindow</code> + WebView2 <code>overlay.set_focus()</code>, and added global <code>pointermove</code> + Alt-key suppression—pressing <code>Alt + S</code> now immediately starts hover auto-snap and crop drawing with zero click required.
+                  </li>
+                  <li>
+                    <strong>Desktop Compact Mode Settings Streamlining (Mobile Keeps Full Inline Hints)</strong>: In Desktop Compact Mode, hides explanatory paragraphs (Cross-Network Room, Logs, Tray/Quit descriptions) and all parenthetical notes (<code>(Default)</code>, <code>(Primary)</code>, <code>(Fast)</code>, etc.) into rich hover tooltips, placing <em>Disable Public Relay</em> and <em>Live Preview</em> on the first line of their respective tooltips; <strong>mobile (iOS / Android) automatically retains full inline descriptive text</strong> since touchscreens have no hover tooltips.
+                  </li>
+                  <li>
+                    <strong>Settings UX &amp; Localization Polish</strong>: Disabled accidental dismissal by clicking outside the Settings modal (close exclusively via Save or Cancel); added a leading switch icon on the Switch Passphrase button; simplified close-action label to &quot;When closing the app&quot; / &quot;关闭程序时&quot;; moved <code>OCR</code> into the heading hover tooltip in Chinese mode; localized EMQX <code>Default</code> to <code>默认</code> in Chinese mode.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.32.0</h4>
                 <ul>
                   <li>
                     <strong>Drag-to-Reorder Transfer Queue, Drag-to-Top Preemption &amp; Queue Context Menu</strong>: Drag any queued transfer to any slot freely, or drop it onto the top active transfer banner to start it immediately while the previous top task pauses and moves to Queue #1 (resuming automatically afterward); right-click or long-press any queued card for Start Now (Preempt), Move to Front, Move Up, Move Down, Move to Back, Cancel Task, or Clear Queue.

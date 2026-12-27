@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
+  ArrowLeftRight,
   Bot,
   CheckCircle2,
   ClipboardPaste,
@@ -188,6 +189,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const t = getText(form.language);
+  // Mobile (iOS/Android) has no mouse hover tooltips, so always keep inline descriptive text visible on mobile!
+  const isCompact =
+    !platform.is_mobile && (form.ui_mode || "compact") === "compact";
+  const isZh = form.language === "zh";
+  const compactText = (s: string) =>
+    isCompact
+      ? s
+          .replace(/\s*[（(][^）)]*[）)]\s*/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+      : s;
 
   const loadNetworkState = async () => {
     try {
@@ -513,7 +525,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   return (
-    <div className="modal-backdrop" onClick={handleCancelAndRevert}>
+    <div className="modal-backdrop">
       <div
         className="glass-card settings-modal-card"
         onClick={(e) => e.stopPropagation()}
@@ -521,14 +533,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.32.0)
+            (v0.33.0)
           </h3>
-          <button
-            className="btn btn-sm btn-ghost"
-            onClick={handleCancelAndRevert}
-          >
-            <X size={17} />
-          </button>
         </div>
 
         <div className="settings-modal-body">
@@ -539,8 +545,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </h4>
 
             {/* 1A: Cross-Network Encrypted Passphrase Room */}
-            <div className="settings-connect-card">
-              <div className="cloud-title-row" style={{ marginBottom: 4 }}>
+            <div className="settings-connect-card" title={t.sync.roomDesc}>
+              <div
+                className="cloud-title-row"
+                style={{ marginBottom: isCompact ? 8 : 4 }}
+                title={t.sync.roomDesc}
+              >
                 <strong style={{ fontSize: 13 }}>{t.sync.roomTitle}</strong>
                 {cloudStatus.connected ? (
                   <span className="status-pill online">
@@ -556,16 +566,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <span className="status-pill">{t.sync.disconnectedBadge}</span>
                 )}
               </div>
-              <p className="field-hint-mini" style={{ marginBottom: 8 }}>
-                {t.sync.roomDesc}
-              </p>
+              {!isCompact && (
+                <p className="field-hint-mini" style={{ marginBottom: 8 }}>
+                  {t.sync.roomDesc}
+                </p>
+              )}
 
               <div className="settings-inline-row">
                 <div className="passphrase-input-wrap" style={{ flex: 1 }}>
                   <KeyRound size={14} className="key-icon" />
                   <input
                     type={showPassphrase ? "text" : "password"}
-                    placeholder={t.sync.roomPlaceholder}
+                    placeholder={compactText(t.sync.roomPlaceholder)}
+                    title={t.sync.roomPlaceholder}
                     value={roomInput}
                     onChange={(e) => setRoomInput(e.target.value)}
                     onKeyDown={(e) =>
@@ -577,10 +590,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="passphrase-eye-btn"
                     title={
                       showPassphrase
-                        ? form.language === "zh"
+                        ? isZh
                           ? "隐藏口令"
                           : "Hide passphrase"
-                        : form.language === "zh"
+                        : isZh
                         ? "显示口令"
                         : "Show passphrase"
                     }
@@ -596,7 +609,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       disabled={joiningRoom}
                       onClick={handleJoinCloudRoom}
                     >
-                      {t.sync.switchBtn}
+                      <ArrowLeftRight size={13} /> {t.sync.switchBtn}
                     </button>
                     <button
                       className="btn btn-sm btn-outline"
@@ -616,19 +629,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </div>
 
-              {/* v0.32.0 Item #6: LAN-Only Privacy Switch — full inline notes in Standard Mode ONLY; hidden into hover tooltip in Compact Mode! */}
+              {/* v0.33.0 Item #4: LAN-Only Privacy Switch — Compact Mode hides (禁用公网中转) and puts it as FIRST LINE of hover tooltip! */}
               {(() => {
-                const lanOnlyTooltip =
-                  form.language === "zh"
-                    ? "同局域网直传（不限大小）：同网段优先自动直连，文件内容不经过任何公网中转站且不设大小上限（仅检测 FAT32 及以下分区 4GB 上限）。\n跨公网中转说明（关闭此开关时启用）：跨公网 >128KB 文件会在本地用 PBKDF2-HMAC-SHA256 + 每文件独立随机密钥 + AES-256-GCM 端到端加密分片后经免费临时节点（temp.sh / tmpfiles.org / litterbox，上限 2GB、过期自动销毁）中转，第三方仅见乱码密文与传输元数据，看不到文件名和内容。涉密或企业内网文件建议开启此开关彻底禁止公网中转。"
-                    : "Unlimited LAN Direct: Same-LAN transfers stream directly with zero public relay traffic and no file-size cap (only guarding against the 4 GB FAT32 partition limit).\nPublic Relay Transparency (when OFF): Cross-network transfers >128 KB are encrypted locally with PBKDF2-HMAC-SHA256 + per-file random key + AES-256-GCM into temporary auto-expiring public relays (temp.sh / tmpfiles.org / litterbox, up to 2 GB). Relays see only opaque ciphertext and transport metadata—never filenames or content. Enable LAN-Only Mode above to strictly block all public relay uploads for confidential/intranet files.";
+                const lanOnlyFullLabel = isZh
+                  ? "仅限局域网直连（禁用公网中转）"
+                  : "LAN-Only Direct Mode (Disable Public Relay)";
+                const lanOnlyTooltip = isZh
+                  ? "禁用公网中转\n同局域网直传（不限大小）：同网段优先自动直连，文件内容不经过任何公网中转站且不设大小上限（仅检测 FAT32 及以下分区 4GB 上限）。\n跨公网中转说明（关闭此开关时启用）：跨公网 >128KB 文件会在本地用 PBKDF2-HMAC-SHA256 + 每文件独立随机密钥 + AES-256-GCM 端到端加密分片后经免费临时节点（temp.sh / tmpfiles.org / litterbox，上限 2GB、过期自动销毁）中转，第三方仅见乱码密文与传输元数据，看不到文件名和内容。涉密或企业内网文件建议开启此开关彻底禁止公网中转。"
+                  : "Disable Public Relay\nUnlimited LAN Direct: Same-LAN transfers stream directly with zero public relay traffic and no file-size cap (only guarding against the 4 GB FAT32 partition limit).\nPublic Relay Transparency (when OFF): Cross-network transfers >128 KB are encrypted locally with PBKDF2-HMAC-SHA256 + per-file random key + AES-256-GCM into temporary auto-expiring public relays (temp.sh / tmpfiles.org / litterbox, up to 2 GB). Relays see only opaque ciphertext and transport metadata—never filenames or content. Enable LAN-Only Mode above to strictly block all public relay uploads for confidential/intranet files.";
                 return (
                   <div className="relay-privacy-callout" title={lanOnlyTooltip}>
                     <div className="relay-privacy-toggle-row">
                       <span style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {form.language === "zh"
-                          ? "仅限局域网直连（禁用公网中转）"
-                          : "LAN-Only Direct Mode (Disable Public Relay)"}
+                        {compactText(lanOnlyFullLabel)}
                       </span>
                       <span
                         className={`ios-toggle ${form.lan_only_mode ? "on" : ""}`}
@@ -642,9 +655,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <span className="ios-toggle-knob" />
                       </span>
                     </div>
-                    {(form.ui_mode || "compact") === "standard" && (
+                    {!isCompact && (
                       <div className="relay-privacy-notes">
-                        {form.language === "zh" ? (
+                        {isZh ? (
                           <>
                             <p>
                               <strong>• 同局域网直传（不限大小）</strong>：同一局域网下优先自动直连（正向推送 / 反向拉取），文件内容<strong>不经过任何公网中转站</strong>且不设单文件大小上限（仅当目标目录所在分区为 FAT32 及以下时检测并提示 4GB 上限）。
@@ -715,7 +728,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <input
                   type="text"
                   style={{ flex: 1 }}
-                  placeholder={t.sync.manualPlaceholder}
+                  placeholder={compactText(t.sync.manualPlaceholder)}
+                  title={t.sync.manualPlaceholder}
                   value={manualAddr}
                   onChange={(e) => setManualAddr(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && handleAddManualPeer()}
@@ -732,66 +746,80 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {/* Section 2: Live Language & Theme + Window Behavior */}
           <div className="settings-section">
-            <h4>
-              <Palette size={15} /> {t.settings.generalSection}
+            <h4
+              title={
+                isZh
+                  ? "语言与主题实时预览\n配置界面语言、主题风格、界面模式、关闭行为及开机启动偏好"
+                  : "Live Preview\nConfigure interface language, theme, interface mode, close behavior, and startup options"
+              }
+            >
+              <Palette size={15} /> {compactText(t.settings.generalSection)}
             </h4>
 
             <div className="form-row-2col">
-              <label>
+              <label
+                title={`${t.settings.langZhOption} / ${t.settings.langEnOption}`}
+              >
                 <span>{t.settings.languageLabel}</span>
                 <select
                   className="settings-select"
+                  title={`${t.settings.langZhOption} / ${t.settings.langEnOption}`}
                   value={form.language}
                   onChange={(e) =>
                     handleLanguageChange(e.target.value as LangCode)
                   }
                 >
-                  <option value="zh">{t.settings.langZhOption}</option>
-                  <option value="en">{t.settings.langEnOption}</option>
+                  <option value="zh">{compactText(t.settings.langZhOption)}</option>
+                  <option value="en">{compactText(t.settings.langEnOption)}</option>
                 </select>
               </label>
 
-              <label>
+              <label
+                title={`${t.settings.themeDark} / ${t.settings.themeLight} / ${t.settings.themeSystem}`}
+              >
                 <span>{t.settings.themeLabel}</span>
                 <select
                   className="settings-select"
+                  title={`${t.settings.themeDark} / ${t.settings.themeLight} / ${t.settings.themeSystem}`}
                   value={form.theme}
                   onChange={(e) =>
                     handleThemeChange(e.target.value as ThemeMode)
                   }
                 >
-                  <option value="dark">{t.settings.themeDark}</option>
-                  <option value="light">{t.settings.themeLight}</option>
-                  <option value="system">{t.settings.themeSystem}</option>
+                  <option value="dark">{compactText(t.settings.themeDark)}</option>
+                  <option value="light">{compactText(t.settings.themeLight)}</option>
+                  <option value="system">{compactText(t.settings.themeSystem)}</option>
                 </select>
               </label>
 
-              <label>
-                <span>
-                  {form.language === "zh" ? "界面风格模式" : "Interface Mode"}
-                </span>
-                <select
-                  className="settings-select"
-                  value={form.ui_mode || "compact"}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      ui_mode: e.target.value as "standard" | "compact",
-                    })
-                  }
-                >
-                  <option value="compact">
-                    {form.language === "zh"
-                      ? "简洁模式 (默认)"
-                      : "Compact Mode (Default)"}
-                  </option>
-                  <option value="standard">
-                    {form.language === "zh"
-                      ? "标准模式 (详细提示)"
-                      : "Standard Mode (Detailed Hints)"}
-                  </option>
-                </select>
-              </label>
+              {(() => {
+                const uiCompactFull = isZh
+                  ? "简洁模式 (默认)"
+                  : "Compact Mode (Default)";
+                const uiStandardFull = isZh
+                  ? "标准模式 (详细提示)"
+                  : "Standard Mode (Detailed Hints)";
+                const uiModeTip = `${uiCompactFull} / ${uiStandardFull}`;
+                return (
+                  <label title={uiModeTip}>
+                    <span>{isZh ? "界面风格模式" : "Interface Mode"}</span>
+                    <select
+                      className="settings-select"
+                      title={uiModeTip}
+                      value={form.ui_mode || "compact"}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          ui_mode: e.target.value as "standard" | "compact",
+                        })
+                      }
+                    >
+                      <option value="compact">{compactText(uiCompactFull)}</option>
+                      <option value="standard">{compactText(uiStandardFull)}</option>
+                    </select>
+                  </label>
+                );
+              })()}
             </div>
 
             {!platform.is_mobile && (
@@ -804,6 +832,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className={`choice-card ${
                       form.close_action === "minimize_to_tray" ? "active" : ""
                     }`}
+                    title={`${t.settings.minToTrayTitle}\n${t.settings.minToTrayDesc}`}
                     onClick={() =>
                       setForm({ ...form, close_action: "minimize_to_tray" })
                     }
@@ -817,8 +846,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       }
                     />
                     <div>
-                      <strong>{t.settings.minToTrayTitle}</strong>
-                      <span>{t.settings.minToTrayDesc}</span>
+                      <strong>{compactText(t.settings.minToTrayTitle)}</strong>
+                      {!isCompact && <span>{t.settings.minToTrayDesc}</span>}
                     </div>
                   </label>
 
@@ -826,6 +855,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className={`choice-card ${
                       form.close_action === "quit" ? "active" : ""
                     }`}
+                    title={`${t.settings.quitAppTitle}\n${t.settings.quitAppDesc}`}
                     onClick={() => setForm({ ...form, close_action: "quit" })}
                   >
                     <input
@@ -840,15 +870,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           size={13}
                           style={{ display: "inline", marginRight: 4 }}
                         />
-                        {t.settings.quitAppTitle}
+                        {compactText(t.settings.quitAppTitle)}
                       </strong>
-                      <span>{t.settings.quitAppDesc}</span>
+                      {!isCompact && <span>{t.settings.quitAppDesc}</span>}
                     </div>
                   </label>
                 </div>
 
                 <div
                   className="toggle-switch-row"
+                  title={t.settings.autoStart}
                   style={{
                     marginTop: 10,
                     display: "flex",
@@ -861,7 +892,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     border: "1px solid var(--border-subtle)",
                   }}
                 >
-                  <span style={{ fontSize: 12.5 }}>{t.settings.autoStart}</span>
+                  <span style={{ fontSize: 12.5 }}>
+                    {compactText(t.settings.autoStart)}
+                  </span>
                   <span
                     className={`ios-toggle ${form.auto_start ? "on" : ""}`}
                     onClick={() =>
@@ -874,31 +907,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div
                   className="toggle-switch-row"
-                  style={{
-                    marginTop: 7,
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 10,
-                    padding: "7px 10px",
-                    borderRadius: 9,
-                    background: "var(--bg-sunken)",
-                    border: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <span style={{ fontSize: 12.5 }}>{t.settings.startMinimized}</span>
-                  <span
-                    className={`ios-toggle ${form.start_minimized ? "on" : ""}`}
-                    onClick={() =>
-                      setForm({ ...form, start_minimized: !form.start_minimized })
-                    }
-                  >
-                    <span className="ios-toggle-knob" />
-                  </span>
-                </div>
-
-                <div
-                  className="toggle-switch-row"
+                  title={t.settings.startMinimized}
                   style={{
                     marginTop: 7,
                     display: "flex",
@@ -912,25 +921,58 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }}
                 >
                   <span style={{ fontSize: 12.5 }}>
-                    {form.language === "zh"
-                      ? "系统通知推送（快传完成或目录回退时推送系统通知）"
-                      : "System Notifications (Notify on AirSync completion / fallback)"}
+                    {compactText(t.settings.startMinimized)}
                   </span>
                   <span
-                    className={`ios-toggle ${
-                      form.enable_system_notifications === true ? "on" : ""
-                    }`}
+                    className={`ios-toggle ${form.start_minimized ? "on" : ""}`}
                     onClick={() =>
-                      setForm({
-                        ...form,
-                        enable_system_notifications:
-                          form.enable_system_notifications !== true,
-                      })
+                      setForm({ ...form, start_minimized: !form.start_minimized })
                     }
                   >
                     <span className="ios-toggle-knob" />
                   </span>
                 </div>
+
+                {(() => {
+                  const notifFull = isZh
+                    ? "系统通知推送（快传完成或目录回退时推送系统通知）"
+                    : "System Notifications (Notify on AirSync completion / fallback)";
+                  return (
+                    <div
+                      className="toggle-switch-row"
+                      title={notifFull}
+                      style={{
+                        marginTop: 7,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        padding: "7px 10px",
+                        borderRadius: 9,
+                        background: "var(--bg-sunken)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <span style={{ fontSize: 12.5 }}>
+                        {compactText(notifFull)}
+                      </span>
+                      <span
+                        className={`ios-toggle ${
+                          form.enable_system_notifications === true ? "on" : ""
+                        }`}
+                        onClick={() =>
+                          setForm({
+                            ...form,
+                            enable_system_notifications:
+                              form.enable_system_notifications !== true,
+                          })
+                        }
+                      >
+                        <span className="ios-toggle-knob" />
+                      </span>
+                    </div>
+                  );
+                })()}
               </>
             )}
           </div>
@@ -941,144 +983,179 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <Keyboard size={15} /> {t.settings.captureSection}
             </h4>
             <div className="form-row-2col">
-              {platform.supports_screen_capture && monitors.length > 0 && (
-                <label>
-                  <span>
-                    <Monitor
-                      size={13}
-                      style={{ display: "inline", marginRight: 4 }}
-                    />
-                    {t.capture.screenLabel}
-                  </span>
-                  <select
-                    className="settings-select"
-                    value={
-                      selectedMonitorId ??
-                      (monitors.length > 1 ? -2 : monitors[0]?.id ?? "")
-                    }
-                    onChange={(e) =>
-                      onSelectMonitorId?.(Number(e.target.value))
-                    }
-                  >
-                    {monitors.map((m, idx) => (
-                      <option key={m.id} value={m.id}>
-                        {t.capture.screenLabel} {idx + 1}: {m.width}×{m.height}
-                        {m.is_primary ? ` (${t.capture.primary})` : ""}
-                      </option>
-                    ))}
-                    {monitors.length > 1 && (
-                      <>
-                        <option value={-1}>
-                          {form.language === "zh"
-                            ? "多屏幕 · 分屏截图（分别截取每块屏）"
-                            : "Multi-Display · Split Capture"}
-                        </option>
-                        <option value={-2}>
-                          {form.language === "zh"
-                            ? "多屏幕 · 合并截图（按排列拼合大图，PNG支持透明）"
-                            : "Multi-Display · Merged Canvas (PNG Alpha)"}
-                        </option>
-                      </>
-                    )}
-                  </select>
-                </label>
-              )}
+              {platform.supports_screen_capture &&
+                monitors.length > 0 &&
+                (() => {
+                  const splitFull = isZh
+                    ? "多屏幕 · 分屏截图（分别截取每块屏）"
+                    : "Multi-Display · Split Capture (Capture each screen separately)";
+                  const mergedFull = isZh
+                    ? "多屏幕 · 合并截图（按排列拼合大图，PNG支持透明）"
+                    : "Multi-Display · Merged Canvas (PNG Alpha)";
+                  const monFullLabels = monitors.map(
+                    (m, idx) =>
+                      `${t.capture.screenLabel} ${idx + 1}: ${m.width}×${m.height}${
+                        m.is_primary ? ` (${t.capture.primary})` : ""
+                      }`
+                  );
+                  const monitorTip = [
+                    ...monFullLabels,
+                    ...(monitors.length > 1 ? [splitFull, mergedFull] : []),
+                  ].join("\n");
+                  return (
+                    <label title={monitorTip}>
+                      <span>
+                        <Monitor
+                          size={13}
+                          style={{ display: "inline", marginRight: 4 }}
+                        />
+                        {t.capture.screenLabel}
+                      </span>
+                      <select
+                        className="settings-select"
+                        title={monitorTip}
+                        value={
+                          selectedMonitorId ??
+                          (monitors.length > 1 ? -2 : monitors[0]?.id ?? "")
+                        }
+                        onChange={(e) =>
+                          onSelectMonitorId?.(Number(e.target.value))
+                        }
+                      >
+                        {monitors.map((m, idx) => (
+                          <option key={m.id} value={m.id}>
+                            {compactText(monFullLabels[idx])}
+                          </option>
+                        ))}
+                        {monitors.length > 1 && (
+                          <>
+                            <option value={-1}>{compactText(splitFull)}</option>
+                            <option value={-2}>{compactText(mergedFull)}</option>
+                          </>
+                        )}
+                      </select>
+                    </label>
+                  );
+                })()}
 
-              {platform.supports_global_shortcut && (
-                <label>
-                  <span>{t.settings.shortcutLabel}</span>
-                  <select
-                    className="settings-select"
-                    value={form.capture_shortcut}
-                    onChange={(e) =>
-                      setForm({ ...form, capture_shortcut: e.target.value })
-                    }
-                  >
-                    <option value="Alt+S">
-                      {form.language === "zh" ? "Alt + S (默认)" : "Alt + S (Default)"}
-                    </option>
-                    <option value="Alt+A">Alt + A</option>
-                    <option value="Ctrl+Shift+S">Ctrl + Shift + S</option>
-                    <option value="Ctrl+Alt+A">Ctrl + Alt + A</option>
-                    <option value="F1">F1</option>
-                  </select>
-                </label>
-              )}
+              {platform.supports_global_shortcut &&
+                (() => {
+                  const altSFull = isZh ? "Alt + S (默认)" : "Alt + S (Default)";
+                  const scTip = `${altSFull} / Alt + A / Ctrl + Shift + S / Ctrl + Alt + A / F1`;
+                  return (
+                    <label title={scTip}>
+                      <span>{t.settings.shortcutLabel}</span>
+                      <select
+                        className="settings-select"
+                        title={scTip}
+                        value={form.capture_shortcut}
+                        onChange={(e) =>
+                          setForm({ ...form, capture_shortcut: e.target.value })
+                        }
+                      >
+                        <option value="Alt+S">{compactText(altSFull)}</option>
+                        <option value="Alt+A">Alt + A</option>
+                        <option value="Ctrl+Shift+S">Ctrl + Shift + S</option>
+                        <option value="Ctrl+Alt+A">Ctrl + Alt + A</option>
+                        <option value="F1">F1</option>
+                      </select>
+                    </label>
+                  );
+                })()}
 
-              <label>
-                <span>{t.settings.formatLabel}</span>
-                <select
-                  className="settings-select"
-                  value={form.default_image_format}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      default_image_format: e.target.value as
-                        | "png"
-                        | "jpg"
-                        | "webp",
-                    })
-                  }
-                >
-                  <option value="png">
-                    {form.language === "zh" ? "PNG (默认)" : "PNG (Default)"}
-                  </option>
-                  <option value="jpg">JPEG</option>
-                  <option value="webp">WebP</option>
-                </select>
-              </label>
+              {(() => {
+                const pngFull = isZh ? "PNG (默认)" : "PNG (Default)";
+                const fmtTip = `${pngFull} / JPEG / WebP`;
+                return (
+                  <label title={fmtTip}>
+                    <span>{t.settings.formatLabel}</span>
+                    <select
+                      className="settings-select"
+                      title={fmtTip}
+                      value={form.default_image_format}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          default_image_format: e.target.value as
+                            | "png"
+                            | "jpg"
+                            | "webp",
+                        })
+                      }
+                    >
+                      <option value="png">{compactText(pngFull)}</option>
+                      <option value="jpg">JPEG</option>
+                      <option value="webp">WebP</option>
+                    </select>
+                  </label>
+                );
+              })()}
 
-              <label>
-                <span>{t.settings.boardBgLabel}</span>
-                <select
-                  className="settings-select"
-                  value={form.default_board_bg || "dots"}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      default_board_bg: e.target.value as BoardBackground,
-                    })
-                  }
-                >
-                  <option value="dots">{t.settings.boardBgDots}</option>
-                  <option value="grid">{t.settings.boardBgGrid}</option>
-                  <option value="white">{t.settings.boardBgWhite}</option>
-                  <option value="dark">{t.settings.boardBgDark}</option>
-                </select>
-              </label>
+              {(() => {
+                const bgTip = `${t.settings.boardBgDots} / ${t.settings.boardBgGrid} / ${t.settings.boardBgWhite} / ${t.settings.boardBgDark}`;
+                return (
+                  <label title={bgTip}>
+                    <span>{t.settings.boardBgLabel}</span>
+                    <select
+                      className="settings-select"
+                      title={bgTip}
+                      value={form.default_board_bg || "dots"}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          default_board_bg: e.target.value as BoardBackground,
+                        })
+                      }
+                    >
+                      <option value="dots">{compactText(t.settings.boardBgDots)}</option>
+                      <option value="grid">{compactText(t.settings.boardBgGrid)}</option>
+                      <option value="white">{compactText(t.settings.boardBgWhite)}</option>
+                      <option value="dark">{compactText(t.settings.boardBgDark)}</option>
+                    </select>
+                  </label>
+                );
+              })()}
 
-              <label>
-                <span>
-                  {form.language === "zh"
-                    ? "白板导出图像背景"
-                    : "Whiteboard Export Background"}
-                </span>
-                <select
-                  className="settings-select"
-                  value={form.board_export_pure_bg ? "pure" : "current"}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      board_export_pure_bg: e.target.value === "pure",
-                    })
-                  }
-                >
-                  <option value="current">
-                    {form.language === "zh"
-                      ? "跟随当前设定（保留点阵/方格）"
-                      : "Keep Current Pattern (Dots / Grid)"}
-                  </option>
-                  <option value="pure">
-                    {form.language === "zh"
-                      ? "纯净背景（纯白 / 纯黑）"
-                      : "Pure Solid Background (White / Black)"}
-                  </option>
-                </select>
-              </label>
+              {(() => {
+                const exportCurFull = isZh
+                  ? "跟随当前设定（保留点阵/方格）"
+                  : "Keep Current Pattern (Dots / Grid)";
+                const exportPureFull = isZh
+                  ? "纯净背景（纯白 / 纯黑）"
+                  : "Pure Solid Background (White / Black)";
+                const exportTip = `${exportCurFull}\n${exportPureFull}`;
+                return (
+                  <label title={exportTip}>
+                    <span>
+                      {isZh
+                        ? "白板导出图像背景"
+                        : "Whiteboard Export Background"}
+                    </span>
+                    <select
+                      className="settings-select"
+                      title={exportTip}
+                      value={form.board_export_pure_bg ? "pure" : "current"}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          board_export_pure_bg: e.target.value === "pure",
+                        })
+                      }
+                    >
+                      <option value="current">{compactText(exportCurFull)}</option>
+                      <option value="pure">{compactText(exportPureFull)}</option>
+                    </select>
+                  </label>
+                );
+              })()}
             </div>
 
             {platform.supports_screen_capture && (
-              <label className="checkbox-pill" style={{ marginTop: 8 }}>
+              <label
+                className="checkbox-pill"
+                style={{ marginTop: 8 }}
+                title={t.settings.hideMainOnCap}
+              >
                 <input
                   type="checkbox"
                   checked={form.hide_main_on_capture}
@@ -1086,7 +1163,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     setForm({ ...form, hide_main_on_capture: e.target.checked })
                   }
                 />
-                <span>{t.settings.hideMainOnCap}</span>
+                <span>{compactText(t.settings.hideMainOnCap)}</span>
               </label>
             )}
           </div>
@@ -1107,30 +1184,48 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </label>
 
-              <label>
-                <span>{t.settings.relayLabel}</span>
-                <select
-                  className="settings-select"
-                  value={form.relay_endpoint}
-                  onChange={(e) =>
-                    setForm({ ...form, relay_endpoint: e.target.value })
-                  }
-                >
-                  <option value="mqtts://broker.emqx.io:8883">
-                    EMQX TLS (8883 · Default)
-                  </option>
-                  <option value="wss://broker.emqx.io:8084/mqtt">
-                    EMQX WebSocket TLS (8084)
-                  </option>
-                  <option value="wss://broker.hivemq.com:8884/mqtt">
-                    HiveMQ Global WSS (8884)
-                  </option>
-                </select>
-              </label>
+              {(() => {
+                const relayEmqxTls = isZh
+                  ? "EMQX TLS (8883 · 默认)"
+                  : "EMQX TLS (8883 · Default)";
+                const relayEmqxWss = "EMQX WebSocket TLS (8084)";
+                const relayHiveWss = "HiveMQ Global WSS (8884)";
+                const relayTip = `${relayEmqxTls}\n${relayEmqxWss}\n${relayHiveWss}`;
+                return (
+                  <label title={relayTip}>
+                    <span>{t.settings.relayLabel}</span>
+                    <select
+                      className="settings-select"
+                      title={relayTip}
+                      value={form.relay_endpoint}
+                      onChange={(e) =>
+                        setForm({ ...form, relay_endpoint: e.target.value })
+                      }
+                    >
+                      <option value="mqtts://broker.emqx.io:8883">
+                        {compactText(relayEmqxTls)}
+                      </option>
+                      <option value="wss://broker.emqx.io:8084/mqtt">
+                        {compactText(relayEmqxWss)}
+                      </option>
+                      <option value="wss://broker.hivemq.com:8884/mqtt">
+                        {compactText(relayHiveWss)}
+                      </option>
+                    </select>
+                  </label>
+                );
+              })()}
             </div>
 
-            <label style={{ marginTop: 9 }}>
-              <span>{t.settings.saveDirLabel}</span>
+            <label
+              style={{ marginTop: 9 }}
+              title={
+                platform.is_mobile
+                  ? `${t.settings.saveDirLabel}\n${t.settings.saveDirMobileHint}`
+                  : t.settings.saveDirLabel
+              }
+            >
+              <span>{compactText(t.settings.saveDirLabel)}</span>
               <div className="input-with-btn">
                 <input
                   type="text"
@@ -1145,7 +1240,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <FolderOpen size={13} /> {t.settings.browseBtn}
                 </button>
               </div>
-              {platform.is_mobile && (
+              {platform.is_mobile && !isCompact && (
                 <span className="field-hint-mini">
                   {t.settings.saveDirMobileHint}
                 </span>
@@ -1201,74 +1296,98 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
 
             <div className="toggle-stack" style={{ marginTop: 10 }}>
-              <label className="checkbox-pill">
+              <label className="checkbox-pill" title={t.settings.autoSyncClip}>
                 <input
                   type="checkbox"
                   checked={autoSync}
                   onChange={(e) => setAutoSync(e.target.checked)}
                 />
-                <span>{t.settings.autoSyncClip}</span>
+                <span>{compactText(t.settings.autoSyncClip)}</span>
               </label>
 
-              <label className="checkbox-pill" style={{ marginTop: 6 }}>
+              <label
+                className="checkbox-pill"
+                style={{ marginTop: 6 }}
+                title={t.settings.autoApplyClip}
+              >
                 <input
                   type="checkbox"
                   checked={autoApply}
                   onChange={(e) => setAutoApply(e.target.checked)}
                 />
-                <span>{t.settings.autoApplyClip}</span>
+                <span>{compactText(t.settings.autoApplyClip)}</span>
               </label>
             </div>
           </div>
 
-          {/* Section 4.5: OCR Recognition Engine Settings (Moved from OcrView per Item #10) */}
+          {/* Section 4.5: OCR Recognition Engine Settings (v0.33.0 Item #8: ZH removes (OCR) into hover tooltip) */}
           <div className="settings-section">
-            <h4>
+            <h4
+              title={
+                isZh
+                  ? "图转文字 (OCR) 识别引擎"
+                  : "OCR Recognition Engine"
+              }
+            >
               <ScanText size={15} />{" "}
-              {form.language === "zh" ? "图转文字 (OCR) 识别引擎" : "OCR Recognition Engine"}
+              {isZh ? "图转文字识别引擎" : "OCR Recognition Engine"}
             </h4>
             <div className="engine-selector-bar" style={{ marginBottom: 8 }}>
               {ocrCaps?.native_offline_available && (
                 <button
                   type="button"
+                  title={t.ocr.nativeEngine}
                   className={`engine-chip ${ocrEngine === "native" ? "active" : ""}`}
                   onClick={() => setOcrEngine("native")}
                 >
-                  <Cpu size={14} /> {t.ocr.nativeEngine}
+                  <Cpu size={14} /> {compactText(t.ocr.nativeEngine)}
                 </button>
               )}
               <button
                 type="button"
+                title={t.ocr.wasmEngine}
                 className={`engine-chip ${ocrEngine === "wasm" ? "active" : ""}`}
                 onClick={() => setOcrEngine("wasm")}
               >
-                <Globe size={14} /> {t.ocr.wasmEngine}
+                <Globe size={14} /> {compactText(t.ocr.wasmEngine)}
               </button>
               <button
                 type="button"
+                title={t.ocr.aiEngine}
                 className={`engine-chip ${ocrEngine === "ai" ? "active" : ""}`}
                 onClick={() => setOcrEngine("ai")}
               >
-                <Bot size={14} /> {t.ocr.aiEngine}
+                <Bot size={14} /> {compactText(t.ocr.aiEngine)}
               </button>
             </div>
 
-            {ocrEngine === "wasm" && (
-              <label style={{ display: "block", marginBottom: 4 }}>
-                <span style={{ fontSize: 12 }}>
-                  {form.language === "zh" ? "WASM 识别语言包" : "WASM Language Pack"}
-                </span>
-                <select
-                  className="settings-select"
-                  value={ocrWasmLang}
-                  onChange={(e) => setOcrWasmLang(e.target.value)}
-                >
-                  <option value="chi_sim+eng">中文+EN (chi_sim+eng)</option>
-                  <option value="eng">English (eng)</option>
-                  <option value="chi_tra+eng">繁中+EN (chi_tra+eng)</option>
-                </select>
-              </label>
-            )}
+            {ocrEngine === "wasm" &&
+              (() => {
+                const wasmZh = "中文+EN (chi_sim+eng)";
+                const wasmEn = "English (eng)";
+                const wasmTw = "繁中+EN (chi_tra+eng)";
+                const wasmTip = `${wasmZh} / ${wasmEn} / ${wasmTw}`;
+                return (
+                  <label
+                    style={{ display: "block", marginBottom: 4 }}
+                    title={wasmTip}
+                  >
+                    <span style={{ fontSize: 12 }}>
+                      {isZh ? "WASM 识别语言包" : "WASM Language Pack"}
+                    </span>
+                    <select
+                      className="settings-select"
+                      title={wasmTip}
+                      value={ocrWasmLang}
+                      onChange={(e) => setOcrWasmLang(e.target.value)}
+                    >
+                      <option value="chi_sim+eng">{compactText(wasmZh)}</option>
+                      <option value="eng">{compactText(wasmEn)}</option>
+                      <option value="chi_tra+eng">{compactText(wasmTw)}</option>
+                    </select>
+                  </label>
+                );
+              })()}
 
             {ocrEngine === "ai" && (
               <div className="ai-config-box">
@@ -1381,14 +1500,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </div>
 
-          {/* Section 5: Diagnostic Logs (View & Export Logs, Item #4) */}
-          <div className="settings-section">
-            <h4>
+          {/* Section 5: Diagnostic Logs (View & Export Logs, v0.33.0 Item #2: hide desc in compact mode into hover tooltip) */}
+          <div className="settings-section" title={t.settings.logsDesc}>
+            <h4 title={t.settings.logsDesc}>
               <ScrollText size={15} /> {t.settings.logsSection}
             </h4>
-            <p className="field-hint-mini" style={{ marginBottom: 8 }}>
-              {t.settings.logsDesc}
-            </p>
+            {!isCompact && (
+              <p className="field-hint-mini" style={{ marginBottom: 8 }}>
+                {t.settings.logsDesc}
+              </p>
+            )}
             <div className="action-btn-group">
               <button
                 className="btn btn-sm btn-secondary"
