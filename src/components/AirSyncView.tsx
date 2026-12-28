@@ -30,6 +30,7 @@ import {
   RefreshCw,
   RotateCcw,
   ScanText,
+  ScrollText,
   Send,
   Settings,
   Smartphone,
@@ -73,6 +74,8 @@ import {
   p2pClearClipboard,
   p2pClearHistory,
   p2pDeleteHistoryItem,
+  p2pExportHistoryText,
+  p2pGetFullHistory,
   p2pGetStatus,
   p2pSendClipboard,
   p2pSendFile,
@@ -85,6 +88,7 @@ import {
   pickPhotosNative,
   pushCurrentClipboardAll,
   resumeActiveTransfer,
+  saveHistoryWithDialog,
   saveImageWithDialog,
   stageBrowserFilesToTemp,
   startNativeFileDrag,
@@ -95,6 +99,8 @@ import { getText } from "../i18n";
 interface AirSyncViewProps {
   lang: LangCode;
   uiMode?: "standard" | "compact";
+  isVisible?: boolean;
+  maxHistoryDisplay?: number;
   platform: PlatformInfo;
   stagedImage: string | null;
   stagedText: string;
@@ -371,6 +377,8 @@ function computeCheckedIds(deviceIds: string[]): string[] {
 export const AirSyncView: React.FC<AirSyncViewProps> = ({
   lang,
   uiMode = "standard",
+  isVisible = true,
+  maxHistoryDisplay,
   platform,
   stagedImage,
   stagedText,
@@ -408,6 +416,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   }>({ cols: 3, cardWidth: null });
   const lastDomDragRef = useRef<{ x: number; y: number; ts: number } | null>(null);
   const [history, setHistory] = useState<TransferRecord[]>([]);
+  const [showFullHistoryModal, setShowFullHistoryModal] = useState(false);
+  const [fullHistoryPath, setFullHistoryPath] = useState("");
+  const [fullHistoryList, setFullHistoryList] = useState<TransferRecord[]>([]);
+  const isVisibleRef = useRef(isVisible);
+  isVisibleRef.current = isVisible;
+  const effectiveMaxHistory =
+    maxHistoryDisplay && maxHistoryDisplay > 0
+      ? Math.max(5, Math.min(500, maxHistoryDisplay))
+      : platform.is_mobile
+      ? 10
+      : 50;
+  const effectiveMaxHistoryRef = useRef(effectiveMaxHistory);
+  effectiveMaxHistoryRef.current = effectiveMaxHistory;
   const [liveClip, setLiveClip] = useState<LiveClipboardState>({
     kind: "empty",
     source_device: "",
@@ -750,7 +771,18 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   useEffect(() => {
     refreshStatus().then(() => {});
-    const timer = window.setInterval(refreshStatus, 3500);
+    // v0.36.0 Item #9: Real-time push events drive all updates; gentle 15s fallback ONLY when window & tab are visible!
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible" && isVisibleRef.current) {
+        refreshStatus();
+      }
+    }, 15000);
+    const onVis = () => {
+      if (document.visibilityState === "visible" && isVisibleRef.current) {
+        refreshStatus();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
 
     let unlistenPeers: (() => void) | null = null;
     let unlistenCloud: (() => void) | null = null;
@@ -776,7 +808,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
     subscribeTauriEvent<TransferRecord>("p2p://transfer", (rec) => {
       setHistory((prev) =>
-        [rec, ...prev.filter((r) => r.id !== rec.id)].slice(0, 50)
+        [rec, ...prev.filter((r) => r.id !== rec.id)].slice(
+          0,
+          effectiveMaxHistoryRef.current
+        )
       );
       if (rec.direction === "incoming") {
         onToast(
@@ -918,6 +953,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
     return () => {
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
       unlistenPeers?.();
       unlistenCloud?.();
       unlistenTransfer?.();
@@ -926,6 +962,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Re-sync history limit immediately when user changes maxHistoryDisplay in Settings or returns to AirSync tab
+  useEffect(() => {
+    if (isVisible) {
+      refreshStatus().catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isVisible, effectiveMaxHistory]);
 
   // Desktop Zone-Aware Drag-and-Drop (Item #12: macOS native DOM dragover coord assist + exact wry logical coords)
   useEffect(() => {
@@ -2501,7 +2545,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                         {lang === "zh" ? "离线" : "Offline"}
                       </span>
                     ) : isDropTarget ? (
-                      <span>{t.sync.dropPeerHint}</span>
+                      isMutualActive ? (
+                        <span>{t.sync.dropPeerHint}</span>
+                      ) : (
+                        <span className="peer-drop-warn-hint">
+                          {lang === "zh"
+                            ? "需要双方互相勾选后才能互传"
+                            : "Both devices must check each other to transfer"}
+                        </span>
+                      )
                     ) : peerWantsMe ? (
                       <span className="peer-consent-badge invite">
                         {lang === "zh" ? "对方已勾选 · 点此同意" : "Peer checked you · Accept"}
@@ -3575,11 +3627,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </button>
         </div>
 
-        {/* 4. Transfer History with Icon, Native Pointer Drag-Out & Pill Buttons (Items #7, #12) */}
+        {/* 4. Transfer History with Icon, Detailed Hover Tooltips, Native Pointer Drag-Out & Full History File Viewer (Items #5 & #6) */}
         <div className="transfer-history-section">
           <div className="history-header-row">
             <h4 className="history-title-with-icon" title={t.sync.historyHint}>
-              <History size={15} className="accent-icon" /> {t.sync.historyTitle} ({history.length})
+              <History size={15} className="accent-icon" /> {t.sync.historyTitle} (
+              {Math.min(history.length, effectiveMaxHistory)})
             </h4>
             {history.length > 0 && (
               <span className="meta-tag history-hint-tag">{t.sync.historyHint}</span>
@@ -3592,7 +3645,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 {lang === "zh" ? "暂无收发记录" : "No transfer records"}
               </p>
             ) : (
-              history.map((item) => {
+              history.slice(0, effectiveMaxHistory).map((item) => {
                 const allPaths =
                   item.file_paths && item.file_paths.length > 0
                     ? item.file_paths
@@ -3606,9 +3659,62 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 const canDragFiles =
                   item.kind === "file" && allPaths.length > 0 && !platform.is_mobile;
 
+                // v0.36.0 Item #5: Detailed hover balloon tooltip for every Transfer History row
+                const dirTipLabel =
+                  item.direction === "incoming"
+                    ? lang === "zh"
+                      ? "接收来自"
+                      : "Received from"
+                    : item.direction === "pc_shared"
+                    ? lang === "zh"
+                      ? "扫码共享"
+                      : "QR Shared"
+                    : lang === "zh"
+                    ? "发送至"
+                    : "Sent to";
+                const kindTipLabel =
+                  item.kind === "file"
+                    ? lang === "zh"
+                      ? `文件 (${allPaths.length || 1} 项)`
+                      : `File (${allPaths.length || 1})`
+                    : item.kind === "image"
+                    ? lang === "zh"
+                      ? "图像"
+                      : "Image"
+                    : lang === "zh"
+                    ? "文本"
+                    : "Text";
+                const detailLines = [
+                  `${dirTipLabel}: ${item.peer_name}`,
+                  `${lang === "zh" ? "时间" : "Time"}: ${item.timestamp}`,
+                  `${lang === "zh" ? "类型 / 大小" : "Type / Size"}: ${kindTipLabel} · ${formatBytes(
+                    item.size_bytes
+                  )}`,
+                ];
+                if (item.kind === "file" && allPaths.length > 0) {
+                  const shown = allPaths.slice(0, 8);
+                  detailLines.push(
+                    `${lang === "zh" ? "路径" : "Path(s)"}:\n${shown.join("\n")}${
+                      allPaths.length > 8
+                        ? `\n... (+${allPaths.length - 8})`
+                        : ""
+                    }`
+                  );
+                } else if (item.text_content) {
+                  const preview =
+                    item.text_content.length > 260
+                      ? `${item.text_content.slice(0, 260)}...`
+                      : item.text_content;
+                  detailLines.push(
+                    `${lang === "zh" ? "内容" : "Content"}: ${preview}`
+                  );
+                }
+                const rowTooltip = detailLines.join("\n");
+
                 return (
                   <div
                     key={item.id}
+                    title={rowTooltip}
                     className={`transfer-row ${canDragFiles ? "native-draggable-row" : ""}`}
                     draggable={canDragImage}
                     onPointerDown={(e) => {
@@ -3837,6 +3943,29 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               })
             )}
           </div>
+
+          {/* v0.36.0 Item #6: Full-width bottom button to view & export full persisted Transfer History file */}
+          <button
+            type="button"
+            className="history-more-file-btn"
+            onClick={async () => {
+              try {
+                const { filePath, records } = await p2pGetFullHistory();
+                setFullHistoryPath(filePath);
+                setFullHistoryList(records);
+                setShowFullHistoryModal(true);
+              } catch (err) {
+                onToast(String(err), "error");
+              }
+            }}
+          >
+            <ScrollText size={14} />
+            <span>
+              {lang === "zh"
+                ? "更多记录请查看历史收发记录文件"
+                : "View full transfer history file"}
+            </span>
+          </button>
         </div>
       </section>
 
@@ -4531,6 +4660,126 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 <span className="ctx-filename-truncate">{baseName(fp)}</span>
               </button>
             ))}
+          </div>
+        </div>
+      )}
+      {/* Full Transfer History File Viewer & Exporter Modal (v0.36.0 Item #6) */}
+      {showFullHistoryModal && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setShowFullHistoryModal(false)}
+        >
+          <div
+            className="glass-card logs-modal-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-header-bar settings-modal-header">
+              <h3>
+                <ScrollText size={18} className="accent-icon" />{" "}
+                {lang === "zh"
+                  ? `历史收发记录 (${fullHistoryList.length} 条)`
+                  : `Transfer History File (${fullHistoryList.length})`}
+              </h3>
+              <div className="action-btn-group">
+                <button
+                  className="btn btn-sm btn-outline"
+                  onClick={async () => {
+                    const { filePath, records } = await p2pGetFullHistory();
+                    setFullHistoryPath(filePath);
+                    setFullHistoryList(records);
+                  }}
+                >
+                  <RefreshCw size={13} />{" "}
+                  {lang === "zh" ? "刷新" : "Refresh"}
+                </button>
+                <button
+                  className="btn btn-sm btn-primary"
+                  onClick={async () => {
+                    try {
+                      const txt = await p2pExportHistoryText();
+                      const saved = await saveHistoryWithDialog(txt);
+                      if (saved) {
+                        onToast(
+                          lang === "zh"
+                            ? `历史收发记录已导出至：${saved}`
+                            : `History exported to: ${saved}`,
+                          "success"
+                        );
+                      }
+                    } catch (err) {
+                      onToast(String(err), "error");
+                    }
+                  }}
+                >
+                  <Download size={13} />{" "}
+                  {lang === "zh" ? "导出另存" : "Export"}
+                </button>
+                <button
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setShowFullHistoryModal(false)}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            {fullHistoryPath && (
+              <div
+                style={{
+                  padding: "6px 14px 0",
+                  fontSize: 11.5,
+                  color: "var(--text-muted)",
+                  wordBreak: "break-all",
+                }}
+              >
+                {lang === "zh" ? "本地文件：" : "File: "}
+                <code>{fullHistoryPath}</code>
+              </div>
+            )}
+            <div className="logs-viewer-body">
+              {fullHistoryList.length === 0 ? (
+                <p className="muted-text" style={{ padding: 16 }}>
+                  {lang === "zh"
+                    ? "暂无历史收发记录"
+                    : "No persisted transfer history yet"}
+                </p>
+              ) : (
+                fullHistoryList.map((r) => {
+                  const dirTag =
+                    r.direction === "incoming"
+                      ? lang === "zh"
+                        ? "接收"
+                        : "IN"
+                      : r.direction === "pc_shared"
+                      ? "QR"
+                      : lang === "zh"
+                      ? "发送"
+                      : "OUT";
+                  const paths =
+                    r.file_paths && r.file_paths.length > 0
+                      ? r.file_paths
+                      : r.file_path
+                      ? [r.file_path]
+                      : [];
+                  return (
+                    <div key={r.id} className="log-line">
+                      <span className="log-ts">{r.timestamp}</span>
+                      <span
+                        className={`log-lvl ${
+                          r.direction === "incoming" ? "info" : "warn"
+                        }`}
+                      >
+                        {dirTag}
+                      </span>
+                      <span className="log-mod">[{r.peer_name}]</span>
+                      <span className="log-msg">
+                        {r.summary} ({formatBytes(r.size_bytes)})
+                        {paths.length > 0 ? ` — ${paths.join(" | ")}` : ""}
+                      </span>
+                    </div>
+                  );
+                })
+              )}
+            </div>
           </div>
         </div>
       )}

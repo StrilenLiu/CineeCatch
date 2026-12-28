@@ -12,7 +12,9 @@ use crate::{
         send_file_to_peer_with_target, LanPullDoneNotice, LanPullSource, P2pState, TransferControl,
         TransferProgressPayload, TransferRecord,
     },
+    s3_relay::{self, CustomRelayConfig},
     settings::SettingsState,
+    udp_p2p,
 };
 use aes_gcm::{
     aead::{Aead, KeyInit},
@@ -60,16 +62,16 @@ const PUBLIC_RELAY_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const PUBLIC_RELAY_LARGE_NOTICE_BYTES: u64 = 500 * 1024 * 1024;
 /// Standard RFC 2898 PBKDF2-HMAC-SHA256 iteration count (computed once on room join & cached in memory -> 0% transfer overhead!)
 const PBKDF2_ITERATIONS: u32 = 100_000;
-const HEARTBEAT_INTERVAL_SECS: u64 = 6;
-const PEER_OFFLINE_THRESHOLD_SECS: u64 = 24;
-const WATCHDOG_INTERVAL_SECS: u64 = 3;
+const HEARTBEAT_INTERVAL_SECS: u64 = 10;
+const PEER_OFFLINE_THRESHOLD_SECS: u64 = 32;
+const WATCHDOG_INTERVAL_SECS: u64 = 8;
 const INIT_WINDOW_CHUNKS: usize = 8;
 const MIN_WINDOW_CHUNKS: usize = 2;
 const MAX_WINDOW_CHUNKS: usize = 24;
 const MAGIC_JSON_FRAME: u8 = 0xCC;
 const MAGIC_BIN_CHUNK: u8 = 0xCB;
 const MAGIC_RELAY_BLOB: u8 = 0xCE;
-const CURRENT_STREAM_PROTO_VER: u8 = 2;
+const CURRENT_STREAM_PROTO_VER: u8 = 3;
 
 // 3 live verified E2EE temporary blob hosts (permanently dead 0x0.st removed!):
 // 0: temp.sh (POST upload + POST download -> fastest in China, unlocked when receiver proto_ver >= 2!)
@@ -540,6 +542,9 @@ enum RoomEnvelope {
         /// Ephemeral random 256-bit per-file key (v0.31.0 forward-hardened E2EE: each file transfer uses its own random key!)
         #[serde(default)]
         file_key_b64: Option<String>,
+        /// v0.36.0: Sender's STUN + local LAN UDP hole-punching candidates (`ip:port`)
+        #[serde(default)]
+        sender_udp_candidates: Vec<String>,
     },
     /// Per-piece encrypted download offer (fired immediately as each piece finishes uploading)
     #[serde(rename = "relay_piece_offer")]
@@ -575,6 +580,12 @@ enum RoomEnvelope {
         #[serde(default)]
         lan_pull_failed: bool,
         #[serde(default)]
+        receiver_udp_candidates: Vec<String>,
+        #[serde(default)]
+        udp_p2p_active: bool,
+        #[serde(default)]
+        udp_p2p_failed: bool,
+        #[serde(default)]
         final_sha256: Option<String>,
         done: bool,
         #[serde(default)]
@@ -594,6 +605,9 @@ struct StreamProgressSignal {
     proto_ver: u8,
     lan_pull_active: bool,
     lan_pull_failed: bool,
+    receiver_udp_candidates: Vec<String>,
+    udp_p2p_active: bool,
+    udp_p2p_failed: bool,
     final_sha256: Option<String>,
     done: bool,
     error: Option<String>,
@@ -606,6 +620,7 @@ struct OfferedPieceRecord {
     piece_sha256: String,
     piece_bytes: u64,
     host_idx: usize,
+    custom_s3_key: Option<String>,
     last_offered_at: Instant,
     reoffer_count: u32,
     reupload_count: u32,
@@ -632,6 +647,8 @@ struct IncomingPipelineStream {
     in_progress_bytes: RwLock<HashMap<u32, u64>>,
     lan_pull_active: AtomicBool,
     lan_pull_bytes: AtomicU64,
+    udp_p2p_active: AtomicBool,
+    udp_p2p_bytes: AtomicU64,
     piece_key: [u8; 32],
     dl_semaphore: Arc<Semaphore>,
     last_progress_emit: parking_lot::Mutex<Instant>,
@@ -643,6 +660,9 @@ impl IncomingPipelineStream {
     fn confirmed_bytes(&self) -> u64 {
         if self.lan_pull_active.load(Ordering::Relaxed) {
             return self.lan_pull_bytes.load(Ordering::Relaxed).min(self.total_bytes);
+        }
+        if self.udp_p2p_active.load(Ordering::Relaxed) {
+            return self.udp_p2p_bytes.load(Ordering::Relaxed).min(self.total_bytes);
         }
         let done_sum: u64 = self.completed_pieces.read().values().sum();
         let active_sum: u64 = self.in_progress_bytes.read().values().sum();
@@ -753,6 +773,9 @@ impl IncomingPipelineStream {
             proto_ver: CURRENT_STREAM_PROTO_VER,
             lan_pull_active: self.lan_pull_active.load(Ordering::Relaxed),
             lan_pull_failed: false,
+            receiver_udp_candidates: Vec::new(),
+            udp_p2p_active: self.udp_p2p_active.load(Ordering::Relaxed),
+            udp_p2p_failed: false,
             final_sha256: None,
             done: false,
             error: None,
@@ -1198,6 +1221,16 @@ impl OutgoingPayloadSource {
             },
         }
     }
+
+    fn to_udp_source(&self) -> udp_p2p::UdpSource {
+        match self {
+            Self::Memory(v) => udp_p2p::UdpSource::Memory(v.clone()),
+            Self::File { path, total_bytes } => udp_p2p::UdpSource::File {
+                path: path.clone(),
+                total_bytes: *total_bytes,
+            },
+        }
+    }
 }
 
 async fn compute_source_sha256(source: &OutgoingPayloadSource) -> Result<String, String> {
@@ -1404,7 +1437,24 @@ fn build_mqtt_client_and_loop(
     AsyncClient::new(mqttoptions, 512)
 }
 
-/// Shared finalization helper for incoming streams (used by BOTH Reverse LAN Pull AND 512KB/1MB Pipeline!)
+fn filter_udp_candidates_for_privacy(cands: Vec<String>, lan_only: bool) -> Vec<String> {
+    if !lan_only {
+        return cands;
+    }
+    cands
+        .into_iter()
+        .filter(|s| {
+            s.parse::<std::net::SocketAddr>()
+                .map(|a| match a.ip() {
+                    std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+                    _ => false,
+                })
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Shared finalization helper for incoming streams (used by Reverse LAN Pull, UDP P2P Direct & S3/Relay Pipeline!)
 /// Atomically verifies SHA-256, writes to disk, pushes history, emits 100%, and ONLY THEN notifies sender `done: true`!
 #[allow(clippy::too_many_arguments)]
 async fn finalize_incoming_stream_file(
@@ -1419,7 +1469,7 @@ async fn finalize_incoming_stream_file(
     total_written: u64,
     piece_dir: &PathBuf,
     lan_done_callback: Option<(String, String)>,
-) {
+) -> Result<Option<String>, String> {
     let transfer_id = stream_arc.transfer_id.clone();
 
     let emit_fail = |err_msg: String| {
@@ -1469,6 +1519,9 @@ async fn finalize_incoming_stream_file(
             proto_ver: CURRENT_STREAM_PROTO_VER,
             lan_pull_active: false,
             lan_pull_failed: false,
+            receiver_udp_candidates: Vec::new(),
+            udp_p2p_active: false,
+            udp_p2p_failed: false,
             final_sha256: None,
             done: false,
             error: Some(err_msg),
@@ -1492,8 +1545,9 @@ async fn finalize_incoming_stream_file(
         let _ = tokio::fs::remove_dir_all(piece_dir).await;
         dl_state.stream_receives.write().remove(&transfer_id);
         dl_state.active_controls.write().remove(&transfer_id);
-        emit_fail("SHA-256 校验失败".to_string());
-        return;
+        let msg = "SHA-256 校验失败".to_string();
+        emit_fail(msg.clone());
+        return Err(msg);
     }
 
     let _ = tokio::fs::remove_dir_all(piece_dir).await;
@@ -1504,7 +1558,7 @@ async fn finalize_incoming_stream_file(
         let p = dl_state.p2p_state.profile.read();
         (p.auto_apply_clipboard, p.save_dir.clone())
     };
-    let now_str = Local::now().format("%H:%M:%S").to_string();
+    let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut fallback_notice: Option<String> = None;
 
     if stream_arc.kind == "image" {
@@ -1558,8 +1612,8 @@ async fn finalize_incoming_stream_file(
         .await;
         if let Err(fat_err) = check_dest_fat32_limit(&dir, total_written) {
             let _ = tokio::fs::remove_file(temp_file).await;
-            emit_fail(fat_err);
-            return;
+            emit_fail(fat_err.clone());
+            return Err(fat_err);
         }
         fallback_notice = dir_notice;
         let safe_name = sanitize_filename_pub(&stream_arc.file_name);
@@ -1586,12 +1640,15 @@ async fn finalize_incoming_stream_file(
         .await;
         if !written_ok {
             let _ = tokio::fs::remove_file(temp_file).await;
-            emit_fail("接收端写入磁盘失败".to_string());
-            return;
+            let msg = "接收端写入磁盘失败".to_string();
+            emit_fail(msg.clone());
+            return Err(msg);
         }
         let saved_str = clean_display_path(&dest);
         let transport_label = if stream_arc.lan_pull_active.load(Ordering::Relaxed) {
             stream_arc.sender_name.clone()
+        } else if stream_arc.udp_p2p_active.load(Ordering::Relaxed) {
+            format!("{} (UDP直连)", stream_arc.sender_name)
         } else {
             format!("{} (跨网)", stream_arc.sender_name)
         };
@@ -1693,10 +1750,13 @@ async fn finalize_incoming_stream_file(
         proto_ver: CURRENT_STREAM_PROTO_VER,
         lan_pull_active: stream_arc.lan_pull_active.load(Ordering::Relaxed),
         lan_pull_failed: false,
+        receiver_udp_candidates: Vec::new(),
+        udp_p2p_active: stream_arc.udp_p2p_active.load(Ordering::Relaxed),
+        udp_p2p_failed: false,
         final_sha256: Some(actual_sha.to_string()),
         done: true,
         error: None,
-        notice: fallback_notice,
+        notice: fallback_notice.clone(),
     };
     if let Ok(pkt) = encrypt_envelope(dl_key, &done_env) {
         spawn_publish_live_reliable(
@@ -1707,6 +1767,7 @@ async fn finalize_incoming_stream_file(
             &[350, 900, 1800],
         );
     }
+    Ok(fallback_notice)
 }
 
 impl CloudRoomState {
@@ -1893,6 +1954,9 @@ impl CloudRoomState {
                     proto_ver: CURRENT_STREAM_PROTO_VER,
                     lan_pull_active: false,
                     lan_pull_failed: false,
+                    receiver_udp_candidates: Vec::new(),
+                    udp_p2p_active: false,
+                    udp_p2p_failed: false,
                     final_sha256: None,
                     done: false,
                     error: Some("对方已停止传输".to_string()),
@@ -2370,7 +2434,7 @@ impl CloudRoomState {
         if !is_auto_sync {
             self.p2p_state.push_history_pub(TransferRecord {
                 id: transfer_id,
-                timestamp: Local::now().format("%H:%M:%S").to_string(),
+                timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                 direction: "outgoing".to_string(),
                 peer_name: format!("{} (跨网)", target_label),
                 kind: "text".to_string(),
@@ -2728,6 +2792,9 @@ impl CloudRoomState {
                         proto_ver: CURRENT_STREAM_PROTO_VER,
                         lan_pull_active: true,
                         lan_pull_failed: false,
+                        receiver_udp_candidates: Vec::new(),
+                        udp_p2p_active: false,
+                        udp_p2p_failed: false,
                         final_sha256: n.final_sha256,
                         done: n.done,
                         error: n.error,
@@ -2746,14 +2813,36 @@ impl CloudRoomState {
                 Some(lan_done_tx),
             );
 
+            // v0.36.0 Tier 2: Discover STUN + local LAN UDP hole-punching candidates in parallel (<= 480ms)
+            let cfg_snap = self.settings_state.get();
+            let lan_only_flag = cfg_snap.lan_only_mode;
+            let custom_relay_cfg = if lan_only_flag {
+                None
+            } else {
+                CustomRelayConfig::from_settings(&cfg_snap)
+            };
+            let (sender_udp_sock, sender_udp_candidates) =
+                match udp_p2p::bind_and_discover_udp_candidates().await {
+                    Some((sock, cands)) => (
+                        Some(sock),
+                        filter_udp_candidates_for_privacy(cands, lan_only_flag),
+                    ),
+                    None => (None, Vec::new()),
+                };
+
             log_info(
                 "transfer",
                 format!(
-                    "Starting v0.34 stream '{}' ({} bytes, {} pieces x {} KB, id={})",
+                    "Starting v0.36 stream '{}' ({} bytes, {} pieces x {} KB, udp_cands={}, byo={}, id={})",
                     file_name,
                     total_bytes,
                     total_pieces,
                     piece_size / 1024,
+                    sender_udp_candidates.len(),
+                    custom_relay_cfg
+                        .as_ref()
+                        .map(|c| c.provider_display_name())
+                        .unwrap_or("none"),
                     &transfer_id[..8]
                 ),
             );
@@ -2777,16 +2866,19 @@ impl CloudRoomState {
                 sender_port: Some(my_http_port),
                 pull_token: Some(pull_token),
                 file_key_b64: Some(BASE64.encode(file_key)),
+                sender_udp_candidates,
             };
             let start_stream_pkt = encrypt_envelope(&cipher_key, &stream_start)?;
 
             if let Some((c, t, _)) = self.current_session_tuple() {
-                spawn_publish(c, t, start_stream_pkt.clone());
+                spawn_publish_qos1(c, t, start_stream_pkt.clone());
             }
 
             let mut receiver_ready = false;
             let mut receiver_proto_ver: u8 = 0;
             let mut receiver_using_lan_pull = false;
+            let mut receiver_udp_candidates: Vec<String> = Vec::new();
+            let mut receiver_used_udp_p2p = false;
             let mut confirmed_pieces: HashSet<u32> = HashSet::new();
             let mut pipeline_done = false;
             let mut pipeline_err: Option<String> = None;
@@ -2800,7 +2892,7 @@ impl CloudRoomState {
                     emit_prog(0, 0.0, 0, "cancelled");
                     return Err("传输已停止".to_string());
                 }
-                match tokio::time::timeout(Duration::from_millis(1000), srx.recv()).await {
+                match tokio::time::timeout(Duration::from_millis(1200), srx.recv()).await {
                     Ok(Some(sp)) => {
                         if let Some(ref exp_tid) = target_id {
                             if !sp.responder_id.is_empty() && sp.responder_id != *exp_tid {
@@ -2809,6 +2901,12 @@ impl CloudRoomState {
                         }
                         receiver_ready = true;
                         receiver_proto_ver = receiver_proto_ver.max(sp.proto_ver);
+                        if !sp.receiver_udp_candidates.is_empty() {
+                            receiver_udp_candidates = filter_udp_candidates_for_privacy(
+                                sp.receiver_udp_candidates,
+                                lan_only_flag,
+                            );
+                        }
                         if sp.lan_pull_active {
                             receiver_using_lan_pull = true;
                         }
@@ -2850,7 +2948,7 @@ impl CloudRoomState {
                     _ => {
                         if hs_try < 5 {
                             if let Some((c, t, _)) = self.current_session_tuple() {
-                                spawn_publish(c, t, start_stream_pkt.clone());
+                                spawn_publish_qos1(c, t, start_stream_pkt.clone());
                             }
                         }
                     }
@@ -2887,6 +2985,12 @@ impl CloudRoomState {
                                 .unwrap_or(true);
                             if !matches_target {
                                 continue;
+                            }
+                            if !sp.receiver_udp_candidates.is_empty() {
+                                receiver_udp_candidates = filter_udp_candidates_for_privacy(
+                                    sp.receiver_udp_candidates,
+                                    lan_only_flag,
+                                );
                             }
                             if let Some(n) = sp.notice {
                                 pipeline_notice = Some(n);
@@ -2943,6 +3047,98 @@ impl CloudRoomState {
                 }
             }
 
+            // =========================================================================
+            // TIER 2 (v0.36.0): STUN + SIMULTANEOUS UDP HOLE PUNCHING P2P DIRECT!
+            // Penetrates Wi-Fi <-> Wired subnets, Windows/macOS inbound firewalls & NAT
+            // routers at full direct bandwidth, $0 cost, NO size limit (except FAT32 4GB)!
+            // =========================================================================
+            if !pipeline_done
+                && pipeline_err.is_none()
+                && !receiver_using_lan_pull
+                && receiver_proto_ver >= 3
+                && !receiver_udp_candidates.is_empty()
+            {
+                if let Some(udp_sock) = sender_udp_sock {
+                    log_info(
+                        "transfer",
+                        format!(
+                            "Attempting Tier 2 UDP Hole Punching ({} peer candidates) for '{}'",
+                            receiver_udp_candidates.len(),
+                            file_name
+                        ),
+                    );
+                    if let Some(punched_peer) = udp_p2p::punch_udp_tunnel(
+                        &udp_sock,
+                        &file_key,
+                        transfer_uuid.as_bytes(),
+                        &receiver_udp_candidates,
+                        2300,
+                        ctrl_rx.clone(),
+                    )
+                    .await
+                    {
+                        log_info(
+                            "transfer",
+                            format!(
+                                "Tier 2 UDP P2P Direct connected to {} — streaming '{}' directly!",
+                                punched_peer, file_name
+                            ),
+                        );
+                        match udp_p2p::udp_send_stream(
+                            udp_sock,
+                            punched_peer,
+                            file_key,
+                            *transfer_uuid.as_bytes(),
+                            source.to_udp_source(),
+                            payload_sha256.clone(),
+                            ctrl_rx.clone(),
+                            |confirmed_b, spd, st| {
+                                let pct = if total_bytes > 0 {
+                                    ((confirmed_b as f64 / total_bytes as f64) * 99.5).min(99.5)
+                                        as f32
+                                } else {
+                                    0.0
+                                };
+                                emit_prog(confirmed_b, pct, spd, st);
+                            },
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                receiver_used_udp_p2p = true;
+                                pipeline_done = true;
+                                pipeline_notice = outcome.notice;
+                                emit_prog(
+                                    total_bytes,
+                                    100.0,
+                                    (total_bytes as f64 / started.elapsed().as_secs_f64().max(0.05))
+                                        as u64,
+                                    "completed",
+                                );
+                            }
+                            Err(udp_err) => {
+                                if udp_err.contains("停止") || udp_err.contains("未勾选") {
+                                    pipeline_err = Some(udp_err);
+                                } else {
+                                    log_warn(
+                                        "transfer",
+                                        format!(
+                                            "UDP P2P Direct interrupted ({}), falling back to Tier 3 Cloud Relay",
+                                            udp_err
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        log_warn(
+                            "transfer",
+                            "Tier 2 UDP Hole Punching did not penetrate NAT (symmetric NAT or UDP blocked) — switching to Tier 3",
+                        );
+                    }
+                }
+            }
+
             if !pipeline_done && pipeline_err.is_none() {
                 let (offer_queue_tx, offer_queue_rx) =
                     mpsc::unbounded_channel::<(u32, Option<usize>)>();
@@ -2953,30 +3149,35 @@ impl CloudRoomState {
                 let uploaded_count = Arc::new(AtomicU32::new(confirmed_pieces.len() as u32));
                 let allow_post_dl = receiver_proto_ver >= 2;
                 let mut worker_handles = Vec::new();
+                let custom_relay_for_cleanup = custom_relay_cfg.clone();
 
-                // Before uploading a single byte to public internet relays, enforce privacy & public-relay guards!
+                // Before uploading a single byte to cloud relays, enforce privacy & size guards!
                 if !receiver_using_lan_pull {
-                    if self.settings_state.get().lan_only_mode {
+                    if lan_only_flag {
                         self.p2p_state.remove_lan_pull(&transfer_id);
                         self.stream_waiters.write().remove(&transfer_id);
                         self.active_controls.write().remove(&transfer_id);
                         emit_prog(0, 0.0, 0, "error");
                         return Err(
-                            "已开启「仅限局域网直连（禁用公网中转）」，当前无法直连对方局域网，已拦截公网中转以保护隐私"
+                            "已开启「仅限局域网直连（禁用公网中转）」，局域网直连与内网打洞均未连通，已拦截公网中转以保护隐私"
                                 .to_string(),
                         );
                     }
-                    if total_bytes > PUBLIC_RELAY_MAX_BYTES {
+                    // User's own BYO Cloudflare R2 / Aliyun OSS has NO artificial 2GB public-relay limit!
+                    if custom_relay_cfg.is_none() && total_bytes > PUBLIC_RELAY_MAX_BYTES {
                         self.p2p_state.remove_lan_pull(&transfer_id);
                         self.stream_waiters.write().remove(&transfer_id);
                         self.active_controls.write().remove(&transfer_id);
                         emit_prog(0, 0.0, 0, "error");
                         return Err(format!(
-                            "当前跨公网中转单文件上限为 2GB（该文件 {:.2} GB）；同局域网下直连传输不限大小（仅受 FAT32 4GB 限制），建议切换至同一 Wi-Fi / 局域网传输",
+                            "公共免费中转单文件上限为 2GB（该文件 {:.2} GB）；同局域网直连/UDP打洞不限大小，或在设置中配置 Cloudflare R2 / 阿里云 OSS 兜底账号突破限制",
                             total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
                         ));
                     }
-                    if total_bytes > PUBLIC_RELAY_LARGE_NOTICE_BYTES && !is_auto_sync {
+                    if custom_relay_cfg.is_none()
+                        && total_bytes > PUBLIC_RELAY_LARGE_NOTICE_BYTES
+                        && !is_auto_sync
+                    {
                         let _ = self.app_handle.emit(
                             "p2p://notice",
                             format!(
@@ -2989,8 +3190,6 @@ impl CloudRoomState {
                 }
 
                 // Spawn cloud upload workers ONLY if Receiver is NOT pulling directly over Gigabit LAN!
-                // Sliding-window backpressure (v0.32.0): keep <= PIPELINE_IN_FLIGHT_WINDOW unconfirmed pieces ahead of receiver
-                // so temp.sh is NEVER burst-throttled and large 100MB-2GB files glide smoothly with zero re-upload storms!
                 let mut next_piece_to_feed: u32 = 0;
                 let mut enqueued_pieces: HashSet<u32> = HashSet::new();
                 let mut last_reoffer_sweep = Instant::now();
@@ -3024,10 +3223,11 @@ impl CloudRoomState {
                         let w_err_tx = up_err_tx.clone();
                         let w_offered = offered_pieces.clone();
                         let w_uploaded = uploaded_count.clone();
+                        let w_custom_cfg = custom_relay_cfg.clone();
 
                         worker_handles.push(tauri::async_runtime::spawn(async move {
                             if worker_idx > 0 {
-                                tokio::time::sleep(Duration::from_millis(120 * worker_idx as u64))
+                                tokio::time::sleep(Duration::from_millis(100 * worker_idx as u64))
                                     .await;
                             }
                             loop {
@@ -3070,40 +3270,78 @@ impl CloudRoomState {
                                     return;
                                 };
 
-                                let mut uploaded: Option<(String, usize)> = None;
+                                let mut uploaded: Option<(String, usize, Option<String>)> = None;
                                 let mut last_err = String::new();
-                                for retry in 0..3 {
-                                    if *w_ctrl.borrow() == TransferControl::Stopped {
-                                        return;
-                                    }
-                                    match upload_pipeline_piece_https(
-                                        &enc_piece,
-                                        worker_idx + retry,
-                                        avoid_host,
-                                        allow_post_dl,
-                                        w_ctrl.clone(),
-                                    )
-                                    .await
-                                    {
-                                        Ok(pair) => {
-                                            uploaded = Some(pair);
-                                            break;
+
+                                // TIER 3 (v0.36.0): User's BYO Cloudflare R2 / Aliyun OSS / Custom S3 bucket!
+                                if let Some(ref s3cfg) = w_custom_cfg {
+                                    let http = shared_pipeline_http_client();
+                                    let obj_key = format!(
+                                        "cineecatch-tmp/{}/p{}_{}.ccenc",
+                                        &w_tid[..8],
+                                        pidx,
+                                        uuid::Uuid::new_v4().simple()
+                                    );
+                                    for retry in 0..3 {
+                                        if *w_ctrl.borrow() == TransferControl::Stopped {
+                                            return;
                                         }
-                                        Err(e) => {
-                                            last_err = e;
-                                            if last_err.contains("停止") {
-                                                return;
+                                        match s3_relay::put_encrypted_piece(
+                                            http,
+                                            s3cfg,
+                                            &obj_key,
+                                            enc_piece.clone(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(presigned_url) => {
+                                                uploaded =
+                                                    Some((presigned_url, 99, Some(obj_key)));
+                                                break;
                                             }
-                                            tokio::time::sleep(Duration::from_millis(
-                                                300 * (retry + 1) as u64,
-                                            ))
-                                            .await;
+                                            Err(e) => {
+                                                last_err = e;
+                                                tokio::time::sleep(Duration::from_millis(
+                                                    350 * (retry + 1) as u64,
+                                                ))
+                                                .await;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for retry in 0..3 {
+                                        if *w_ctrl.borrow() == TransferControl::Stopped {
+                                            return;
+                                        }
+                                        match upload_pipeline_piece_https(
+                                            &enc_piece,
+                                            worker_idx + retry,
+                                            avoid_host,
+                                            allow_post_dl,
+                                            w_ctrl.clone(),
+                                        )
+                                        .await
+                                        {
+                                            Ok((dl_url, used_host)) => {
+                                                uploaded = Some((dl_url, used_host, None));
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                last_err = e;
+                                                if last_err.contains("停止") {
+                                                    return;
+                                                }
+                                                tokio::time::sleep(Duration::from_millis(
+                                                    300 * (retry + 1) as u64,
+                                                ))
+                                                .await;
+                                            }
                                         }
                                     }
                                 }
 
                                 match uploaded {
-                                    Some((dl_url, used_host)) => {
+                                    Some((dl_url, used_host, s3_key)) => {
                                         {
                                             let mut map = w_offered.write();
                                             let prev_reup = map
@@ -3117,6 +3355,7 @@ impl CloudRoomState {
                                                     piece_sha256: piece_sha.clone(),
                                                     piece_bytes: slice.len() as u64,
                                                     host_idx: used_host,
+                                                    custom_s3_key: s3_key,
                                                     last_offered_at: Instant::now(),
                                                     reoffer_count: 0,
                                                     reupload_count: prev_reup,
@@ -3147,7 +3386,15 @@ impl CloudRoomState {
                                     }
                                     None => {
                                         if !last_err.is_empty() {
-                                            let _ = w_err_tx.send(last_err);
+                                            let friendly = if w_custom_cfg.is_none() {
+                                                format!(
+                                                    "跨网打洞未穿透当前 NAT，且免费公共中转暂不可用（{}）；建议在「软件设置 → 跨网兜底账号」配置免费 Cloudflare R2 或阿里云 OSS 即可满速直传",
+                                                    last_err
+                                                )
+                                            } else {
+                                                last_err
+                                            };
+                                            let _ = w_err_tx.send(friendly);
                                         }
                                         return;
                                     }
@@ -3234,6 +3481,24 @@ impl CloudRoomState {
                                     for p in sp.have_pieces {
                                         confirmed_pieces.insert(p);
                                         enqueued_pieces.remove(&p);
+                                        // Auto-delete confirmed encrypted piece from user's BYO R2 / Aliyun OSS bucket immediately!
+                                        if let Some(ref s3cfg) = custom_relay_for_cleanup {
+                                            let key_opt = offered_pieces
+                                                .write()
+                                                .get_mut(&p)
+                                                .and_then(|rec| rec.custom_s3_key.take());
+                                            if let Some(obj_key) = key_opt {
+                                                let cfg_del = s3cfg.clone();
+                                                tauri::async_runtime::spawn(async move {
+                                                    let _ = s3_relay::delete_object(
+                                                        shared_pipeline_http_client(),
+                                                        &cfg_del,
+                                                        &obj_key,
+                                                    )
+                                                    .await;
+                                                });
+                                            }
+                                        }
                                     }
                                     // Slide upload window forward smoothly as receiver confirms pieces!
                                     if !receiver_using_lan_pull {
@@ -3437,6 +3702,22 @@ impl CloudRoomState {
                 for h in worker_handles {
                     h.abort();
                 }
+                // Cleanup any remaining temporary encrypted pieces in user's BYO R2 / Aliyun OSS bucket!
+                if let Some(s3cfg) = custom_relay_for_cleanup {
+                    let leftover_keys: Vec<String> = offered_pieces
+                        .write()
+                        .values_mut()
+                        .filter_map(|r| r.custom_s3_key.take())
+                        .collect();
+                    if !leftover_keys.is_empty() {
+                        tauri::async_runtime::spawn(async move {
+                            let http = shared_pipeline_http_client();
+                            for k in leftover_keys {
+                                let _ = s3_relay::delete_object(http, &s3cfg, &k).await;
+                            }
+                        });
+                    }
+                }
             }
 
             self.p2p_state.remove_lan_pull(&transfer_id);
@@ -3450,16 +3731,19 @@ impl CloudRoomState {
                 }
                 let peer_display = if receiver_using_lan_pull {
                     target_label.clone()
+                } else if receiver_used_udp_p2p {
+                    format!("{} (UDP直连)", target_label)
                 } else {
                     format!("{} (跨网)", target_label)
                 };
                 log_info(
                     "transfer",
                     format!(
-                        "Stream '{}' ({} bytes, lan_pull={}) confirmed 100% by receiver in {:.2}s",
+                        "Stream '{}' ({} bytes, lan_pull={}, udp_p2p={}) confirmed 100% by receiver in {:.2}s",
                         file_name,
                         total_bytes,
                         receiver_using_lan_pull,
+                        receiver_used_udp_p2p,
                         started.elapsed().as_secs_f64()
                     ),
                 );
@@ -3476,7 +3760,7 @@ impl CloudRoomState {
                     } else {
                         self.p2p_state.push_history_pub(TransferRecord {
                             id: transfer_id,
-                            timestamp: Local::now().format("%H:%M:%S").to_string(),
+                            timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                             direction: "outgoing".to_string(),
                             peer_name: peer_display,
                             kind: kind.to_string(),
@@ -3841,7 +4125,7 @@ impl CloudRoomState {
             } else {
                 self.p2p_state.push_history_pub(TransferRecord {
                     id: transfer_id,
-                    timestamp: Local::now().format("%H:%M:%S").to_string(),
+                    timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                     direction: "outgoing".to_string(),
                     peer_name: format!("{} (跨网)", target_label),
                     kind: kind.to_string(),
@@ -4067,7 +4351,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                 }
 
                 let summary: String = text.chars().take(240).collect();
-                let now_str = Local::now().format("%H:%M:%S").to_string();
+                let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
                 st.p2p_state.update_live_clipboard(LiveClipboardState {
                     kind: if is_html { "html" } else { "text" }.to_string(),
@@ -4139,6 +4423,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                     proto_ver: CURRENT_STREAM_PROTO_VER,
                     lan_pull_active: false,
                     lan_pull_failed: false,
+                    receiver_udp_candidates: Vec::new(),
+                    udp_p2p_active: false,
+                    udp_p2p_failed: false,
                     final_sha256: None,
                     done: false,
                     error: Some("对方已停止传输".to_string()),
@@ -4241,7 +4528,7 @@ fn dispatch_decrypted_envelope_nonblocking(
             });
         }
 
-        // ===== PIPELINE & REVERSE LAN PULL PROTOCOL =====
+        // ===== PIPELINE, UDP P2P DIRECT & REVERSE LAN PULL PROTOCOL =====
         RoomEnvelope::RelayStreamProgress {
             transfer_id,
             target_sender_id,
@@ -4254,6 +4541,9 @@ fn dispatch_decrypted_envelope_nonblocking(
             proto_ver,
             lan_pull_active,
             lan_pull_failed,
+            receiver_udp_candidates,
+            udp_p2p_active,
+            udp_p2p_failed,
             final_sha256,
             done,
             error,
@@ -4273,6 +4563,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                     proto_ver,
                     lan_pull_active,
                     lan_pull_failed,
+                    receiver_udp_candidates,
+                    udp_p2p_active,
+                    udp_p2p_failed,
                     final_sha256,
                     done,
                     error,
@@ -4300,6 +4593,7 @@ fn dispatch_decrypted_envelope_nonblocking(
             sender_port,
             pull_token,
             file_key_b64,
+            sender_udp_candidates,
         } => {
             if sender_id == my_id {
                 return;
@@ -4331,6 +4625,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                         proto_ver: CURRENT_STREAM_PROTO_VER,
                         lan_pull_active: false,
                         lan_pull_failed: false,
+                        receiver_udp_candidates: Vec::new(),
+                        udp_p2p_active: false,
+                        udp_p2p_failed: false,
                         final_sha256: None,
                         done: false,
                         error: Some("对方未勾选本设备，已拒绝接收".to_string()),
@@ -4358,6 +4655,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                         proto_ver: CURRENT_STREAM_PROTO_VER,
                         lan_pull_active: false,
                         lan_pull_failed: false,
+                        receiver_udp_candidates: Vec::new(),
+                        udp_p2p_active: false,
+                        udp_p2p_failed: false,
                         final_sha256: Some(done_sha),
                         done: true,
                         error: None,
@@ -4393,6 +4693,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                             proto_ver: CURRENT_STREAM_PROTO_VER,
                             lan_pull_active: false,
                             lan_pull_failed: false,
+                            receiver_udp_candidates: Vec::new(),
+                            udp_p2p_active: false,
+                            udp_p2p_failed: false,
                             final_sha256: None,
                             done: false,
                             error: Some(fat_err),
@@ -4504,6 +4807,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                         in_progress_bytes: RwLock::new(HashMap::new()),
                         lan_pull_active: AtomicBool::new(false),
                         lan_pull_bytes: AtomicU64::new(0),
+                        udp_p2p_active: AtomicBool::new(false),
+                        udp_p2p_bytes: AtomicU64::new(0),
                         piece_key,
                         dl_semaphore: Arc::new(Semaphore::new(PIPELINE_DOWNLOAD_CONCURRENCY)),
                         last_progress_emit: parking_lot::Mutex::new(
@@ -4524,7 +4829,24 @@ fn dispatch_decrypted_envelope_nonblocking(
                     arc
                 };
 
-                // Reply handshake immediately so sender learns receiver is online & proto_ver=2
+                // v0.36.0: Discover receiver UDP candidates (STUN + LAN) when brand new & sender offered UDP candidates
+                let rx_lan_only = st.settings_state.get().lan_only_mode;
+                let filtered_sender_udp =
+                    filter_udp_candidates_for_privacy(sender_udp_candidates, rx_lan_only);
+                let (rx_udp_sock, rx_udp_cands) = if is_brand_new && !filtered_sender_udp.is_empty()
+                {
+                    match udp_p2p::bind_and_discover_udp_candidates().await {
+                        Some((sock, cands)) => (
+                            Some(sock),
+                            filter_udp_candidates_for_privacy(cands, rx_lan_only),
+                        ),
+                        None => (None, Vec::new()),
+                    }
+                } else {
+                    (None, Vec::new())
+                };
+
+                // Reply handshake immediately so sender learns receiver is online, proto_ver=3, & receiver_udp_candidates
                 // If already finalizing (merging/committing large file to disk), send a keepalive tick so sender resets idle_ticks!
                 if stream_arc.finalized.load(Ordering::Relaxed) {
                     let ka = RoomEnvelope::RelayStreamProgress {
@@ -4539,6 +4861,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                         proto_ver: CURRENT_STREAM_PROTO_VER,
                         lan_pull_active: stream_arc.lan_pull_active.load(Ordering::Relaxed),
                         lan_pull_failed: false,
+                        receiver_udp_candidates: Vec::new(),
+                        udp_p2p_active: stream_arc.udp_p2p_active.load(Ordering::Relaxed),
+                        udp_p2p_failed: false,
                         final_sha256: None,
                         done: false,
                         error: None,
@@ -4547,314 +4872,566 @@ fn dispatch_decrypted_envelope_nonblocking(
                     if let Ok(pkt) = encrypt_envelope(&k, &ka) {
                         spawn_publish_live_reliable(st.clone(), c.clone(), t.clone(), pkt, &[]);
                     }
+                } else if !rx_udp_cands.is_empty() {
+                    let hs = RoomEnvelope::RelayStreamProgress {
+                        transfer_id: stream_arc.transfer_id.clone(),
+                        target_sender_id: stream_arc.sender_id.clone(),
+                        responder_id: responder_id.clone(),
+                        confirmed_bytes: stream_arc.confirmed_bytes(),
+                        total_bytes: stream_arc.total_bytes,
+                        speed_bps: 0,
+                        have_pieces: stream_arc.compact_have_pieces_for_tick(true),
+                        failed_piece: None,
+                        proto_ver: CURRENT_STREAM_PROTO_VER,
+                        lan_pull_active: false,
+                        lan_pull_failed: false,
+                        receiver_udp_candidates: rx_udp_cands.clone(),
+                        udp_p2p_active: false,
+                        udp_p2p_failed: false,
+                        final_sha256: None,
+                        done: false,
+                        error: None,
+                        notice: None,
+                    };
+                    if let Ok(pkt) = encrypt_envelope(&k, &hs) {
+                        spawn_publish_live_reliable(st.clone(), c.clone(), t.clone(), pkt, &[]);
+                    }
                 } else {
                     stream_arc.emit_synced_progress(&st, &c, &t, &k, &responder_id, true, None);
                 }
 
-                // TIER 1B: Attempt Reverse LAN Pull outbound from Receiver -> Sender (bypasses Win10 inbound firewall!)
+                // TIER 1B (Reverse LAN Pull) -> TIER 2 (STUN + UDP Hole Punching P2P Direct)!
                 if is_brand_new {
-                    if let (Some(port), Some(token)) = (sender_port, pull_token) {
-                        if !sender_ips.is_empty() && !token.is_empty() {
-                            let pull_st = st.clone();
-                            let pull_c = c.clone();
-                            let pull_t = t.clone();
-                            let pull_k = k;
-                            let pull_resp_id = responder_id.clone();
-                            let pull_stream = stream_arc.clone();
+                    let pull_st = st.clone();
+                    let pull_c = c.clone();
+                    let pull_t = t.clone();
+                    let pull_k = k;
+                    let pull_resp_id = responder_id.clone();
+                    let pull_stream = stream_arc.clone();
 
-                            tauri::async_runtime::spawn(async move {
+                    tauri::async_runtime::spawn(async move {
+                        if let (Some(port), Some(token)) = (sender_port, pull_token) {
+                            if !sender_ips.is_empty() && !token.is_empty() {
                                 use futures_util::StreamExt;
-                                let Ok(probe_client) = reqwest::Client::builder()
+                                if let Ok(probe_client) = reqwest::Client::builder()
                                     .no_proxy()
                                     .tcp_nodelay(true)
                                     .connect_timeout(Duration::from_millis(1300))
                                     .build()
-                                else {
-                                    return;
-                                };
-
-                                // FIRST-WIN RACE (v0.32.0): connect IMMEDIATELY to the first responsive sender LAN IP (~5-15ms)
-                                // and remember winning `base_url` for 1ms direct TCP completion callback! (v0.34.0)
-                                let (win_tx, mut win_rx) =
-                                    mpsc::unbounded_channel::<(String, reqwest::Response)>();
-                                let mut probe_handles = Vec::with_capacity(sender_ips.len());
-                                for ip in sender_ips {
-                                    let cc = probe_client.clone();
-                                    let base_url = format!("http://{}:{}", ip, port);
-                                    let url = format!(
-                                        "{}/api/v1/lan-pull/{}",
-                                        base_url, pull_stream.transfer_id
-                                    );
-                                    let tok = token.clone();
-                                    let rid = pull_resp_id.clone();
-                                    let tx = win_tx.clone();
-                                    probe_handles.push(tauri::async_runtime::spawn(async move {
-                                        if let Ok(Ok(r)) = tokio::time::timeout(
-                                            Duration::from_millis(1600),
-                                            cc.get(&url)
-                                                .header("x-pull-token", tok)
-                                                .header("x-receiver-id", rid)
-                                                .send(),
-                                        )
-                                        .await
-                                        {
-                                            if r.status().is_success() {
-                                                let _ = tx.send((base_url, r));
-                                            }
-                                        }
-                                    }));
-                                }
-                                drop(win_tx);
-                                let chosen = tokio::time::timeout(
-                                    Duration::from_millis(1700),
-                                    win_rx.recv(),
-                                )
-                                .await
-                                .ok()
-                                .flatten();
-                                for h in probe_handles {
-                                    h.abort();
-                                }
-
-                                let Some((chosen_base_url, resp)) = chosen else {
-                                    // Immediately notify sender that LAN pull is unreachable so cross-network pipeline begins with ZERO extra wait!
-                                    let fail_env = RoomEnvelope::RelayStreamProgress {
-                                        transfer_id: pull_stream.transfer_id.clone(),
-                                        target_sender_id: pull_stream.sender_id.clone(),
-                                        responder_id: pull_resp_id,
-                                        confirmed_bytes: 0,
-                                        total_bytes: pull_stream.total_bytes,
-                                        speed_bps: 0,
-                                        have_pieces: pull_stream.have_pieces_vec(),
-                                        failed_piece: None,
-                                        proto_ver: CURRENT_STREAM_PROTO_VER,
-                                        lan_pull_active: false,
-                                        lan_pull_failed: true,
-                                        final_sha256: None,
-                                        done: false,
-                                        error: None,
-                                        notice: None,
-                                    };
-                                    if let Ok(pkt) = encrypt_envelope(&pull_k, &fail_env) {
-                                        spawn_publish_live_reliable(
-                                            pull_st,
-                                            pull_c,
-                                            pull_t,
-                                            pkt,
-                                            &[],
+                                {
+                                    // FIRST-WIN RACE (v0.32.0): connect IMMEDIATELY to the first responsive sender LAN IP (~5-15ms)
+                                    let (win_tx, mut win_rx) =
+                                        mpsc::unbounded_channel::<(String, reqwest::Response)>();
+                                    let mut probe_handles = Vec::with_capacity(sender_ips.len());
+                                    for ip in sender_ips {
+                                        let cc = probe_client.clone();
+                                        let base_url = format!("http://{}:{}", ip, port);
+                                        let url = format!(
+                                            "{}/api/v1/lan-pull/{}",
+                                            base_url, pull_stream.transfer_id
                                         );
-                                    }
-                                    return;
-                                };
-
-                                // Direct Gigabit LAN Pull succeeded! Immediately tell Sender to stop cloud uploading!
-                                pull_stream.lan_pull_active.store(true, Ordering::SeqCst);
-                                pull_stream.emit_synced_progress(
-                                    &pull_st,
-                                    &pull_c,
-                                    &pull_t,
-                                    &pull_k,
-                                    &pull_resp_id,
-                                    true,
-                                    None,
-                                );
-
-                                // Zero-RAM streaming receive directly to disk with 1 MB BufWriter + incremental SHA-256!
-                                // Prefer creating temp file directly inside destination directory so final rename is 0ms atomic! (v0.34.0)
-                                use tokio::io::AsyncWriteExt;
-                                let piece_dir = resume_cache_dir(&pull_st)
-                                    .join(format!("pipe_{}", pull_stream.resume_key));
-                                let _ = tokio::fs::create_dir_all(&piece_dir).await;
-                                let (temp_file, raw_out) = {
-                                    let save_dir_s = pull_st.p2p_state.profile.read().save_dir.clone();
-                                    let (dest_dir, _) = resolve_incoming_dest_dir_with_notice(
-                                        &pull_st.app_handle,
-                                        &save_dir_s,
-                                        pull_stream.target_dir.as_deref(),
-                                    )
-                                    .await;
-                                    let direct_tmp = dest_dir.join(format!(
-                                        ".lanpull_{}.cineecatch_part",
-                                        uuid::Uuid::new_v4()
-                                    ));
-                                    if let Ok(f) = tokio::fs::File::create(&direct_tmp).await {
-                                        (direct_tmp, f)
-                                    } else {
-                                        let fallback_tmp = piece_dir.join(format!(
-                                            "lanpull_{}.part",
-                                            uuid::Uuid::new_v4()
-                                        ));
-                                        let Ok(f) = tokio::fs::File::create(&fallback_tmp).await else {
-                                            pull_stream.lan_pull_active.store(false, Ordering::SeqCst);
-                                            return;
-                                        };
-                                        (fallback_tmp, f)
-                                    }
-                                };
-                                let mut writer =
-                                    tokio::io::BufWriter::with_capacity(1024 * 1024, raw_out);
-                                let mut hasher = Sha256::new();
-                                let mut written: u64 = 0;
-                                let mut body = resp.bytes_stream();
-                                let mut ok = true;
-                                loop {
-                                    match tokio::time::timeout(Duration::from_secs(20), body.next()).await {
-                                        Ok(Some(item)) => {
-                                            if pull_st
-                                                .cancelled_ids
-                                                .read()
-                                                .contains(&pull_stream.transfer_id)
+                                        let tok = token.clone();
+                                        let rid = pull_resp_id.clone();
+                                        let tx = win_tx.clone();
+                                        probe_handles.push(tauri::async_runtime::spawn(async move {
+                                            if let Ok(Ok(r)) = tokio::time::timeout(
+                                                Duration::from_millis(1500),
+                                                cc.get(&url)
+                                                    .header("x-pull-token", tok)
+                                                    .header("x-receiver-id", rid)
+                                                    .send(),
+                                            )
+                                            .await
                                             {
-                                                drop(writer);
-                                                let _ = tokio::fs::remove_file(&temp_file).await;
-                                                return;
-                                            }
-                                            match item {
-                                                Ok(b) => {
-                                                    hasher.update(&b);
-                                                    if writer.write_all(&b).await.is_err() {
-                                                        ok = false;
-                                                        break;
-                                                    }
-                                                    written += b.len() as u64;
-                                                    pull_stream
-                                                        .lan_pull_bytes
-                                                        .store(written, Ordering::Relaxed);
-                                                    pull_stream.emit_synced_progress(
-                                                        &pull_st,
-                                                        &pull_c,
-                                                        &pull_t,
-                                                        &pull_k,
-                                                        &pull_resp_id,
-                                                        false,
-                                                        None,
-                                                    );
+                                                if r.status().is_success() {
+                                                    let _ = tx.send((base_url, r));
                                                 }
+                                            }
+                                        }));
+                                    }
+                                    drop(win_tx);
+                                    let chosen = tokio::time::timeout(
+                                        Duration::from_millis(1600),
+                                        win_rx.recv(),
+                                    )
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    for h in probe_handles {
+                                        h.abort();
+                                    }
+
+                                    if let Some((chosen_base_url, resp)) = chosen {
+                                        // Direct Gigabit LAN Pull succeeded! Immediately tell Sender to stop cloud uploading!
+                                        pull_stream.lan_pull_active.store(true, Ordering::SeqCst);
+                                        pull_stream.emit_synced_progress(
+                                            &pull_st,
+                                            &pull_c,
+                                            &pull_t,
+                                            &pull_k,
+                                            &pull_resp_id,
+                                            true,
+                                            None,
+                                        );
+
+                                        use tokio::io::AsyncWriteExt;
+                                        let piece_dir = resume_cache_dir(&pull_st)
+                                            .join(format!("pipe_{}", pull_stream.resume_key));
+                                        let _ = tokio::fs::create_dir_all(&piece_dir).await;
+                                        let (temp_file, raw_out) = {
+                                            let save_dir_s =
+                                                pull_st.p2p_state.profile.read().save_dir.clone();
+                                            let (dest_dir, _) =
+                                                resolve_incoming_dest_dir_with_notice(
+                                                    &pull_st.app_handle,
+                                                    &save_dir_s,
+                                                    pull_stream.target_dir.as_deref(),
+                                                )
+                                                .await;
+                                            let direct_tmp = dest_dir.join(format!(
+                                                ".lanpull_{}.cineecatch_part",
+                                                uuid::Uuid::new_v4()
+                                            ));
+                                            if let Ok(f) = tokio::fs::File::create(&direct_tmp).await
+                                            {
+                                                (direct_tmp, f)
+                                            } else {
+                                                let fallback_tmp = piece_dir.join(format!(
+                                                    "lanpull_{}.part",
+                                                    uuid::Uuid::new_v4()
+                                                ));
+                                                let Ok(f) =
+                                                    tokio::fs::File::create(&fallback_tmp).await
+                                                else {
+                                                    pull_stream
+                                                        .lan_pull_active
+                                                        .store(false, Ordering::SeqCst);
+                                                    return;
+                                                };
+                                                (fallback_tmp, f)
+                                            }
+                                        };
+                                        let mut writer = tokio::io::BufWriter::with_capacity(
+                                            1024 * 1024,
+                                            raw_out,
+                                        );
+                                        let mut hasher = Sha256::new();
+                                        let mut written: u64 = 0;
+                                        let mut body = resp.bytes_stream();
+                                        let mut ok = true;
+                                        loop {
+                                            match tokio::time::timeout(
+                                                Duration::from_secs(20),
+                                                body.next(),
+                                            )
+                                            .await
+                                            {
+                                                Ok(Some(item)) => {
+                                                    if pull_st
+                                                        .cancelled_ids
+                                                        .read()
+                                                        .contains(&pull_stream.transfer_id)
+                                                    {
+                                                        drop(writer);
+                                                        let _ =
+                                                            tokio::fs::remove_file(&temp_file)
+                                                                .await;
+                                                        return;
+                                                    }
+                                                    match item {
+                                                        Ok(b) => {
+                                                            hasher.update(&b);
+                                                            if writer.write_all(&b).await.is_err() {
+                                                                ok = false;
+                                                                break;
+                                                            }
+                                                            written += b.len() as u64;
+                                                            pull_stream
+                                                                .lan_pull_bytes
+                                                                .store(written, Ordering::Relaxed);
+                                                            pull_stream.emit_synced_progress(
+                                                                &pull_st,
+                                                                &pull_c,
+                                                                &pull_t,
+                                                                &pull_k,
+                                                                &pull_resp_id,
+                                                                false,
+                                                                None,
+                                                            );
+                                                        }
+                                                        Err(_) => {
+                                                            ok = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                Ok(None) => break,
                                                 Err(_) => {
                                                     ok = false;
                                                     break;
                                                 }
                                             }
                                         }
-                                        Ok(None) => break,
-                                        Err(_) => {
+
+                                        if ok && writer.flush().await.is_err() {
                                             ok = false;
-                                            break;
+                                        }
+                                        drop(writer);
+
+                                        if !ok || written != pull_stream.total_bytes {
+                                            let _ = tokio::fs::remove_file(&temp_file).await;
+                                            pull_stream
+                                                .lan_pull_active
+                                                .store(false, Ordering::SeqCst);
+                                            pull_stream
+                                                .lan_pull_bytes
+                                                .store(0, Ordering::Relaxed);
+                                            let err_msg = format!(
+                                                "局域网反向拉取中断 ({} / {} bytes)",
+                                                written, pull_stream.total_bytes
+                                            );
+                                            log_warn("transfer", err_msg.clone());
+                                            if !pull_stream.is_auto_sync {
+                                                let _ = pull_st.app_handle.emit(
+                                                    "p2p://progress",
+                                                    TransferProgressPayload {
+                                                        transfer_id: pull_stream
+                                                            .transfer_id
+                                                            .clone(),
+                                                        file_name: pull_stream.file_name.clone(),
+                                                        direction: "incoming".to_string(),
+                                                        transferred_bytes: 0,
+                                                        total_bytes: pull_stream.total_bytes,
+                                                        percent: 0.0,
+                                                        speed_bps: 0,
+                                                        status: "error".to_string(),
+                                                    },
+                                                );
+                                            }
+                                            pull_st
+                                                .stream_receives
+                                                .write()
+                                                .remove(&pull_stream.transfer_id);
+                                            pull_st
+                                                .active_controls
+                                                .write()
+                                                .remove(&pull_stream.transfer_id);
+                                            spawn_post_lan_pull_done(
+                                                chosen_base_url,
+                                                token,
+                                                pull_stream.transfer_id.clone(),
+                                                LanPullDoneNotice {
+                                                    responder_id: pull_resp_id.clone(),
+                                                    confirmed_bytes: 0,
+                                                    final_sha256: None,
+                                                    done: false,
+                                                    error: Some(err_msg.clone()),
+                                                    notice: None,
+                                                },
+                                            );
+                                            let err_env = RoomEnvelope::RelayStreamProgress {
+                                                transfer_id: pull_stream.transfer_id.clone(),
+                                                target_sender_id: pull_stream.sender_id.clone(),
+                                                responder_id: pull_resp_id,
+                                                confirmed_bytes: 0,
+                                                total_bytes: pull_stream.total_bytes,
+                                                speed_bps: 0,
+                                                have_pieces: Vec::new(),
+                                                failed_piece: None,
+                                                proto_ver: CURRENT_STREAM_PROTO_VER,
+                                                lan_pull_active: false,
+                                                lan_pull_failed: true,
+                                                receiver_udp_candidates: Vec::new(),
+                                                udp_p2p_active: false,
+                                                udp_p2p_failed: false,
+                                                final_sha256: None,
+                                                done: false,
+                                                error: Some(err_msg),
+                                                notice: None,
+                                            };
+                                            if let Ok(pkt) = encrypt_envelope(&pull_k, &err_env) {
+                                                spawn_publish_live_reliable(
+                                                    pull_st,
+                                                    pull_c,
+                                                    pull_t,
+                                                    pkt,
+                                                    &[350],
+                                                );
+                                            }
+                                            return;
+                                        }
+
+                                        if pull_stream
+                                            .finalized
+                                            .compare_exchange(
+                                                false,
+                                                true,
+                                                Ordering::SeqCst,
+                                                Ordering::SeqCst,
+                                            )
+                                            .is_err()
+                                        {
+                                            let _ = tokio::fs::remove_file(&temp_file).await;
+                                            return;
+                                        }
+
+                                        let actual_sha = hex::encode(hasher.finalize());
+                                        let _ = finalize_incoming_stream_file(
+                                            &pull_st,
+                                            &pull_c,
+                                            &pull_t,
+                                            &pull_k,
+                                            &pull_resp_id,
+                                            &pull_stream,
+                                            &temp_file,
+                                            &actual_sha,
+                                            written,
+                                            &piece_dir,
+                                            Some((chosen_base_url, token)),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Immediately tell Sender that Reverse LAN Pull is unreachable AND include `rx_udp_cands`
+                        // so Sender immediately starts simultaneous Tier 2 UDP Hole Punching!
+                        let fail_env = RoomEnvelope::RelayStreamProgress {
+                            transfer_id: pull_stream.transfer_id.clone(),
+                            target_sender_id: pull_stream.sender_id.clone(),
+                            responder_id: pull_resp_id.clone(),
+                            confirmed_bytes: 0,
+                            total_bytes: pull_stream.total_bytes,
+                            speed_bps: 0,
+                            have_pieces: pull_stream.have_pieces_vec(),
+                            failed_piece: None,
+                            proto_ver: CURRENT_STREAM_PROTO_VER,
+                            lan_pull_active: false,
+                            lan_pull_failed: true,
+                            receiver_udp_candidates: rx_udp_cands,
+                            udp_p2p_active: false,
+                            udp_p2p_failed: false,
+                            final_sha256: None,
+                            done: false,
+                            error: None,
+                            notice: None,
+                        };
+                        if let Ok(pkt) = encrypt_envelope(&pull_k, &fail_env) {
+                            spawn_publish_live_reliable(
+                                pull_st.clone(),
+                                pull_c.clone(),
+                                pull_t.clone(),
+                                pkt,
+                                &[],
+                            );
+                        }
+
+                        // TIER 2 (v0.36.0): Simultaneous STUN + UDP Hole Punching P2P Direct!
+                        if let Some(udp_sock) = rx_udp_sock {
+                            if !filtered_sender_udp.is_empty()
+                                && !pull_stream.finalized.load(Ordering::Relaxed)
+                            {
+                                let t_uuid = uuid::Uuid::parse_str(&pull_stream.transfer_id)
+                                    .unwrap_or_else(|_| uuid::Uuid::new_v4());
+                                let (_ct, crx) = watch::channel(TransferControl::Running);
+                                if let Some(punched_sender) = udp_p2p::punch_udp_tunnel(
+                                    &udp_sock,
+                                    &pull_stream.piece_key,
+                                    t_uuid.as_bytes(),
+                                    &filtered_sender_udp,
+                                    2500,
+                                    crx,
+                                )
+                                .await
+                                {
+                                    if pull_stream.finalized.load(Ordering::Relaxed)
+                                        || pull_st
+                                            .cancelled_ids
+                                            .read()
+                                            .contains(&pull_stream.transfer_id)
+                                    {
+                                        return;
+                                    }
+                                    pull_stream.udp_p2p_active.store(true, Ordering::SeqCst);
+                                    log_info(
+                                        "transfer",
+                                        format!(
+                                            "Receiver Tier 2 UDP P2P Direct connected to {} for '{}'",
+                                            punched_sender, pull_stream.file_name
+                                        ),
+                                    );
+                                    let piece_dir = resume_cache_dir(&pull_st)
+                                        .join(format!("pipe_{}", pull_stream.resume_key));
+                                    let _ = tokio::fs::create_dir_all(&piece_dir).await;
+                                    let temp_file = {
+                                        let save_dir_s =
+                                            pull_st.p2p_state.profile.read().save_dir.clone();
+                                        let (dest_dir, _) =
+                                            resolve_incoming_dest_dir_with_notice(
+                                                &pull_st.app_handle,
+                                                &save_dir_s,
+                                                pull_stream.target_dir.as_deref(),
+                                            )
+                                            .await;
+                                        let direct_tmp = dest_dir.join(format!(
+                                            ".udpp2p_{}.cineecatch_part",
+                                            uuid::Uuid::new_v4()
+                                        ));
+                                        if tokio::fs::File::create(&direct_tmp).await.is_ok() {
+                                            direct_tmp
+                                        } else {
+                                            piece_dir.join(format!(
+                                                "udpp2p_{}.part",
+                                                uuid::Uuid::new_v4()
+                                            ))
+                                        }
+                                    };
+
+                                    let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
+                                    let cancel_st = pull_st.clone();
+                                    let cancel_tid = pull_stream.transfer_id.clone();
+                                    let cancel_watcher = tauri::async_runtime::spawn(async move {
+                                        loop {
+                                            tokio::time::sleep(Duration::from_millis(120)).await;
+                                            if cancel_st.cancelled_ids.read().contains(&cancel_tid)
+                                            {
+                                                let _ = cancel_tx.send(());
+                                                break;
+                                            }
+                                            if !cancel_st
+                                                .stream_receives
+                                                .read()
+                                                .contains_key(&cancel_tid)
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    });
+
+                                    let prog_st = pull_st.clone();
+                                    let prog_stream = pull_stream.clone();
+                                    let recv_res = udp_p2p::udp_recv_stream(
+                                        udp_sock.clone(),
+                                        punched_sender,
+                                        pull_stream.piece_key,
+                                        *t_uuid.as_bytes(),
+                                        pull_stream.total_bytes,
+                                        &temp_file,
+                                        cancel_rx,
+                                        move |rec_b, spd| {
+                                            prog_stream
+                                                .udp_p2p_bytes
+                                                .store(rec_b, Ordering::Relaxed);
+                                            if !prog_stream.is_auto_sync {
+                                                let pct = if prog_stream.total_bytes > 0 {
+                                                    ((rec_b as f64 / prog_stream.total_bytes as f64)
+                                                        * 99.5)
+                                                        .min(99.5)
+                                                        as f32
+                                                } else {
+                                                    0.0
+                                                };
+                                                let _ = prog_st.app_handle.emit(
+                                                    "p2p://progress",
+                                                    TransferProgressPayload {
+                                                        transfer_id: prog_stream
+                                                            .transfer_id
+                                                            .clone(),
+                                                        file_name: prog_stream.file_name.clone(),
+                                                        direction: "incoming".to_string(),
+                                                        transferred_bytes: rec_b,
+                                                        total_bytes: prog_stream.total_bytes,
+                                                        percent: pct,
+                                                        speed_bps: spd,
+                                                        status: "transferring".to_string(),
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .await;
+                                    cancel_watcher.abort();
+
+                                    match recv_res {
+                                        Ok((actual_sha, written)) => {
+                                            if pull_stream
+                                                .finalized
+                                                .compare_exchange(
+                                                    false,
+                                                    true,
+                                                    Ordering::SeqCst,
+                                                    Ordering::SeqCst,
+                                                )
+                                                .is_ok()
+                                            {
+                                                let fin_res = finalize_incoming_stream_file(
+                                                    &pull_st,
+                                                    &pull_c,
+                                                    &pull_t,
+                                                    &pull_k,
+                                                    &pull_resp_id,
+                                                    &pull_stream,
+                                                    &temp_file,
+                                                    &actual_sha,
+                                                    written,
+                                                    &piece_dir,
+                                                    None,
+                                                )
+                                                .await;
+                                                match fin_res {
+                                                    Ok(notice) => {
+                                                        udp_p2p::send_udp_done_ack(
+                                                            &udp_sock,
+                                                            punched_sender,
+                                                            &pull_stream.piece_key,
+                                                            t_uuid.as_bytes(),
+                                                            true,
+                                                            written,
+                                                            &actual_sha,
+                                                            notice.as_deref(),
+                                                        )
+                                                        .await;
+                                                    }
+                                                    Err(e) => {
+                                                        udp_p2p::send_udp_done_ack(
+                                                            &udp_sock,
+                                                            punched_sender,
+                                                            &pull_stream.piece_key,
+                                                            t_uuid.as_bytes(),
+                                                            false,
+                                                            0,
+                                                            "",
+                                                            Some(&e),
+                                                        )
+                                                        .await;
+                                                    }
+                                                }
+                                            } else {
+                                                let _ = tokio::fs::remove_file(&temp_file).await;
+                                            }
+                                            return;
+                                        }
+                                        Err(err_s) => {
+                                            let _ = tokio::fs::remove_file(&temp_file).await;
+                                            pull_stream
+                                                .udp_p2p_active
+                                                .store(false, Ordering::SeqCst);
+                                            pull_stream.udp_p2p_bytes.store(0, Ordering::Relaxed);
+                                            log_warn(
+                                                "transfer",
+                                                format!("Receiver UDP P2P aborted: {}", err_s),
+                                            );
+                                            if err_s.contains("停止") {
+                                                return;
+                                            }
                                         }
                                     }
                                 }
-
-                                if ok && writer.flush().await.is_err() {
-                                    ok = false;
-                                }
-                                drop(writer);
-
-                                if !ok || written != pull_stream.total_bytes {
-                                    let _ = tokio::fs::remove_file(&temp_file).await;
-                                    pull_stream.lan_pull_active.store(false, Ordering::SeqCst);
-                                    pull_stream.lan_pull_bytes.store(0, Ordering::Relaxed);
-                                    let err_msg = format!(
-                                        "局域网反向拉取中断 ({} / {} bytes)",
-                                        written, pull_stream.total_bytes
-                                    );
-                                    log_warn("transfer", err_msg.clone());
-                                    if !pull_stream.is_auto_sync {
-                                        let _ = pull_st.app_handle.emit(
-                                            "p2p://progress",
-                                            TransferProgressPayload {
-                                                transfer_id: pull_stream.transfer_id.clone(),
-                                                file_name: pull_stream.file_name.clone(),
-                                                direction: "incoming".to_string(),
-                                                transferred_bytes: 0,
-                                                total_bytes: pull_stream.total_bytes,
-                                                percent: 0.0,
-                                                speed_bps: 0,
-                                                status: "error".to_string(),
-                                            },
-                                        );
-                                    }
-                                    pull_st
-                                        .stream_receives
-                                        .write()
-                                        .remove(&pull_stream.transfer_id);
-                                    pull_st
-                                        .active_controls
-                                        .write()
-                                        .remove(&pull_stream.transfer_id);
-                                    spawn_post_lan_pull_done(
-                                        chosen_base_url,
-                                        token,
-                                        pull_stream.transfer_id.clone(),
-                                        LanPullDoneNotice {
-                                            responder_id: pull_resp_id.clone(),
-                                            confirmed_bytes: 0,
-                                            final_sha256: None,
-                                            done: false,
-                                            error: Some(err_msg.clone()),
-                                            notice: None,
-                                        },
-                                    );
-                                    let err_env = RoomEnvelope::RelayStreamProgress {
-                                        transfer_id: pull_stream.transfer_id.clone(),
-                                        target_sender_id: pull_stream.sender_id.clone(),
-                                        responder_id: pull_resp_id,
-                                        confirmed_bytes: 0,
-                                        total_bytes: pull_stream.total_bytes,
-                                        speed_bps: 0,
-                                        have_pieces: Vec::new(),
-                                        failed_piece: None,
-                                        proto_ver: CURRENT_STREAM_PROTO_VER,
-                                        lan_pull_active: false,
-                                        lan_pull_failed: true,
-                                        final_sha256: None,
-                                        done: false,
-                                        error: Some(err_msg),
-                                        notice: None,
-                                    };
-                                    if let Ok(pkt) = encrypt_envelope(&pull_k, &err_env) {
-                                        spawn_publish_live_reliable(
-                                            pull_st,
-                                            pull_c,
-                                            pull_t,
-                                            pkt,
-                                            &[350],
-                                        );
-                                    }
-                                    return;
-                                }
-
-                                if pull_stream
-                                    .finalized
-                                    .compare_exchange(
-                                        false,
-                                        true,
-                                        Ordering::SeqCst,
-                                        Ordering::SeqCst,
-                                    )
-                                    .is_err()
-                                {
-                                    let _ = tokio::fs::remove_file(&temp_file).await;
-                                    return;
-                                }
-
-                                let actual_sha = hex::encode(hasher.finalize());
-                                finalize_incoming_stream_file(
-                                    &pull_st,
-                                    &pull_c,
-                                    &pull_t,
-                                    &pull_k,
-                                    &pull_resp_id,
-                                    &pull_stream,
-                                    &temp_file,
-                                    &actual_sha,
-                                    written,
-                                    &piece_dir,
-                                    Some((chosen_base_url, token)),
-                                )
-                                .await;
-                            });
+                            }
                         }
-                    }
+                    });
                 }
             });
         }
@@ -4895,6 +5472,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                         proto_ver: CURRENT_STREAM_PROTO_VER,
                         lan_pull_active: false,
                         lan_pull_failed: false,
+                        receiver_udp_candidates: Vec::new(),
+                        udp_p2p_active: false,
+                        udp_p2p_failed: false,
                         final_sha256: Some(done_sha),
                         done: true,
                         error: None,
@@ -4913,6 +5493,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                 return;
             };
             if stream_arc.lan_pull_active.load(Ordering::Relaxed)
+                || stream_arc.udp_p2p_active.load(Ordering::Relaxed)
                 || stream_arc.finalized.load(Ordering::Relaxed)
             {
                 return;
@@ -4931,6 +5512,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                     proto_ver: CURRENT_STREAM_PROTO_VER,
                     lan_pull_active: false,
                     lan_pull_failed: false,
+                    receiver_udp_candidates: Vec::new(),
+                    udp_p2p_active: false,
+                    udp_p2p_failed: false,
                     final_sha256: None,
                     done: false,
                     error: None,
@@ -5211,6 +5795,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                             proto_ver: CURRENT_STREAM_PROTO_VER,
                             lan_pull_active: false,
                             lan_pull_failed: false,
+                            receiver_udp_candidates: Vec::new(),
+                            udp_p2p_active: false,
+                            udp_p2p_failed: false,
                             final_sha256: None,
                             done: false,
                             error: Some(err_msg),
@@ -5243,6 +5830,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                             proto_ver: CURRENT_STREAM_PROTO_VER,
                             lan_pull_active: false,
                             lan_pull_failed: false,
+                            receiver_udp_candidates: Vec::new(),
+                            udp_p2p_active: false,
+                            udp_p2p_failed: false,
                             final_sha256: None,
                             done: false,
                             error: Some(format!("合并文件线程异常: {}", e)),
@@ -5261,7 +5851,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                     }
                 };
 
-                finalize_incoming_stream_file(
+                let _ = finalize_incoming_stream_file(
                     &dl_state,
                     &dl_client,
                     &dl_topic,
@@ -5480,7 +6070,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                     let p = dl_state.p2p_state.profile.read();
                     (p.auto_apply_clipboard, p.save_dir.clone())
                 };
-                let now_str = Local::now().format("%H:%M:%S").to_string();
+                let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 let mut fallback_notice: Option<String> = None;
 
                 if kind == "image" {
@@ -5698,7 +6288,7 @@ async fn try_finalize_assembly_if_complete(
         let p = state.p2p_state.profile.read();
         (p.auto_apply_clipboard, p.save_dir.clone())
     };
-    let now_str = Local::now().format("%H:%M:%S").to_string();
+    let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut fallback_notice: Option<String> = None;
 
     if asm.kind == "image" {

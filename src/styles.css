@@ -4029,17 +4029,22 @@ select.mini-select:focus {
     #38bdf8,
     #4f8cff,
     #8b5cf6,
-    #ec4899,
     #38bdf8
   );
-  background-size: 240% 100%;
-  animation: progFlowShift 3.6s linear infinite;
+  background-size: 100% 100%;
+  animation: none;
   -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
   -webkit-mask-composite: xor;
   mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
   mask-composite: exclude;
   pointer-events: none;
   z-index: 1;
+}
+
+/* Reserve flowing gradient border ONLY for actively running file transfer progress banners (Item #9: 0% idle GPU!) */
+.transfer-progress-banner.flowing-active-border::before {
+  background-size: 240% 100%;
+  animation: progFlowShift 3.6s linear infinite;
 }
 
 .beam-textarea-wrap {
@@ -4489,18 +4494,193 @@ select.mini-select:focus {
     linear-gradient(
       90deg,
       #38bdf8 0%,
-      #60a5fa 20%,
-      #818cf8 40%,
-      #c084fc 60%,
-      #f0abfc 78%,
-      #38bdf8 100%
+      #60a5fa 32%,
+      #818cf8 66%,
+      #c084fc 100%
     ) !important;
   background-origin: padding-box, padding-box, border-box !important;
   background-clip: padding-box, padding-box, border-box !important;
-  background-size: 100% 100%, 100% 100%, 240% 100% !important;
+  background-size: 100% 100%, 100% 100%, 100% 100% !important;
   background-color: transparent !important;
-  animation: progFlowShift 4.2s linear infinite !important;
+  animation: none !important;
   box-shadow: none !important;
+}
+
+/* v0.36.0 Item #3: Drag-hover glow ONLY on mutually checked active peer cards;
+   Unchecked / non-mutual peer cards shift purple -> blue with ZERO glow! */
+.peer-grid.peer-grid-uniform .peer-item.mutual-flowing.drop-active {
+  border: 2px solid #38bdf8 !important;
+  background-image: none !important;
+  background: rgba(56, 189, 248, 0.16) !important;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.42), 0 8px 24px rgba(79, 140, 255, 0.30) !important;
+  animation: none !important;
+  opacity: 1 !important;
+  transform: translateY(-1px) scale(1.01);
+}
+
+.peer-grid.peer-grid-uniform .peer-item.unchecked.drop-active,
+.peer-grid.peer-grid-uniform .peer-item.peer-invited.drop-active,
+.peer-grid.peer-grid-uniform .peer-item.peer-waiting.drop-active {
+  border: 1.5px solid #4f8cff !important;
+  background-image: none !important;
+  background: rgba(79, 140, 255, 0.14) !important;
+  box-shadow: none !important;
+  animation: none !important;
+  opacity: 1 !important;
+  transform: none !important;
+}
+
+.peer-drop-warn-hint {
+  color: #3b82f6 !important;
+  font-weight: 600;
+  font-size: 11px;
+}
+
+/* v0.36.0 Item #9: Pause ALL CSS animations & transitions immediately when window is hidden/minimized to tray! */
+html[data-window-hidden="true"] *,
+html[data-window-hidden="true"] *::before,
+html[data-window-hidden="true"] *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+
+/* v0.36.0 Item #2: Standard Mode Capture Overlay Quick OCR Floating Result Popup */
+.overlay-quick-ocr-popup {
+  position: fixed;
+  z-index: 60;
+  background: rgba(15, 23, 42, 0.94);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(96, 165, 250, 0.42);
+  border-radius: 12px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+  padding: 8px 10px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  color: #f8fafc;
+  user-select: text !important;
+  -webkit-user-select: text !important;
+}
+
+.quick-ocr-popup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.quick-ocr-popup-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: #93c5fd;
+  min-width: 0;
+}
+
+.quick-ocr-status-msg {
+  color: #cbd5e1;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 250px;
+}
+
+.quick-ocr-close-btn {
+  width: 24px !important;
+  height: 24px !important;
+  padding: 0 !important;
+}
+
+.quick-ocr-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 118px;
+  max-height: 280px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(2, 6, 23, 0.72);
+  color: #f8fafc;
+  padding: 8px 9px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  font-family: inherit;
+  outline: none;
+  user-select: text !important;
+  -webkit-user-select: text !important;
+}
+
+.quick-ocr-textarea:focus {
+  border-color: #60a5fa;
+}
+
+.quick-ocr-popup-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* v0.36.0 Item #6: Full-width bottom Transfer History File button & BYO Cloud Fallback Card */
+.history-more-file-btn {
+  width: 100%;
+  margin-top: 8px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-input);
+  background: var(--bg-sunken);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.history-more-file-btn:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+  background: rgba(79, 140, 255, 0.08);
+}
+
+.byo-relay-card {
+  margin-top: 9px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.byo-provider-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.byo-provider-tab {
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid var(--border-input);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.byo-provider-tab.active {
+  border-color: var(--accent);
+  background: rgba(79, 140, 255, 0.16);
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 .peer-grid.peer-grid-uniform .peer-item.mutual-flowing::before {

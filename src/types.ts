@@ -32,6 +32,13 @@ export interface AppSettings {
   auto_apply_clipboard?: boolean;
   auto_sync_clipboard?: boolean;
   lan_only_mode?: boolean;
+  custom_relay_provider?: "none" | "cloudflare_r2" | "aliyun_oss" | "s3_custom";
+  custom_s3_endpoint?: string;
+  custom_s3_bucket?: string;
+  custom_s3_region?: string;
+  custom_s3_access_key?: string;
+  custom_s3_secret_key?: string;
+  max_history_display?: number;
 }
 
 export interface LiveClipboardState {

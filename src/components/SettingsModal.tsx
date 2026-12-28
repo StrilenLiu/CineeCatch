@@ -4,6 +4,7 @@ import {
   Bot,
   CheckCircle2,
   ClipboardPaste,
+  Cloud,
   Cpu,
   Download,
   Eye,
@@ -52,6 +53,7 @@ import {
   cloudGetStatus,
   cloudJoinRoom,
   cloudLeaveRoom,
+  cloudTestCustomRelay,
   copyTextToClipboard,
   exportAppLogsText,
   getAppLogs,
@@ -120,6 +122,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [roomInput, setRoomInput] = useState("");
   const [showPassphrase, setShowPassphrase] = useState(false);
   const [joiningRoom, setJoiningRoom] = useState(false);
+
+  // BYO Cross-Network Fallback (Cloudflare R2 / Aliyun OSS / Custom S3) state (v0.36.0 Item #1)
+  const [showS3Secret, setShowS3Secret] = useState(false);
+  const [testingS3, setTestingS3] = useState(false);
+  const [s3TestMsg, setS3TestMsg] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   // OCR Engine & AI Vision config (Moved from OcrView per Item #10)
   const [ocrCaps, setOcrCaps] = useState<OcrCapabilities | null>(null);
@@ -225,8 +235,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (!open) return;
     setForm(settings);
-    // Always re-mask room passphrase & AI API Key when reopening Settings
+    // Always re-mask room passphrase, S3 Secret & AI API Key when reopening Settings
     setShowPassphrase(false);
+    setShowS3Secret(false);
+    setS3TestMsg(null);
     setShowAiKey(false);
     setAiTestMsg(null);
     // Load OCR engine preferences from localStorage (Item #10)
@@ -531,7 +543,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.35.0)
+            (v0.36.0)
           </h3>
         </div>
 
@@ -633,8 +645,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   ? "仅限局域网直连（禁用公网中转）"
                   : "LAN-Only Direct Mode (Disable Public Relay)";
                 const lanOnlyTooltip = isZh
-                  ? "禁用公网中转\n同局域网直传（不限大小）：同网段优先自动直连，文件内容不经过任何公网中转站且不设大小上限（仅检测 FAT32 及以下分区 4GB 上限）。\n跨公网中转说明（关闭此开关时启用）：跨公网 >128KB 文件会在本地用 PBKDF2-HMAC-SHA256 + 每文件独立随机密钥 + AES-256-GCM 端到端加密分片后经免费临时节点（temp.sh / tmpfiles.org / litterbox，上限 2GB、过期自动销毁）中转，第三方仅见乱码密文与传输元数据，看不到文件名和内容。涉密或企业内网文件建议开启此开关彻底禁止公网中转。"
-                  : "Disable Public Relay\nUnlimited LAN Direct: Same-LAN transfers stream directly with zero public relay traffic and no file-size cap (only guarding against the 4 GB FAT32 partition limit).\nPublic Relay Transparency (when OFF): Cross-network transfers >128 KB are encrypted locally with PBKDF2-HMAC-SHA256 + per-file random key + AES-256-GCM into temporary auto-expiring public relays (temp.sh / tmpfiles.org / litterbox, up to 2 GB). Relays see only opaque ciphertext and transport metadata—never filenames or content. Enable LAN-Only Mode above to strictly block all public relay uploads for confidential/intranet files.";
+                  ? "禁用公网中转\n1. 同局域网直传（不限大小）：同网段优先自动直连，不经任何公网节点（仅检测 FAT32 4GB 上限）。\n2. 免费 UDP 打洞直连（跨网段/跨路由首选）：跨 Wi-Fi/有线网段或跨公网优先自动 STUN + UDP 端到端加密直连打洞，不经过第三方服务器。\n3. 跨网兜底账号（可选）：若遇对称 NAT 无法打洞，优先使用您在下方配置的自有 Cloudflare R2 / 阿里云 OSS（传完自动删除密文分片，接收方免填账号）。涉密场景建议开启上方开关彻底禁止公网出站。"
+                  : "Disable Public Relay\n1. Unlimited LAN Direct: Same-LAN transfers stream directly with zero internet traffic.\n2. Free STUN + UDP Hole Punching P2P Direct: Cross-subnet & cross-network transfers automatically punch direct AES-256-GCM UDP tunnels with zero third-party server traffic.\n3. Optional BYO Cloud Fallback: When symmetric NAT blocks UDP punching, uses your own Cloudflare R2 / Aliyun OSS bucket (receiver needs zero credentials; encrypted pieces auto-delete immediately). Turn ON LAN-Only Mode above to strictly block all internet relays.";
                 return (
                   <div className="relay-privacy-callout" title={lanOnlyTooltip}>
                     <div className="relay-privacy-toggle-row">
@@ -665,37 +677,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         {platform.is_mobile && isCompact ? (
                           isZh ? (
                             <>
-                              <p>• 局域网直传不限大小，免公网中转</p>
+                              <p>• 优先局域网与免费 UDP 直连打洞</p>
                               <p>• 开启后禁公网中转，适合涉密文件</p>
                             </>
                           ) : (
                             <>
-                              <p>• Unlimited LAN direct transfer</p>
+                              <p>• LAN & free UDP P2P direct first</p>
                               <p>• Blocks public relay for privacy</p>
                             </>
                           )
                         ) : isZh ? (
                           <>
                             <p>
-                              <strong>• 同局域网直传（不限大小）</strong>：同一局域网下优先自动直连（正向推送 / 反向拉取），文件内容<strong>不经过任何公网中转站</strong>且不设单文件大小上限（仅当目标目录所在分区为 FAT32 及以下时检测并提示 4GB 上限）。
+                              <strong>• 优先直连（不限大小）</strong>：同局域网优先自动直连（正向推送 / 反向拉取），跨网段优先自动 <strong>STUN + UDP 打洞端到端加密直连</strong>，文件内容<strong>不经过任何第三方服务器</strong>（仅检测 FAT32 4GB 分区上限）。
                             </p>
                             <p>
-                              <strong>• 跨公网中转说明（关闭此开关时启用）</strong>：跨公网传输 &gt;128KB 文件会先在本地使用{" "}
-                              <strong>PBKDF2-HMAC-SHA256 + 每文件独立随机密钥 + AES-256-GCM</strong>{" "}
-                              端到端加密分片，再经公共免费临时节点（<code>temp.sh</code> /{" "}
-                              <code>tmpfiles.org</code> / <code>litterbox</code>，单文件上限 2GB、过期自动销毁）中转；第三方节点仅见随机乱码密文与传输元数据（IP/大小/时间），<strong>无法看到文件名与内容</strong>。建议使用 12 位以上复杂口令；若传输公司涉密或严禁出内网文件，请开启上方开关彻底禁止公网中转。
+                              <strong>• 跨网兜底（关闭此开关时启用）</strong>：仅当遭遇严格对称 NAT 导致打洞无法穿透时，优先通过您在下方配置的自有 <strong>Cloudflare R2（国外免费）或阿里云 OSS（国内高速）</strong> 端到端 AES-256-GCM 密文分片中转，接收方免配置且传完自动删除云端分片。涉密或严禁出内网文件请开启上方开关。
                             </p>
                           </>
                         ) : (
                           <>
                             <p>
-                              <strong>• Unlimited LAN Direct</strong>: Devices on the same LAN transfer directly (forward push / reverse pull) without touching any public file relay and with <strong>no file-size cap</strong> (only guarding against the 4 GB FAT32 partition limit).
+                              <strong>• Direct First (No Size Cap)</strong>: Same-LAN HTTP push/pull first, then automatic <strong>STUN + UDP Hole Punching P2P Direct</strong> with AES-256-GCM encryption—zero third-party servers (only guards 4 GB FAT32 partition limit).
                             </p>
                             <p>
-                              <strong>• Public Relay Transparency (when OFF)</strong>: Cross-network transfers &gt;128 KB are encrypted locally with{" "}
-                              <strong>PBKDF2-HMAC-SHA256 + per-file random key + AES-256-GCM</strong>{" "}
-                              and streamed through auto-expiring public temporary relays (<code>temp.sh</code> /{" "}
-                              <code>tmpfiles.org</code> / <code>litterbox</code>, up to 2 GB). Relays see only opaque ciphertext and transport metadata—never filenames or content. Use a strong 12+ char passphrase, or turn ON LAN-Only Mode above to block all public relay uploads for confidential/intranet files.
+                              <strong>• Optional BYO Fallback (when OFF)</strong>: If symmetric NAT blocks UDP punching, streams AES-256-GCM encrypted pieces via your own <strong>Cloudflare R2</strong> or <strong>Aliyun OSS</strong> bucket (receiver needs zero keys; pieces auto-delete immediately). Enable LAN-Only Mode above for strict intranet privacy.
                             </p>
                           </>
                         )}
@@ -704,6 +710,270 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 );
               })()}
+
+              {/* v0.36.0 Item #1: Optional BYO Cross-Network Fallback (Cloudflare R2 / Aliyun OSS / Custom S3) */}
+              {!form.lan_only_mode &&
+                (() => {
+                  const provider = form.custom_relay_provider || "none";
+                  const byoTip = isZh
+                    ? "跨网兜底账号（可选：Cloudflare R2 / 阿里云 OSS）\n仅在局域网直连和免费 UDP 打洞均未穿透当前对称 NAT 时启用。\n• Cloudflare R2（国外推荐）：每月 10GB 免费存储 + 0 出口流量费。\n• 阿里云 OSS（国内推荐）：满速按量计费，使用 OSS V4 签名。\n• 仅发送方配置即可（接收方免填账号），密文分片送达确认后自动删除不留残留。"
+                    : "Optional BYO Cloud Fallback (Cloudflare R2 / Aliyun OSS)\nUsed only when LAN direct and free UDP hole punching cannot traverse symmetric NAT.\n• Cloudflare R2: 10 GB free storage + $0 egress.\n• Aliyun OSS: Full domestic China bandwidth with OSS V4 signing.\n• Sender-only config (receiver needs zero keys); encrypted pieces auto-delete upon receipt.";
+                  const selectProvider = (
+                    next: "none" | "cloudflare_r2" | "aliyun_oss" | "s3_custom"
+                  ) => {
+                    setS3TestMsg(null);
+                    setForm((prev) => ({
+                      ...prev,
+                      custom_relay_provider: next,
+                      custom_s3_region:
+                        next === "cloudflare_r2"
+                          ? prev.custom_s3_region || "auto"
+                          : next === "aliyun_oss" && prev.custom_s3_region === "auto"
+                          ? ""
+                          : prev.custom_s3_region,
+                    }));
+                  };
+                  return (
+                    <div className="byo-relay-card" title={byoTip}>
+                      <div
+                        className="relay-privacy-toggle-row"
+                        style={{ marginBottom: 2 }}
+                      >
+                        <span
+                          style={{
+                            fontSize: 12.5,
+                            fontWeight: 600,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 5,
+                          }}
+                        >
+                          <Cloud size={14} className="accent-icon" />
+                          {compactText(
+                            isZh
+                              ? "跨网兜底存储账号（可选：Cloudflare R2 / 阿里云 OSS）"
+                              : "Cross-Network Fallback Storage (Optional: R2 / Aliyun OSS)"
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="byo-provider-tabs">
+                        {(
+                          [
+                            {
+                              id: "none",
+                              label: isZh ? "不启用" : "Disabled",
+                            },
+                            {
+                              id: "cloudflare_r2",
+                              label: isZh
+                                ? "Cloudflare R2 (国外免费)"
+                                : "Cloudflare R2",
+                            },
+                            {
+                              id: "aliyun_oss",
+                              label: isZh
+                                ? "阿里云 OSS (国内高速)"
+                                : "Aliyun OSS",
+                            },
+                            {
+                              id: "s3_custom",
+                              label: isZh ? "自定义 S3" : "Custom S3",
+                            },
+                          ] as const
+                        ).map((tab) => (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            className={`byo-provider-tab ${
+                              provider === tab.id ? "active" : ""
+                            }`}
+                            onClick={() => selectProvider(tab.id)}
+                          >
+                            {compactText(tab.label)}
+                          </button>
+                        ))}
+                      </div>
+
+                      {provider !== "none" && (
+                        <>
+                          {!isCompact && (
+                            <p className="field-hint-mini" style={{ margin: 0 }}>
+                              {isZh
+                                ? "仅发送方配置即可（接收方免填）；直连打洞未穿透时启用，密文分片送达后自动删除。"
+                                : "Sender-only setup (receiver needs zero keys); encrypted pieces auto-delete immediately after delivery."}
+                            </p>
+                          )}
+                          <div className="form-row-2col">
+                            <label>
+                              <span>Endpoint</span>
+                              <input
+                                type="text"
+                                placeholder={
+                                  provider === "aliyun_oss"
+                                    ? "https://oss-cn-hangzhou.aliyuncs.com"
+                                    : provider === "cloudflare_r2"
+                                    ? "https://<AccountID>.r2.cloudflarestorage.com"
+                                    : "https://s3.example.com"
+                                }
+                                value={form.custom_s3_endpoint || ""}
+                                onChange={(e) =>
+                                  setForm({
+                                    ...form,
+                                    custom_s3_endpoint: e.target.value,
+                                  })
+                                }
+                              />
+                            </label>
+                            <label>
+                              <span>Bucket</span>
+                              <input
+                                type="text"
+                                placeholder="cineecatch-relay"
+                                value={form.custom_s3_bucket || ""}
+                                onChange={(e) =>
+                                  setForm({
+                                    ...form,
+                                    custom_s3_bucket: e.target.value,
+                                  })
+                                }
+                              />
+                            </label>
+                          </div>
+                          <div className="form-row-2col">
+                            <label>
+                              <span>{isZh ? "区域 (Region)" : "Region"}</span>
+                              <input
+                                type="text"
+                                placeholder={
+                                  provider === "aliyun_oss"
+                                    ? isZh
+                                      ? "如 cn-hangzhou（可留空自动识别）"
+                                      : "e.g. cn-hangzhou (auto)"
+                                    : "auto"
+                                }
+                                value={form.custom_s3_region || ""}
+                                onChange={(e) =>
+                                  setForm({
+                                    ...form,
+                                    custom_s3_region: e.target.value,
+                                  })
+                                }
+                              />
+                            </label>
+                            <label>
+                              <span>AccessKey ID</span>
+                              <input
+                                type="text"
+                                placeholder={
+                                  provider === "aliyun_oss" ? "LTAI5t..." : "Access Key ID"
+                                }
+                                value={form.custom_s3_access_key || ""}
+                                onChange={(e) =>
+                                  setForm({
+                                    ...form,
+                                    custom_s3_access_key: e.target.value,
+                                  })
+                                }
+                              />
+                            </label>
+                          </div>
+                          <label style={{ display: "block" }}>
+                            <span>Secret Access Key</span>
+                            <div
+                              className="settings-inline-row"
+                              style={{ marginTop: 4 }}
+                            >
+                              <div
+                                className="passphrase-input-wrap"
+                                style={{ flex: 1 }}
+                              >
+                                <input
+                                  type={showS3Secret ? "text" : "password"}
+                                  placeholder="Secret Access Key"
+                                  style={{ paddingLeft: 10 }}
+                                  value={form.custom_s3_secret_key || ""}
+                                  onChange={(e) =>
+                                    setForm({
+                                      ...form,
+                                      custom_s3_secret_key: e.target.value,
+                                    })
+                                  }
+                                />
+                                <button
+                                  type="button"
+                                  className="passphrase-eye-btn"
+                                  title={
+                                    showS3Secret
+                                      ? isZh
+                                        ? "隐藏密钥"
+                                        : "Hide Secret"
+                                      : isZh
+                                      ? "显示密钥"
+                                      : "Show Secret"
+                                  }
+                                  onClick={() => setShowS3Secret((v) => !v)}
+                                >
+                                  {showS3Secret ? (
+                                    <EyeOff size={15} />
+                                  ) : (
+                                    <Eye size={15} />
+                                  )}
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-secondary"
+                                disabled={testingS3}
+                                onClick={async () => {
+                                  setTestingS3(true);
+                                  setS3TestMsg(null);
+                                  try {
+                                    const msg = await cloudTestCustomRelay({
+                                      provider,
+                                      endpoint: form.custom_s3_endpoint || "",
+                                      bucket: form.custom_s3_bucket || "",
+                                      region: form.custom_s3_region || "",
+                                      accessKey: form.custom_s3_access_key || "",
+                                      secretKey: form.custom_s3_secret_key || "",
+                                    });
+                                    setS3TestMsg({ ok: true, text: msg });
+                                    onToast(msg, "success");
+                                  } catch (err) {
+                                    const em = String(err);
+                                    setS3TestMsg({ ok: false, text: em });
+                                    onToast(em, "error");
+                                  } finally {
+                                    setTestingS3(false);
+                                  }
+                                }}
+                              >
+                                {testingS3 ? (
+                                  <Loader2 size={13} className="spin" />
+                                ) : (
+                                  <CheckCircle2 size={13} />
+                                )}{" "}
+                                {isZh ? "测试连接" : "Test"}
+                              </button>
+                            </div>
+                          </label>
+                          {s3TestMsg && (
+                            <p
+                              className="field-hint-mini"
+                              style={{
+                                margin: 0,
+                                color: s3TestMsg.ok ? "#34d399" : "#f87171",
+                                wordBreak: "break-word",
+                              }}
+                            >
+                              {s3TestMsg.text}
+                            </p>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
             </div>
 
             {/* 1B: Local Device & LAN IP + QR Portal */}
@@ -1166,23 +1436,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 );
               })()}
             </div>
-
-            {platform.supports_screen_capture && (
-              <label
-                className="checkbox-pill"
-                style={{ marginTop: 8 }}
-                title={t.settings.hideMainOnCap}
-              >
-                <input
-                  type="checkbox"
-                  checked={form.hide_main_on_capture}
-                  onChange={(e) =>
-                    setForm({ ...form, hide_main_on_capture: e.target.checked })
-                  }
-                />
-                <span>{compactText(t.settings.hideMainOnCap)}</span>
-              </label>
-            )}
           </div>
 
           {/* Section 4: AirSync Preferences & Save Directory (Desktop & Mobile "保存目录" picker!) */}
@@ -1335,6 +1588,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span>{compactText(t.settings.autoApplyClip)}</span>
               </label>
             </div>
+
+            {/* v0.36.0 Item #6: Configurable max displayed Transfer History count (Default: 50 Desktop / 10 Mobile) */}
+            <label
+              style={{ marginTop: 10, display: "block" }}
+              title={
+                isZh
+                  ? "隔空快传列表最多显示的收发记录条数（桌面默认 50 条，手机默认 10 条；完整历史保存在本地历史收发记录文件中，可随时查看与导出）"
+                  : "Maximum number of transfer history items shown in AirSync (Default: 50 Desktop / 10 Mobile; full history is always persisted to disk)"
+              }
+            >
+              <span>
+                {isZh
+                  ? "收发记录最多显示条数"
+                  : "Max Displayed History Items"}
+              </span>
+              <input
+                type="number"
+                min={5}
+                max={500}
+                step={5}
+                value={
+                  form.max_history_display ?? (platform.is_mobile ? 10 : 50)
+                }
+                onChange={(e) => {
+                  const n = Math.max(
+                    5,
+                    Math.min(500, Number(e.target.value) || (platform.is_mobile ? 10 : 50))
+                  );
+                  setForm({ ...form, max_history_display: n });
+                }}
+              />
+            </label>
           </div>
 
           {/* Section 4.5: OCR Recognition Engine Settings (v0.33.0 Item #8: ZH removes (OCR) into hover tooltip) */}

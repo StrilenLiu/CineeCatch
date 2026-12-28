@@ -50,7 +50,8 @@ pub fn format_logs_text() -> String {
     let guard = store().read();
     let mut out = String::new();
     out.push_str(&format!(
-        "=== CineeCatch v0.15.0 Diagnostic Log (Exported {}) ===\n",
+        "=== CineeCatch v{} Diagnostic Log (Exported {}) ===\n",
+        env!("CARGO_PKG_VERSION"),
         Local::now().format("%Y-%m-%d %H:%M:%S")
     ));
     for e in guard.iter() {

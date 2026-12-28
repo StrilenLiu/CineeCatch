@@ -43,6 +43,15 @@ pub struct AppSettings {
     pub auto_sync_clipboard: bool,
     /// When true, strictly forbid uploading files/payloads to any public internet relay; allow LAN direct push & reverse LAN pull only (Default: false)
     pub lan_only_mode: bool,
+    /// Optional BYO Cross-Network Fallback Cloud Storage ("none" | "cloudflare_r2" | "aliyun_oss" | "s3_custom")
+    pub custom_relay_provider: String,
+    pub custom_s3_endpoint: String,
+    pub custom_s3_bucket: String,
+    pub custom_s3_region: String,
+    pub custom_s3_access_key: String,
+    pub custom_s3_secret_key: String,
+    /// Max number of Transfer History records shown in UI (0 = platform default: 50 Desktop / 10 Mobile)
+    pub max_history_display: u32,
 }
 
 impl Default for AppSettings {
@@ -69,6 +78,17 @@ impl Default for AppSettings {
             auto_apply_clipboard: true,
             auto_sync_clipboard: true,
             lan_only_mode: false,
+            custom_relay_provider: "none".to_string(),
+            custom_s3_endpoint: String::new(),
+            custom_s3_bucket: String::new(),
+            custom_s3_region: String::new(),
+            custom_s3_access_key: String::new(),
+            custom_s3_secret_key: String::new(),
+            max_history_display: if cfg!(any(target_os = "android", target_os = "ios")) {
+                10
+            } else {
+                50
+            },
         }
     }
 }

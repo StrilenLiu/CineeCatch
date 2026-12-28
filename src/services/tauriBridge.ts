@@ -56,6 +56,13 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   saved_room_passphrase: "",
   relay_endpoint: "mqtts://broker.emqx.io:8883",
   lan_only_mode: false,
+  custom_relay_provider: "none",
+  custom_s3_endpoint: "",
+  custom_s3_bucket: "",
+  custom_s3_region: "",
+  custom_s3_access_key: "",
+  custom_s3_secret_key: "",
+  max_history_display: 50,
 };
 
 export async function getPlatformInfo(): Promise<PlatformInfo> {
@@ -931,6 +938,163 @@ export async function cloudReconnectRoom(): Promise<CloudRoomStatus | null> {
   if (!isTauriRuntime()) return null;
   try {
     return await invoke<CloudRoomStatus>("cloud_reconnect_room");
+  } catch {
+    return null;
+  }
+}
+
+export async function cloudTestCustomRelay(params: {
+  provider: string;
+  endpoint: string;
+  bucket: string;
+  region: string;
+  accessKey: string;
+  secretKey: string;
+}): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Only available in desktop/mobile app");
+  }
+  return invoke<string>("cloud_test_custom_relay", {
+    provider: params.provider,
+    endpoint: params.endpoint,
+    bucket: params.bucket,
+    region: params.region,
+    accessKey: params.accessKey,
+    secretKey: params.secretKey,
+  });
+}
+
+export async function p2pGetFullHistory(): Promise<{
+  filePath: string;
+  records: TransferRecord[];
+}> {
+  if (!isTauriRuntime()) {
+    return { filePath: "", records: [] };
+  }
+  const [filePath, records] = await invoke<[string, TransferRecord[]]>(
+    "p2p_get_full_history"
+  );
+  return { filePath, records };
+}
+
+export async function p2pExportHistoryText(): Promise<string> {
+  if (!isTauriRuntime()) return "";
+  return invoke<string>("p2p_export_history_text");
+}
+
+export async function saveHistoryWithDialog(
+  content: string
+): Promise<string | null> {
+  const defaultName = formatCineeCatchFilename("History", "txt");
+  if (!isTauriRuntime()) {
+    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = defaultName;
+    a.click();
+    URL.revokeObjectURL(url);
+    return defaultName;
+  }
+  const filePath = await save({
+    defaultPath: defaultName,
+    filters: [{ name: "History Text", extensions: ["txt", "log"] }],
+  });
+  if (!filePath) return null;
+  await invoke<string>("save_text_file", { filePath, content });
+  return filePath;
+}
+
+export async function p2pPushTextAll(text: string): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>("p2p_push_text_all", { text });
+}
+
+export async function loadCaptureHistoryDisk(): Promise<
+  Array<{
+    id: string;
+    timestamp: string;
+    image_base64: string;
+    width: number;
+    height: number;
+    label: string;
+  }>
+> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke("load_capture_history");
+  } catch {
+    return [];
+  }
+}
+
+export async function saveCaptureHistoryItemDisk(item: {
+  id: string;
+  timestamp: string;
+  image_base64: string;
+  width: number;
+  height: number;
+  label: string;
+}): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("save_capture_history_item", {
+      id: item.id,
+      timestamp: item.timestamp,
+      imageBase64: item.image_base64,
+      width: item.width,
+      height: item.height,
+      label: item.label,
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function deleteCaptureHistoryItemDisk(id: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("delete_capture_history_item", { id });
+  } catch {
+    // ignore
+  }
+}
+
+export async function clearCaptureHistoryDisk(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("clear_capture_history");
+  } catch {
+    // ignore
+  }
+}
+
+export async function saveWhiteboardAutosaveDisk(params: {
+  pngBase64: string | null;
+  baseImageBase64: string | null;
+  stateJson: string;
+}): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string>("save_whiteboard_autosave", {
+      pngBase64: params.pngBase64,
+      baseImageBase64: params.baseImageBase64,
+      stateJson: params.stateJson,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function loadWhiteboardAutosaveDisk(): Promise<{
+  png_base64: string | null;
+  base_image_base64: string | null;
+  state_json: string;
+  png_path: string;
+} | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke("load_whiteboard_autosave");
   } catch {
     return null;
   }

@@ -3,7 +3,10 @@ pub mod cloud_room;
 pub mod logger;
 pub mod ocr;
 pub mod p2p;
+pub mod s3_relay;
 pub mod settings;
+pub mod storage;
+pub mod udp_p2p;
 
 use capture::CaptureState;
 use cloud_room::CloudRoomState;
@@ -165,11 +168,11 @@ pub mod intake {
 
         #[cfg(target_os = "ios")]
         {
+            let stage_dir = crate::storage::app_storage_dir(&app_handle).join("shared_inbox");
+            let _ = std::fs::create_dir_all(&stage_dir);
             if let Ok(doc_dir) = app_handle.path().document_dir() {
                 let inbox_dir = doc_dir.join("Inbox");
                 if let Ok(entries) = std::fs::read_dir(&inbox_dir) {
-                    let stage_dir = std::env::temp_dir().join("cineecatch_shared_inbox");
-                    let _ = std::fs::create_dir_all(&stage_dir);
                     for entry in entries.flatten() {
                         let src = entry.path();
                         if !src.is_file() {
@@ -264,6 +267,83 @@ fn acquire_single_instance_or_exit(cli_paths: &[String]) -> Option<std::net::Tcp
             }
             None
         }
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn stage_ios_security_scoped_url(url_str: &str, stage_dir: &std::path::Path) -> Option<String> {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use std::ffi::{CStr, CString};
+
+    unsafe {
+        let c_url = CString::new(url_str).ok()?;
+        let ns_url_str: *mut AnyObject =
+            msg_send![class!(NSString), stringWithUTF8String: c_url.as_ptr()];
+        if ns_url_str.is_null() {
+            return None;
+        }
+        let mut ns_url: *mut AnyObject = msg_send![class!(NSURL), URLWithString: ns_url_str];
+        if ns_url.is_null() {
+            let stripped = url_str.strip_prefix("file://").unwrap_or(url_str);
+            let decoded = urlencoding::decode(stripped)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| stripped.to_string());
+            let c_path = CString::new(decoded).ok()?;
+            let ns_path_str: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: c_path.as_ptr()];
+            if ns_path_str.is_null() {
+                return None;
+            }
+            ns_url = msg_send![class!(NSURL), fileURLWithPath: ns_path_str];
+            if ns_url.is_null() {
+                return None;
+            }
+        }
+
+        let accessed: bool = msg_send![ns_url, startAccessingSecurityScopedResource];
+        let path_obj: *mut AnyObject = msg_send![ns_url, path];
+        let mut result: Option<String> = None;
+
+        if !path_obj.is_null() {
+            let utf8: *const std::os::raw::c_char = msg_send![path_obj, UTF8String];
+            if !utf8.is_null() {
+                let path_s = CStr::from_ptr(utf8).to_string_lossy().to_string();
+                let src_path = std::path::PathBuf::from(&path_s);
+                if src_path.is_file() {
+                    let fname = src_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(p2p::sanitize_filename_pub)
+                        .unwrap_or_else(|| format!("wechat_{}.bin", uuid::Uuid::new_v4()));
+                    let dest = p2p::unique_dest_path_pub(stage_dir, &fname);
+                    if std::fs::copy(&src_path, &dest).is_ok() {
+                        if path_s.contains("/Documents/Inbox/") {
+                            let _ = std::fs::remove_file(&src_path);
+                        }
+                        let staged = dest.to_string_lossy().to_string();
+                        logger::log_info(
+                            "intake",
+                            format!(
+                                "Staged iOS security-scoped file (accessed={}): {}",
+                                accessed, staged
+                            ),
+                        );
+                        result = Some(staged);
+                    } else {
+                        logger::log_warn(
+                            "intake",
+                            format!("iOS security-scoped copy failed for: {}", path_s),
+                        );
+                    }
+                }
+            }
+        }
+
+        if accessed {
+            let _: () = msg_send![ns_url, stopAccessingSecurityScopedResource];
+        }
+        result
     }
 }
 
@@ -502,6 +582,9 @@ pub fn run() {
             ocr::ocr_recognize_ai,
             ocr::ocr_test_ai_connection,
             p2p::p2p_get_status,
+            p2p::p2p_get_full_history,
+            p2p::p2p_export_history_text,
+            p2p::p2p_push_text_all,
             p2p::p2p_set_sync_peers,
             p2p::p2p_sync_clipboard_once,
             p2p::p2p_delete_history_item,
@@ -540,6 +623,13 @@ pub fn run() {
             cloud_room::cloud_leave_room,
             cloud_room::cloud_send_clipboard,
             cloud_room::cloud_send_file,
+            s3_relay::cloud_test_custom_relay,
+            storage::load_capture_history,
+            storage::save_capture_history_item,
+            storage::delete_capture_history_item,
+            storage::clear_capture_history,
+            storage::save_whiteboard_autosave,
+            storage::load_whiteboard_autosave,
             settings::get_app_settings,
             settings::save_app_settings,
             logger::get_app_logs,
@@ -559,7 +649,8 @@ pub fn run() {
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         if let tauri::RunEvent::Opened { urls } = event {
             let mut staged_paths = Vec::new();
-            let stage_dir = std::env::temp_dir().join("cineecatch_shared_inbox");
+            // Persistent app-owned staging dir (survives iOS memory pressure & WebView reloads!)
+            let stage_dir = crate::storage::app_storage_dir(app_handle).join("shared_inbox");
             let _ = std::fs::create_dir_all(&stage_dir);
 
             for url in urls {
@@ -580,6 +671,15 @@ pub fn run() {
                     continue;
                 }
 
+                // On iOS 17+/27 with LSSupportsOpeningDocumentsInPlace=true (WeChat / Photos / Files "Open With CineeCatch"),
+                // iOS passes an external security-scoped file:// URL whose filesystem read fails with EPERM unless
+                // `startAccessingSecurityScopedResource` is called FIRST! (v0.36.0 Item #7 permanent fix)
+                #[cfg(target_os = "ios")]
+                if let Some(staged) = stage_ios_security_scoped_url(url.as_str(), &stage_dir) {
+                    staged_paths.push(staged);
+                    continue;
+                }
+
                 let raw_path = url.to_file_path().ok().or_else(|| {
                     let decoded = urlencoding::decode(url.path()).ok()?.into_owned();
                     let p = std::path::PathBuf::from(decoded);
@@ -592,7 +692,7 @@ pub fn run() {
 
                 if let Some(src_path) = raw_path {
                     if src_path.exists() {
-                        // Immediately copy into app-owned temp staging dir so iOS security-scoped / Inbox URLs never expire!
+                        // Immediately copy into app-owned staging dir so external Inbox URLs never expire!
                         let fname = src_path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -600,6 +700,12 @@ pub fn run() {
                             .unwrap_or_else(|| format!("shared_{}.bin", uuid::Uuid::new_v4()));
                         let dest = p2p::unique_dest_path_pub(&stage_dir, &fname);
                         if std::fs::copy(&src_path, &dest).is_ok() {
+                            if src_path
+                                .to_string_lossy()
+                                .contains("/Documents/Inbox/")
+                            {
+                                let _ = std::fs::remove_file(&src_path);
+                            }
                             let s = dest.to_string_lossy().to_string();
                             logger::log_info("intake", format!("Staged incoming shared file: {}", s));
                             staged_paths.push(s);

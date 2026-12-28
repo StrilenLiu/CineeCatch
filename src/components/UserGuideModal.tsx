@@ -77,10 +77,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
                     <strong>同局域网满速直连（不设大小限制）</strong>：两台设备在同一局域网内时，采用全链路低内存磁盘流式直传（正向推送 / 反向局域网拉取，50–100 MB/s），<strong>文件内容不经过任何公网文件站，且不限制单文件大小</strong>（支持多 GB 大文件，iPhone 也不会爆内存）；仅当接收端保存目录位于 <strong>FAT32（及 FAT16 / FAT12）</strong> 等老旧分区时，才会自动检测并拦截大于 <strong>4GB</strong> 的文件并提示更换至 NTFS / exFAT / APFS / ext4 分区。
                   </li>
                   <li>
-                    <strong>跨公网端到端加密与免费中转站说明</strong>：当两台设备处于不同网络（如 5G 与公司/家庭宽带）且传输大于 128KB 文件时，会先在本地使用{" "}
-                    <strong>PBKDF2-HMAC-SHA256（10 万次迭代）+ 每次传输独立随机 256 位文件密钥 + AES-256-GCM</strong>{" "}
-                    将每个 512KB / 1MB 分片加密为乱码（统一匿名 <code>piece.ccenc</code>），再通过公共免费临时节点（<code>temp.sh</code> /{" "}
-                    <code>tmpfiles.org</code> / <code>litterbox.catbox.moe</code>，自动过期，跨公网单文件上限 2GB）并行流水线中转；信令经 TLS 加密连接至公共 MQTT 集群（默认 <code>broker.emqx.io</code>，可在设置中替换为自建私有 MQTT）。中转节点<strong>看不到文件名与任何明文内容</strong>，但客观上可见公网 IP、时间与传输总大小；建议设置 12 位以上复杂口令，且所有互联设备升级至同一新版以启用 PBKDF2 强口令通道。
+                    <strong>跨网传输三级引擎（UDP 打洞直连 + 自有 Cloudflare R2 / 阿里云 OSS 兜底）</strong>：跨网段或跨公网传输大于 128KB 文件时，优先通过 <strong>RFC 5389 STUN + 双向同步 UDP 打洞</strong>建立 <strong>AES-256-GCM 端到端加密点对点直连</strong>（免费、不经过第三方文件服务器、无大小限制，轻松穿透有线↔Wi-Fi 隔离子网与路由 NAT）。若遭遇严格对称 NAT 导致打洞未穿透，可在「软件设置 → 跨网兜底存储账号」填入您自己的 <strong>Cloudflare R2（国外免费 10GB + 0 出口流量费）</strong>或 <strong>阿里云 OSS（国内满速）</strong>账号（仅发送方填写，接收方免配置，密文分片送达即自动删除）。
                   </li>
                   <li>
                     <strong>「仅限局域网直连（禁用公网中转）」安全开关</strong>：如需传输公司涉密或严禁离开内网的文件，可在「软件设置 → 设备配对与跨网互联」中开启该开关；开启后将彻底禁止向任何公网中转站上传文件数据，仅允许同局域网直连传输。
@@ -243,11 +240,8 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
                     <strong>FAT32 / FAT16 / FAT12</strong> volumes are checked against the 4 GB filesystem ceiling with an actionable notice to pick an NTFS / exFAT / APFS / ext4 folder.
                   </li>
                   <li>
-                    <strong>Cross-Network Public Relay &amp; Hardened E2EE</strong>:
-                    Across different networks (e.g., 5G ↔ office/home), payloads &gt;128 KB are encrypted locally using{" "}
-                    <strong>PBKDF2-HMAC-SHA256 (100,000 iterations) + a fresh random 256-bit per-file key + AES-256-GCM</strong>{" "}
-                    per 512 KB / 1 MB piece (uploaded anonymously as <code>piece.ccenc</code>) via auto-expiring free temporary relays (<code>temp.sh</code> /{" "}
-                    <code>tmpfiles.org</code> / <code>litterbox.catbox.moe</code>, up to 2 GB per file), with signaling over TLS MQTT (default <code>broker.emqx.io</code>, replaceable with your own broker in Settings). Third-party relays never see filenames or plaintext—only ciphertext and transport metadata (IP/size/time). Use a strong 12+ character passphrase and update paired devices together to use the hardened v3 PBKDF2 room.
+                    <strong>3-Tier Cross-Network Engine (STUN UDP Hole Punching P2P + Optional BYO R2 / Aliyun OSS)</strong>:
+                    Across subnets or different networks, payloads &gt;128 KB first attempt <strong>RFC 5389 STUN + Simultaneous UDP Hole Punching P2P Direct</strong> with <strong>AES-256-GCM</strong> encryption—free, zero third-party file servers, and no file-size cap. If strict symmetric NAT blocks UDP punching, you can configure your own <strong>Cloudflare R2</strong> (10 GB free + $0 egress) or <strong>Aliyun OSS</strong> account under <em>Settings → Cross-Network Fallback Storage</em> (sender-only setup; receiver needs zero keys and encrypted pieces auto-delete upon delivery).
                   </li>
                   <li>
                     <strong>LAN-Only Direct Mode (Disable Public Relay)</strong>:

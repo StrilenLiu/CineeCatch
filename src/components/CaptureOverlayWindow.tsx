@@ -1,11 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
+  Check,
   ChevronDown,
   Circle,
   Copy,
   Download,
-  FileText,
   Grid,
   Hash,
   Highlighter,
@@ -17,6 +17,7 @@ import {
   Square,
   Type,
   Undo2,
+  WrapText,
   X,
 } from "lucide-react";
 import type {
@@ -30,14 +31,35 @@ import {
   copyTextToClipboard,
   finishRegionCapture,
   formatCineeCatchFilename,
+  getAppSettings,
   getLatestCaptureSnapshot,
   makeId,
   ocrRecognizeNative,
   overlayReadyShow,
+  p2pPushTextAll,
   saveImageWithDialog,
   subscribeTauriEvent,
 } from "../services/tauriBridge";
 import { drawSingleShape } from "../utils/canvasEngine";
+
+function mergeBrokenLinesSmart(raw: string): string {
+  return raw
+    .split(/\n{2,}/)
+    .map((para) =>
+      para
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .reduce((acc, line) => {
+          if (!acc) return line;
+          const prevChar = acc[acc.length - 1];
+          const nextChar = line[0];
+          const isCjk = (ch: string) => /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(ch);
+          return isCjk(prevChar) || isCjk(nextChar) ? `${acc}${line}` : `${acc} ${line}`;
+        }, "")
+    )
+    .join("\n\n");
+}
 
 interface CropBox {
   x: number;
@@ -161,12 +183,27 @@ export const CaptureOverlayWindow: React.FC = () => {
   const [textInputPos, setTextInputPos] = useState<Point | null>(null);
   const [textInputVal, setTextInputVal] = useState("");
   const [quickOcrBusy, setQuickOcrBusy] = useState(false);
+  const [uiMode, setUiMode] = useState<"standard" | "compact">("compact");
+  const [uiLang, setUiLang] = useState<"zh" | "en">("zh");
+  const [quickOcrOpen, setQuickOcrOpen] = useState(false);
+  const [quickOcrText, setQuickOcrText] = useState("");
+  const [quickOcrStatus, setQuickOcrStatus] = useState<string>("");
+  const [quickOcrCopied, setQuickOcrCopied] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const pixelSamplerRef = useRef<CanvasRenderingContext2D | null>(null);
   const revealedRef = useRef(false);
+
+  useEffect(() => {
+    getAppSettings()
+      .then((cfg) => {
+        setUiMode(cfg.ui_mode === "standard" ? "standard" : "compact");
+        setUiLang(cfg.language === "en" ? "en" : "zh");
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -323,13 +360,19 @@ export const CaptureOverlayWindow: React.FC = () => {
       }
       if (e.key === "Escape") {
         e.preventDefault();
-        if (crop) {
+        if (quickOcrOpen) {
+          setQuickOcrOpen(false);
+          setQuickOcrStatus("");
+        } else if (crop) {
           setCrop(null);
           setShapes([]);
           setActiveTool(null);
         } else {
           finishRegionCapture("cancel");
         }
+      } else if (quickOcrOpen) {
+        // While Quick OCR floating result popup is open, let user freely select/copy/edit inside textarea!
+        return;
       } else if (
         e.key === "Enter" &&
         crop &&
@@ -683,43 +726,79 @@ export const CaptureOverlayWindow: React.FC = () => {
     );
   };
 
-  // v0.35.0 Item #1: Quick OCR directly from screenshot box toolbar — extracts text & copies straight to clipboard!
-  // Falls back automatically to full OCR panel if native offline OCR is unavailable or returns empty.
-  const handleQuickOcr = async (openPanelDirectly = false) => {
-    if (openPanelDirectly) {
-      await handleComplete("ocr");
-      return;
+  const runOverlayOcrExtraction = async (dataUrl: string): Promise<string> => {
+    try {
+      const res = await ocrRecognizeNative(dataUrl);
+      const cleaned = (res?.text || "").trim();
+      if (cleaned) return cleaned;
+    } catch {
+      // fallback to WASM below
     }
+    try {
+      const { createWorker } = await import("tesseract.js");
+      let wasmLang = "chi_sim+eng";
+      try {
+        const saved = localStorage.getItem("cineecatch_ocr_engine_cfg_v1");
+        if (saved) {
+          const p = JSON.parse(saved);
+          if (p.wasmLang) wasmLang = p.wasmLang;
+        }
+      } catch {
+        // ignore
+      }
+      const worker = await createWorker(wasmLang);
+      const out = await worker.recognize(dataUrl);
+      await worker.terminate();
+      return (out?.data?.text || "").trim();
+    } catch {
+      return "";
+    }
+  };
+
+  // v0.36.0 Item #2: Icon-only Quick OCR in screenshot box toolbar — NEVER jumps to OCR tab!
+  // - Compact Mode: silently recognizes & copies directly to clipboard (no popup!)
+  // - Standard Mode: pops up compact floating text window right inside overlay with 4 icon-only buttons
+  //   (Recognize / Merge Lines / Copy All / Push)
+  const handleQuickOcr = async (forceStayInPopup = false) => {
     const exported = exportCroppedDataUrl();
     if (!exported || quickOcrBusy) return;
     setQuickOcrBusy(true);
+    setQuickOcrCopied(false);
+    const stayInPopup = forceStayInPopup || uiMode === "standard";
+    if (stayInPopup) {
+      setQuickOcrOpen(true);
+      setQuickOcrStatus(uiLang === "zh" ? "识别中..." : "Recognizing...");
+    }
     try {
-      const res = await ocrRecognizeNative(exported.dataUrl);
-      const cleaned = (res?.text || "").trim();
-      if (cleaned) {
-        await copyTextToClipboard(cleaned);
-        await finishRegionCapture(
-          "ocr_quick",
-          exported.dataUrl,
-          exported.width,
-          exported.height
-        );
+      const cleaned = await runOverlayOcrExtraction(exported.dataUrl);
+      if (!stayInPopup) {
+        if (cleaned) {
+          await copyTextToClipboard(cleaned);
+          await finishRegionCapture(
+            "ocr_quick",
+            exported.dataUrl,
+            exported.width,
+            exported.height
+          );
+        } else {
+          await finishRegionCapture("cancel");
+        }
         return;
       }
-      // No native text extracted -> open full OCR view so user can switch WASM/AI engine!
-      await finishRegionCapture(
-        "ocr",
-        exported.dataUrl,
-        exported.width,
-        exported.height
+      setQuickOcrText(cleaned);
+      setQuickOcrStatus(
+        cleaned
+          ? ""
+          : uiLang === "zh"
+          ? "未检测到文字"
+          : "No text detected"
       );
-    } catch {
-      await finishRegionCapture(
-        "ocr",
-        exported.dataUrl,
-        exported.width,
-        exported.height
-      );
+    } catch (err) {
+      if (stayInPopup) {
+        setQuickOcrStatus(String(err));
+      } else {
+        await finishRegionCapture("cancel");
+      }
     } finally {
       setQuickOcrBusy(false);
     }
@@ -1254,52 +1333,181 @@ export const CaptureOverlayWindow: React.FC = () => {
 
           <div className="overlay-action-group">
             <button
-              title="保存到本地 (Ctrl+S)"
+              title={uiLang === "zh" ? "保存到本地 (Ctrl+S)" : "Save to Disk (Ctrl+S)"}
               className="ov-btn"
               onClick={handleSaveFile}
             >
               <Download size={15} />
             </button>
             <button
-              title="快捷图转文：识别框选文字并直接复制到剪贴板（按住 Shift 点击可打开图转文字面板）"
-              className="ov-btn ov-btn-quick-ocr"
+              title={
+                uiMode === "standard"
+                  ? uiLang === "zh"
+                    ? "快捷图转文（弹出识别文字小窗）"
+                    : "Quick OCR (Open result popup)"
+                  : uiLang === "zh"
+                  ? "快捷图转文（识别并直接复制到剪贴板）"
+                  : "Quick OCR (Recognize & copy to clipboard)"
+              }
+              className={`ov-btn ${quickOcrOpen ? "active" : ""}`}
               disabled={quickOcrBusy}
-              onClick={(e) => handleQuickOcr(e.shiftKey)}
+              onClick={() => handleQuickOcr(false)}
             >
               {quickOcrBusy ? (
-                <Loader2 size={14} className="spin" />
+                <Loader2 size={15} className="spin" />
               ) : (
                 <ScanText size={15} />
               )}
-              <span>图转文</span>
             </button>
             <button
-              title="发送到图转文字面板查看/编辑"
-              className="ov-btn"
-              onClick={() => handleComplete("ocr")}
-            >
-              <FileText size={15} />
-            </button>
-            <button
-              title="隔空投送"
+              title={uiLang === "zh" ? "隔空投送" : "AirSync Beam"}
               className="ov-btn"
               onClick={() => handleComplete("p2p")}
             >
               <Send size={15} />
             </button>
             <button
-              title="取消 (Esc)"
+              title={uiLang === "zh" ? "取消 (Esc)" : "Cancel (Esc)"}
               className="ov-btn danger"
               onClick={() => finishRegionCapture("cancel")}
             >
               <X size={15} />
             </button>
             <button
-              title="完成并复制到剪贴板 (Enter)"
+              title={
+                uiLang === "zh"
+                  ? "完成并复制到剪贴板 (Enter)"
+                  : "Done & Copy to Clipboard (Enter)"
+              }
               className="ov-btn confirm icon-only"
               onClick={() => handleComplete("copy")}
             >
               <Copy size={16} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Standard Mode Floating Quick OCR Result Popup (v0.36.0 Item #2) */}
+      {quickOcrOpen && crop && (
+        <div
+          className="overlay-quick-ocr-popup"
+          style={(() => {
+            const popW = 340;
+            const popH = 228;
+            const vw = window.innerWidth;
+            const vh = window.innerHeight;
+            let left = crop.x + crop.w + 12;
+            if (left + popW + 8 > vw) {
+              left = crop.x - popW - 12;
+            }
+            if (left < 8) {
+              left = Math.max(8, Math.min(crop.x, vw - popW - 8));
+            }
+            let top = crop.y;
+            if (top + popH + 8 > vh) {
+              top = Math.max(8, vh - popH - 12);
+            }
+            return { left, top, width: popW };
+          })()}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="quick-ocr-popup-head">
+            <span className="quick-ocr-popup-title">
+              <ScanText size={13} />
+              {quickOcrStatus ? (
+                <span className="quick-ocr-status-msg">{quickOcrStatus}</span>
+              ) : null}
+            </span>
+            <button
+              type="button"
+              className="ov-btn quick-ocr-close-btn"
+              title={uiLang === "zh" ? "关闭小窗 (Esc)" : "Close (Esc)"}
+              onClick={() => {
+                setQuickOcrOpen(false);
+                setQuickOcrStatus("");
+              }}
+            >
+              <X size={13} />
+            </button>
+          </div>
+          <textarea
+            className="quick-ocr-textarea"
+            rows={6}
+            value={quickOcrText}
+            placeholder={
+              quickOcrBusy
+                ? uiLang === "zh"
+                  ? "正在离线识别框选文字..."
+                  : "Recognizing text..."
+                : uiLang === "zh"
+                ? "识别结果将显示在此处，可自由框选复制粘贴"
+                : "Recognized text appears here..."
+            }
+            onChange={(e) => setQuickOcrText(e.target.value)}
+          />
+          <div className="quick-ocr-popup-actions">
+            <button
+              type="button"
+              className="ov-btn"
+              disabled={quickOcrBusy}
+              title={uiLang === "zh" ? "重新识别" : "Recognize"}
+              onClick={() => handleQuickOcr(true)}
+            >
+              {quickOcrBusy ? (
+                <Loader2 size={14} className="spin" />
+              ) : (
+                <ScanText size={14} />
+              )}
+            </button>
+            <button
+              type="button"
+              className="ov-btn"
+              disabled={!quickOcrText.trim()}
+              title={uiLang === "zh" ? "合并断行" : "Merge Broken Lines"}
+              onClick={() => {
+                setQuickOcrText((prev) => mergeBrokenLinesSmart(prev));
+                setQuickOcrStatus(uiLang === "zh" ? "已合并断行" : "Lines merged");
+              }}
+            >
+              <WrapText size={14} />
+            </button>
+            <button
+              type="button"
+              className="ov-btn"
+              disabled={!quickOcrText.trim()}
+              title={uiLang === "zh" ? "复制全文" : "Copy All"}
+              onClick={async () => {
+                if (!quickOcrText.trim()) return;
+                await copyTextToClipboard(quickOcrText).catch(() => {});
+                setQuickOcrCopied(true);
+                setQuickOcrStatus(uiLang === "zh" ? "已复制全文" : "Copied");
+                window.setTimeout(() => setQuickOcrCopied(false), 1600);
+              }}
+            >
+              {quickOcrCopied ? <Check size={14} /> : <Copy size={14} />}
+            </button>
+            <button
+              type="button"
+              className="ov-btn"
+              disabled={!quickOcrText.trim()}
+              title={uiLang === "zh" ? "推送至已勾选设备" : "Push via AirSync"}
+              onClick={async () => {
+                if (!quickOcrText.trim()) return;
+                setQuickOcrStatus(uiLang === "zh" ? "推送中..." : "Pushing...");
+                try {
+                  const n = await p2pPushTextAll(quickOcrText);
+                  setQuickOcrStatus(
+                    uiLang === "zh" ? `已推送至 ${n} 台设备` : `Pushed to ${n} device(s)`
+                  );
+                } catch (err) {
+                  setQuickOcrStatus(String(err));
+                }
+              }}
+            >
+              <Send size={14} />
             </button>
           </div>
         </div>

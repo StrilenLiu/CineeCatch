@@ -19,15 +19,19 @@ import type {
   ThemeMode,
 } from "./types";
 import {
+  clearCaptureHistoryDisk,
   cloudPingPresence,
   DEFAULT_APP_SETTINGS,
+  deleteCaptureHistoryItemDisk,
   getAppSettings,
   getPlatformInfo,
   iosBeginBackgroundKeepalive,
+  loadCaptureHistoryDisk,
   makeId,
   p2pSyncClipboardOnce,
   readImageFromClipboard,
   saveAppSettings,
+  saveCaptureHistoryItemDisk,
   startRegionCapture,
   subscribeTauriEvent,
   takePendingSharedFiles,
@@ -125,13 +129,25 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.24.0" & expose data-lang for CSS layout centering (Item #15)
+  // Keep OS window title strictly "CineeCatch v0.36.0" & expose data-lang for CSS layout centering (Item #15)
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.35.0";
+      document.title = "CineeCatch v0.36.0";
       document.documentElement.dataset.lang = lang;
     }
   }, [isCaptureOverlay, lang]);
+
+  // v0.36.0 Item #9: Pause ALL CSS animations & transitions whenever window is hidden/minimized to tray -> 0% idle GPU!
+  useEffect(() => {
+    if (isCaptureOverlay) return;
+    const syncHidden = () => {
+      document.documentElement.dataset.windowHidden =
+        document.visibilityState === "hidden" ? "true" : "false";
+    };
+    syncHidden();
+    document.addEventListener("visibilitychange", syncHidden);
+    return () => document.removeEventListener("visibilitychange", syncHidden);
+  }, [isCaptureOverlay]);
 
   // iOS Foreground/Background Lifecycle:
   // - Entering background: request extended iOS background task time so active transfers stay alive (#7)
@@ -174,7 +190,14 @@ export const App: React.FC = () => {
     };
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("focus", drainInboxAndShortcuts);
+    // iOS-only foreground inbox poll for WeChat "Open With CineeCatch" (ZERO polling on Desktop! Item #9)
+    const iosInboxPoll = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        drainInboxAndShortcuts();
+      }
+    }, 2200);
     return () => {
+      window.clearInterval(iosInboxPoll);
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("focus", drainInboxAndShortcuts);
     };
@@ -248,24 +271,26 @@ export const App: React.FC = () => {
 
   const pushCaptureRecord = useCallback((dataUrl: string, label: string) => {
     setCurrentCapture(dataUrl);
-    const now = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-    setCaptureHistory((prev) =>
-      [
-        {
-          id: makeId(),
-          timestamp: now,
-          image_base64: dataUrl,
-          width: 0,
-          height: 0,
-          label,
-        },
-        ...prev,
-      ].slice(0, 16)
-    );
+    const d = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const now = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
+      d.getHours()
+    )}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    const item: CaptureHistoryItem = {
+      id: makeId(),
+      timestamp: now,
+      image_base64: dataUrl,
+      width: 0,
+      height: 0,
+      label,
+    };
+    setCaptureHistory((prev) => [item, ...prev].slice(0, 16));
+    saveCaptureHistoryItemDisk(item).catch(() => {});
   }, []);
 
   const handleDeleteCaptureItem = useCallback(
     (id: string) => {
+      deleteCaptureHistoryItemDisk(id).catch(() => {});
       setCaptureHistory((prev) => {
         const target = prev.find((x) => x.id === id);
         const remaining = prev.filter((x) => x.id !== id);
@@ -279,6 +304,7 @@ export const App: React.FC = () => {
   );
 
   const handleClearCaptureHistory = useCallback(() => {
+    clearCaptureHistoryDisk().catch(() => {});
     setCaptureHistory([]);
     setCurrentCapture(null);
   }, []);
@@ -304,6 +330,16 @@ export const App: React.FC = () => {
       setActiveLang(cfg.language || "zh");
       setActiveTheme(cfg.theme || "dark");
     });
+
+    // v0.36.0 Item #6: Auto-restore persisted Capture Hub history from local storage on launch!
+    loadCaptureHistoryDisk()
+      .then((items) => {
+        if (items && items.length > 0) {
+          setCaptureHistory(items);
+          setCurrentCapture((cur) => cur ?? items[0].image_base64);
+        }
+      })
+      .catch(() => {});
 
     let unlistenCapture: (() => void) | null = null;
     let unlistenShortcutCapture: (() => void) | null = null;
@@ -347,19 +383,6 @@ export const App: React.FC = () => {
         setActiveTab("airsync");
       }
     }).then((fn) => (unlistenShared = fn));
-
-    // iOS WeChat "Open With CineeCatch" foreground poll: guaranteed pickup from Documents/Inbox/!
-    const inboxPoll = window.setInterval(() => {
-      if (document.visibilityState !== "visible") return;
-      takePendingSharedFiles()
-        .then((files) => {
-          if (files && files.length > 0) {
-            setIncomingSharedFiles((prev) => [...prev, ...files]);
-            setActiveTab("airsync");
-          }
-        })
-        .catch(() => {});
-    }, 1800);
 
     subscribeTauriEvent<CaptureCompletedEvent>("capture://completed", (ev) => {
       pushCaptureRecord(ev.image_base64, `${ev.width}×${ev.height}`);
@@ -421,7 +444,6 @@ export const App: React.FC = () => {
     }).then((fn) => (unlistenShortcutCapture = fn));
 
     return () => {
-      window.clearInterval(inboxPoll);
       unlistenCapture?.();
       unlistenShortcutCapture?.();
       unlistenNav?.();
@@ -703,10 +725,27 @@ export const App: React.FC = () => {
           />
         </div>
 
-        {activeTab === "airsync" && (
+        {/* Keep AirSync mounted across tab switches so staged WeChat files, queues & progress NEVER reset! */}
+        <div
+          style={{
+            display: activeTab === "airsync" ? "flex" : "none",
+            flexDirection: "column",
+            flex: 1,
+            minHeight: 0,
+            width: "100%",
+          }}
+        >
           <AirSyncView
             lang={lang}
             uiMode={appSettings.ui_mode || "standard"}
+            isVisible={activeTab === "airsync"}
+            maxHistoryDisplay={
+              appSettings.max_history_display && appSettings.max_history_display > 0
+                ? appSettings.max_history_display
+                : platform.is_mobile
+                ? 10
+                : 50
+            }
             platform={platform}
             stagedImage={stagedP2pImage}
             stagedText={stagedP2pText}
@@ -726,7 +765,7 @@ export const App: React.FC = () => {
             onOpenSettings={() => setSettingsOpen(true)}
             onToast={showToast}
           />
-        )}
+        </div>
       </main>
 
       {/* Modals */}

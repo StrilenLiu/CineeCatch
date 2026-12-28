@@ -35,10 +35,12 @@ import type {
 import {
   copyImageToClipboard,
   formatCineeCatchFilename,
+  loadWhiteboardAutosaveDisk,
   makeId,
   pickLocalImageAsDataUrl,
   readImageFromClipboard,
   saveImageWithDialog,
+  saveWhiteboardAutosaveDisk,
 } from "../services/tauriBridge";
 import {
   drawBoardBackground,
@@ -216,6 +218,7 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
 
   const [bgImgEl, setBgImgEl] = useState<HTMLImageElement | null>(null);
   const lastLoadedBaseImageRef = useRef<string | null>(null);
+  const autosaveHydratedRef = useRef(false);
 
   const [shapes, setShapes] = useState<AnnotationShape[]>([]);
   const [redoStack, setRedoStack] = useState<AnnotationShape[][]>([]);
@@ -306,6 +309,140 @@ export const WhiteboardStudioView: React.FC<WhiteboardStudioViewProps> = ({
       window.removeEventListener("scroll", close, true);
     };
   }, [boardCtxMenu]);
+
+  // v0.36.0 Item #6: Auto-restore persisted Whiteboard RGBA PNG + editable strokes on app launch!
+  useEffect(() => {
+    let cancelled = false;
+    loadWhiteboardAutosaveDisk()
+      .then((saved) => {
+        if (cancelled) return;
+        if (saved && saved.state_json) {
+          try {
+            const parsed = JSON.parse(saved.state_json);
+            if (Array.isArray(parsed.shapes) && parsed.shapes.length > 0) {
+              setShapes(parsed.shapes);
+            }
+            if (parsed.boardBg) {
+              setBoardBg(parsed.boardBg);
+            }
+            if (typeof parsed.badgeSeq === "number" && parsed.badgeSeq >= 1) {
+              setBadgeSeq(parsed.badgeSeq);
+            }
+            if (typeof parsed.zoom === "number" && parsed.zoom >= MIN_ZOOM && parsed.zoom <= MAX_ZOOM) {
+              setZoom(parsed.zoom);
+            }
+            if (parsed.pan && typeof parsed.pan.x === "number" && typeof parsed.pan.y === "number") {
+              setPan({ x: parsed.pan.x, y: parsed.pan.y });
+            }
+            const imgToRestore = saved.base_image_base64 || (!parsed.shapes?.length ? saved.png_base64 : null);
+            if (imgToRestore && !baseImage) {
+              // Mark ref BEFORE setting image so restored shapes are NOT cleared!
+              lastLoadedBaseImageRef.current = imgToRestore;
+              onSetBaseImage(imgToRestore);
+              const img = new Image();
+              img.onload = () => {
+                if (!cancelled) {
+                  setBgImgEl(img);
+                  setRedrawTick((n) => n + 1);
+                }
+              };
+              img.src = imgToRestore;
+            }
+          } catch {
+            // ignore corrupted autosave
+          }
+        }
+        autosaveHydratedRef.current = true;
+      })
+      .catch(() => {
+        autosaveHydratedRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // v0.36.0 Item #6: Debounced local persistence of Whiteboard RGBA PNG (with alpha transparency channel!) + state JSON
+  useEffect(() => {
+    if (!autosaveHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      try {
+        let pngBase64: string | null = null;
+        if (bgImgEl || shapes.length > 0) {
+          const off = document.createElement("canvas");
+          if (bgImgEl) {
+            off.width = Math.min(4096, Math.max(160, bgImgEl.naturalWidth));
+            off.height = Math.min(4096, Math.max(120, bgImgEl.naturalHeight));
+            const octx = off.getContext("2d");
+            if (octx) {
+              // Preserve transparent RGBA alpha channel — do NOT paint opaque solid backdrop!
+              octx.clearRect(0, 0, off.width, off.height);
+              octx.drawImage(bgImgEl, 0, 0, off.width, off.height);
+              for (const s of shapes) {
+                drawSingleShape(octx, s, false);
+              }
+              pngBase64 = off.toDataURL("image/png");
+            }
+          } else if (shapes.length > 0) {
+            let minX = Infinity,
+              minY = Infinity,
+              maxX = -Infinity,
+              maxY = -Infinity;
+            for (const s of shapes) {
+              const pad = Math.max(24, s.strokeWidth * 3);
+              if (s.points) {
+                for (const pt of s.points) {
+                  if (pt.x - pad < minX) minX = pt.x - pad;
+                  if (pt.y - pad < minY) minY = pt.y - pad;
+                  if (pt.x + pad > maxX) maxX = pt.x + pad;
+                  if (pt.y + pad > maxY) maxY = pt.y + pad;
+                }
+              }
+              if (s.start) {
+                const tw = s.tool === "text" && s.text ? Math.max(120, s.text.length * 18) : pad;
+                const th = s.tool === "text" ? 42 : pad;
+                if (s.start.x - pad < minX) minX = s.start.x - pad;
+                if (s.start.y - pad < minY) minY = s.start.y - pad;
+                if (s.start.x + tw > maxX) maxX = s.start.x + tw;
+                if (s.start.y + th > maxY) maxY = s.start.y + th;
+              }
+              if (s.end) {
+                if (s.end.x - pad < minX) minX = s.end.x - pad;
+                if (s.end.y - pad < minY) minY = s.end.y - pad;
+                if (s.end.x + pad > maxX) maxX = s.end.x + pad;
+                if (s.end.y + pad > maxY) maxY = s.end.y + pad;
+              }
+            }
+            const cropX = Math.floor(minX - 24);
+            const cropY = Math.floor(minY - 24);
+            const cropW = Math.min(4096, Math.max(120, Math.ceil(maxX - minX + 48)));
+            const cropH = Math.min(4096, Math.max(120, Math.ceil(maxY - minY + 48)));
+            off.width = cropW;
+            off.height = cropH;
+            const octx = off.getContext("2d");
+            if (octx) {
+              // Transparent RGBA PNG with full alpha channel!
+              octx.clearRect(0, 0, cropW, cropH);
+              octx.translate(-cropX, -cropY);
+              for (const s of shapes) {
+                drawSingleShape(octx, s, false);
+              }
+              pngBase64 = off.toDataURL("image/png");
+            }
+          }
+        }
+        saveWhiteboardAutosaveDisk({
+          pngBase64,
+          baseImageBase64: baseImage,
+          stateJson: JSON.stringify({ shapes, boardBg, badgeSeq, pan, zoom }),
+        }).catch(() => {});
+      } catch {
+        // ignore autosave errors
+      }
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [shapes, boardBg, badgeSeq, baseImage, bgImgEl, pan, zoom]);
 
   // Sync default board background when changed in Settings if no custom image loaded
   useEffect(() => {

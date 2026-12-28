@@ -35,7 +35,31 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.35.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.36.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底重构跨网传输底层：原生 Rust STUN + UDP 打洞 P2P 直连 &amp; 自有 Cloudflare R2 / 阿里云 OSS 兜底账号</strong>：针对公共免费文件站（<code>temp.sh</code> / <code>litterbox</code> / <code>tmpfiles.org</code>）频发 500/403/断连导致跨网段大文件必败的根因，全新实现零第三方依赖的 3 级传输引擎：① <strong>同局域网正向/反向直连</strong>；② <strong>原生 RFC 5389 STUN + 双向同步 UDP 打洞 P2P 加密直连</strong>（AES-256-GCM + MTU 安全分片 + 滑动窗口 SACK/NACK 磁盘流式直传，免费穿透跨 Wi-Fi/有线网段、防火墙与路由 NAT，不限大小）；③ <strong>设置窗新增可选「跨网兜底存储账号」</strong>，支持填入自有 <strong>Cloudflare R2（国外免费 10GB + 0 出口流量费）</strong>、<strong>阿里云 OSS（国内 OSS V4 满速）</strong>或自定义 S3（含「测试连接」验证，仅发送方填写、接收方免配置、密文分片送达即自动删除）；同时将握手信令升级为 QoS 1 防丢并修复诊断日志头部版本号。
+                  </li>
+                  <li>
+                    <strong>截图框选工具条「快捷图转文」纯图标化 &amp; 模式自适应小窗</strong>：工具条仅保留纯图标（移除「图转文」文字与冗余按钮），点击绝不跳离当前截图页；<strong>标准模式</strong>下直接在截屏界面弹出结果小窗，内置已识别文字可自由框选复制粘贴，下方依次提供 4 个纯图标快捷按钮（重新识别、合并断行、复制全文、直接隔空推送）；<strong>简洁模式</strong>下不弹小窗，点击直接离线识别并写入系统剪贴板。
+                  </li>
+                  <li>
+                    <strong>设备框拖拽悬停辉光与互勾提示精准修正</strong>：拖动文件到<strong>双方已互相勾选的激活设备框</strong>时呈现清晰的蓝色外发光辉光与高亮边框；拖动到<strong>未互相勾选的设备框</strong>时不再发光，仅平滑紫变蓝并提示「需要双方互相勾选后才能互传」。
+                  </li>
+                  <li>
+                    <strong>全套本地持久化（收发记录 + 截图快捕记录 + 白板透明通道 PNG）&amp; 历史收发记录查看/导出</strong>：收发记录自动加上完整日期（<code>YYYY-MM-DD HH:mm:ss</code>）与详尽悬停气球提示，并连同截图快捕记录、白板涂鸦 RGBA 透明通道 PNG 与可编辑画布状态一并保存在本地程序目录——重启程序或 iOS 切后台切回后全部完好保留；桌面默认显示最近 50 条、手机默认 10 条（均可在「软件设置」自由调整上限），收发记录最底部新增「更多记录请查看历史收发记录文件」长按钮，支持打开查看完整文档与一键导出另存。
+                  </li>
+                  <li>
+                    <strong>永久修复 iOS 从微信选择文件/图像跳转 CineeCatch 妙捕失效</strong>：在 <code>RunEvent::Opened</code> 针对 iOS 17+/27 <code>LSSupportsOpeningDocumentsInPlace</code> 场景先调用 Objective-C <code>startAccessingSecurityScopedResource</code> 授权后再拷贝至持久化应用目录，补齐 <code>Info.plist</code> 图像与办公文档 UTI 声明，并跨标签保持隔空快传组件挂载不丢失暂存文件。
+                  </li>
+                  <li>
+                    <strong>深度排查并彻底解决待机风扇狂转（CPU / GPU / 内存降耗优化）&amp; 设置窗精简</strong>：移除待机态设备框、共享剪贴板与输入框上 24×7 触发 60FPS CPU/GPU 重绘的无限渐变位移动画（仅保留活动传输进度条流畅动画，且窗口最小化到托盘后自动暂停全部 CSS 动画）；移除桌面端多余的 1.8s iOS 收件箱轮询、将隔空快传状态兜底轮询降至 15s 且仅在窗口可见时触发；Rust 剪贴板监听优先零锁比对序列号（未变时 0 锁 0 分配直接休眠）并调优 UDP/MQTT 心跳频率，待机资源占用趋近 0%；同时删除设置窗中与主界面重复的「触发截图时自动隐藏主窗口」勾选项。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.35.0</h4>
                 <ul>
                   <li>
                     <strong>截图框选工具条新增「快捷图转文」按钮与图标</strong>：在框选截图浮动工具条上新增醒目青蓝「图转文」快捷按钮（<code>ScanText</code> 图标 + 文字标签），点击即调用系统原生离线 OCR 极速识别框选区域并直接复制文字到系统剪贴板（若无原生引擎或无识别结果则自动转入图转文字面板，按住 <code>Shift</code> 点击或点旁侧文档图标也可直接进入图转文字面板查看编辑）。
@@ -674,7 +698,31 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.35.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.36.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Cross-Network Transfer Overhaul — Pure Rust STUN + UDP Hole Punching P2P Direct &amp; Optional BYO Cloudflare R2 / Aliyun OSS</strong>: Built a zero-new-dependency 3-tier transport engine replacing unreliable free relays: (1) Same-LAN Forward Push &amp; Reverse Pull; (2) <strong>Native RFC 5389 STUN + Simultaneous UDP Hole Punching P2P Direct</strong> (AES-256-GCM encrypted MTU-safe sliding-window SACK/NACK disk-to-disk streaming—free, unlimited size, penetrates Wi-Fi ↔ Wired subnets, firewalls &amp; NAT routers); (3) <strong>Optional BYO Cloud Fallback in Settings</strong> supporting <strong>Cloudflare R2</strong> (AWS SigV4) and <strong>Aliyun OSS</strong> (OSS V4) + Custom S3 with live Test Connection (sender-only credentials, 10-min Presigned GET for receiver, auto-DELETE after delivery).
+                  </li>
+                  <li>
+                    <strong>Capture Overlay Quick OCR Icon-Only &amp; Mode-Aware Floating Popup</strong>: Toolbar button is now a clean single icon with zero text and never jumps away to the OCR tab; <strong>Standard Mode</strong> opens a compact floating result popup right inside the overlay with selectable text and 4 icon-only buttons underneath (Recognize, Merge Lines, Copy All, Push via AirSync); <strong>Compact Mode</strong> silently extracts and copies straight to the clipboard.
+                  </li>
+                  <li>
+                    <strong>Peer Card Drag-Hover Glow &amp; Mutual-Check Prompt Fix</strong>: Dragging files onto mutually checked active peer cards displays a crisp blue glow &amp; highlight; non-mutual cards show zero glow—only a purple-to-blue tint shift and a clear prompt reminding that both devices must check each other.
+                  </li>
+                  <li>
+                    <strong>Full Local Persistence (Transfer History, Capture History &amp; Whiteboard RGBA PNG) + Full History Viewer/Exporter</strong>: Prepended full dates (<code>YYYY-MM-DD HH:mm:ss</code>) and rich hover tooltips to transfer history; persisted transfer history, capture history, and Whiteboard transparent-alpha RGBA PNG + editable strokes locally so restarts and iOS app switches never lose data; configurable max display count in Settings (default 50 Desktop / 10 Mobile) plus a full-width bottom button to view &amp; export the full history file.
+                  </li>
+                  <li>
+                    <strong>Permanent iOS WeChat &quot;Open With CineeCatch&quot; Fix</strong>: Calls iOS Objective-C <code>startAccessingSecurityScopedResource</code> before staging external file/image URLs into persistent app storage, expands <code>Info.plist</code> UTIs for WeChat images/documents, and keeps AirSync mounted across tabs.
+                  </li>
+                  <li>
+                    <strong>Idle Fan-Spin / CPU-GPU Optimization &amp; Settings Cleanup</strong>: Eliminated 24/7 60 FPS background-position repaints on idle peer/clipboard cards (reserving animations for active transfers and pausing all CSS animations when hidden to tray), restricted iOS inbox polling to iOS only, throttled AirSync fallback polling to 15 s visible-only, short-circuited clipboard watcher on unchanged OS sequence numbers with zero lock churn, and removed the duplicate &quot;Auto-hide main window on capture&quot; checkbox from Settings.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.35.0</h4>
                 <ul>
                   <li>
                     <strong>Quick OCR Button &amp; Icon on Screenshot Selection Toolbar</strong>: Added a prominent cyan-tinted <strong>Quick OCR</strong> (<code>ScanText</code>) button right on the region capture floating toolbar—clicking runs fast native offline OCR on the cropped region and copies text straight to the clipboard (automatically falling back to the full OCR panel if needed, plus a dedicated panel icon right next to it).
