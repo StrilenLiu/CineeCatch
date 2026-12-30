@@ -10,6 +10,16 @@ on:
         required: false
         default: false
         type: boolean
+      android_only:
+        description: "Build & attach ONLY signed Android APK"
+        required: false
+        default: false
+        type: boolean
+      target_tag:
+        description: "Optional GitHub Release tag (e.g. v0.37.0) to attach Android APK to"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -21,7 +31,7 @@ concurrency:
 jobs:
   # 1. Desktop Matrix: Slim Release (Win .msi / macOS universal.dmg / Raspberry Pi arm64.deb) + Full Suite on demand
   build-desktop:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.android_only != true)
     strategy:
       fail-fast: false
       matrix:
@@ -263,9 +273,9 @@ jobs:
           echo "Failed to attach $FILE to $TAG after retries"
           exit 1
 
-  # 2. Mobile Build: Android (.apk) — only on full_suite dispatch (tag push builds 4 slim artifacts only)
+  # 2. Mobile Build: Android (.apk) — on full_suite or android_only dispatch (tag push builds 4 slim artifacts only)
   build-android:
-    if: github.event_name == 'workflow_dispatch' && inputs.full_suite == true
+    if: github.event_name == 'workflow_dispatch' && (inputs.full_suite == true || inputs.android_only == true)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -410,11 +420,12 @@ jobs:
           path: CineeCatch_*_android_arm64.apk
 
       - name: Attach Android APK to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.target_tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TARGET_TAG: ${{ inputs.target_tag }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${INPUT_TARGET_TAG:-$GITHUB_REF_NAME}"
           VER=$(node -p "require('./package.json').version")
           FILE="CineeCatch_${VER}_android_arm64.apk"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
@@ -434,7 +445,7 @@ jobs:
   # 3. Full-Suite Remaining Packages — only on full_suite dispatch (tag push builds 4 slim artifacts only)
   build-full-extras:
     needs: [build-desktop, build-android]
-    if: always() && github.event_name == 'workflow_dispatch' && inputs.full_suite == true
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.full_suite == true && inputs.android_only != true
     strategy:
       fail-fast: false
       matrix:
