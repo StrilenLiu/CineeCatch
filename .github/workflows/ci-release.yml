@@ -273,9 +273,9 @@ jobs:
           echo "Failed to attach $FILE to $TAG after retries"
           exit 1
 
-  # 2. Mobile Build: Android (.apk) — on full_suite or android_only dispatch (tag push builds 4 slim artifacts only)
+  # 2. Mobile Build: Android (.apk) — included in default 5-artifact tag releases + android_only / full_suite dispatch
   build-android:
-    if: github.event_name == 'workflow_dispatch' && (inputs.full_suite == true || inputs.android_only == true)
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.full_suite == true || inputs.android_only == true))
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository

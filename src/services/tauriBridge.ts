@@ -19,6 +19,7 @@ import type {
   PeerDevice,
   PlatformInfo,
   QrPortalInfo,
+  StagedPathsSummary,
   TransferRecord,
 } from "../types";
 
@@ -419,6 +420,31 @@ export async function expandPathsWithRel(
     });
   } catch {
     return paths.map((p) => [p, ""]);
+  }
+}
+
+export async function summarizeStagedPaths(
+  paths: string[]
+): Promise<StagedPathsSummary> {
+  if (!isTauriRuntime() || paths.length === 0) {
+    return { items: [], total_files: 0, total_bytes: 0 };
+  }
+  try {
+    return await invoke<StagedPathsSummary>("summarize_staged_paths", {
+      paths,
+    });
+  } catch {
+    return {
+      items: paths.map((p) => ({
+        path: p,
+        name: p.split(/[\\/]/).pop() || p,
+        is_dir: false,
+        file_count: 1,
+        total_bytes: 0,
+      })),
+      total_files: paths.length,
+      total_bytes: 0,
+    };
   }
 }
 

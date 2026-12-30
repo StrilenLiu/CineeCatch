@@ -647,6 +647,7 @@ pub fn run() {
             p2p::p2p_clear_clipboard,
             p2p::expand_paths_recursive,
             p2p::expand_paths_with_rel,
+            p2p::summarize_staged_paths,
             p2p::copy_files_to_clipboard,
             p2p::push_current_clipboard_all,
             p2p::p2p_get_qr_portal,

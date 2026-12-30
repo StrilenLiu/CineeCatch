@@ -2452,15 +2452,44 @@ pub async fn commit_temp_file_with_ios_bookmark_support(
 
     let part_dir = dest.parent().unwrap_or(dest);
     let _ = tokio::fs::create_dir_all(part_dir).await;
-    if tokio::fs::rename(temp_file, dest).await.is_err() {
+    if let Err(rename_err) = tokio::fs::rename(temp_file, dest).await {
         let part_path = part_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
-        let copied = tokio::fs::copy(temp_file, &part_path).await.is_ok()
-            && tokio::fs::rename(&part_path, dest).await.is_ok();
-        if !copied {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return false;
+        match tokio::fs::copy(temp_file, &part_path).await {
+            Ok(_) => match tokio::fs::rename(&part_path, dest).await {
+                Ok(_) => {
+                    let _ = tokio::fs::remove_file(temp_file).await;
+                }
+                Err(fin_err) => {
+                    crate::logger::log_error(
+                        "transfer",
+                        format!(
+                            "commit_temp_file final rename failed: src='{}' part='{}' dest='{}' rename_err={} fin_err={}",
+                            temp_file.display(),
+                            part_path.display(),
+                            dest.display(),
+                            rename_err,
+                            fin_err
+                        ),
+                    );
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return false;
+                }
+            },
+            Err(copy_err) => {
+                crate::logger::log_error(
+                    "transfer",
+                    format!(
+                        "commit_temp_file copy failed: src='{}' dest='{}' rename_err={} copy_err={}",
+                        temp_file.display(),
+                        dest.display(),
+                        rename_err,
+                        copy_err
+                    ),
+                );
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return false;
+            }
         }
-        let _ = tokio::fs::remove_file(temp_file).await;
     }
 
     #[cfg(target_os = "ios")]
@@ -3036,13 +3065,111 @@ pub fn enqueue_system_notification(title: String, body: String) {
 }
 
 #[cfg(target_os = "windows")]
+fn ensure_windows_toast_aumid() -> &'static str {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
+    };
+
+    const AUMID: &str = "com.strilen.cineecatch";
+    static REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        // Cache crisp embedded PNG icon into %LOCALAPPDATA%\com.strilen.cineecatch\toast_icon.png
+        let icon_path = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("com.strilen.cineecatch")
+            .join("toast_icon.png");
+        if let Some(parent) = icon_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if !icon_path.exists() {
+            let _ = std::fs::write(&icon_path, include_bytes!("../icons/128x128.png"));
+        }
+
+        let subkey: Vec<u16> =
+            std::ffi::OsStr::new("Software\\Classes\\AppUserModelId\\com.strilen.cineecatch")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), &mut hkey).is_ok() {
+                let set_reg_sz = |name: &str, val: &str| {
+                    let nw: Vec<u16> = std::ffi::OsStr::new(name)
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let vw: Vec<u16> = std::ffi::OsStr::new(val)
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let bytes = std::slice::from_raw_parts(
+                        vw.as_ptr() as *const u8,
+                        vw.len() * std::mem::size_of::<u16>(),
+                    );
+                    let _ = RegSetValueExW(
+                        hkey,
+                        PCWSTR(nw.as_ptr()),
+                        0,
+                        REG_SZ,
+                        Some(bytes),
+                    );
+                };
+                set_reg_sz("DisplayName", "CineeCatch 妙捕");
+                set_reg_sz("IconBackgroundColor", "FF1E293B");
+                if icon_path.exists() {
+                    set_reg_sz("IconUri", &icon_path.to_string_lossy());
+                }
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    });
+    AUMID
+}
+
+#[cfg(target_os = "windows")]
+fn dispatch_windows_winrt_toast(title: &str, body: &str) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+
+    let escape_xml = |s: &str| -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    };
+    let aumid = ensure_windows_toast_aumid();
+    let xml_str = format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        escape_xml(title),
+        escape_xml(body)
+    );
+    let doc = XmlDocument::new().map_err(|e| format!("XmlDocument::new: {}", e))?;
+    doc.LoadXml(&HSTRING::from(xml_str))
+        .map_err(|e| format!("LoadXml: {}", e))?;
+    let toast = ToastNotification::CreateToastNotification(&doc)
+        .map_err(|e| format!("CreateToastNotification: {}", e))?;
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(aumid))
+        .map_err(|e| format!("CreateToastNotifierWithId: {}", e))?;
+    notifier
+        .Show(&toast)
+        .map_err(|e| format!("ToastNotifier::Show: {}", e))
+}
+
+#[cfg(target_os = "windows")]
 fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>) {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     use windows::Win32::UI::Shell::{
-        ExtractIconW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_STATE, NIF_TIP, NIIF_LARGE_ICON,
-        NIIF_USER, NIM_ADD, NIM_DELETE, NIS_HIDDEN, NOTIFYICONDATAW,
+        ExtractIconW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER,
+        NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, LoadIconW, HWND_MESSAGE, IDI_APPLICATION, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -3061,75 +3188,81 @@ fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>
     }
 
     unsafe {
-        let class_name: Vec<u16> = std::ffi::OsStr::new("STATIC")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let win_name: Vec<u16> = std::ffi::OsStr::new("CineeCatchNotifyHost")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
 
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            PCWSTR(class_name.as_ptr()),
-            PCWSTR(win_name.as_ptr()),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            HWND_MESSAGE,
-            None,
-            None,
-            None,
-        )
-        .unwrap_or(HWND::default());
-
-        if hwnd.0.is_null() {
-            return;
-        }
-
-        let icon = if let Ok(exe_path) = std::env::current_exe() {
-            let exe_wide: Vec<u16> = exe_path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let h = ExtractIconW(None, PCWSTR(exe_wide.as_ptr()), 0);
-            if !h.0.is_null() && (h.0 as isize) > 1 {
-                h
-            } else {
-                LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+    while let Ok((title, body)) = rx.recv() {
+        // Primary path (v0.39.0): Native WinRT Toast Notification — pops directly into Windows 10/11
+        // Action Center notification queue with ZERO duplicate system tray icons!
+        if let Err(winrt_err) = dispatch_windows_winrt_toast(&title, &body) {
+            crate::logger::log_warn(
+                "notify",
+                format!(
+                    "WinRT toast failed ({}), falling back to Shell_NotifyIconW",
+                    winrt_err
+                ),
+            );
+            // Fallback only if WinRT is unavailable (e.g. stripped Server/LTSC):
+            unsafe {
+                let class_name: Vec<u16> = std::ffi::OsStr::new("STATIC")
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let win_name: Vec<u16> = std::ffi::OsStr::new("CineeCatchNotifyHost")
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(win_name.as_ptr()),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap_or(HWND::default());
+                if !hwnd.0.is_null() {
+                    let icon = if let Ok(exe_path) = std::env::current_exe() {
+                        let exe_wide: Vec<u16> = exe_path
+                            .as_os_str()
+                            .encode_wide()
+                            .chain(std::iter::once(0))
+                            .collect();
+                        let h = ExtractIconW(None, PCWSTR(exe_wide.as_ptr()), 0);
+                        if !h.0.is_null() && (h.0 as isize) > 1 {
+                            h
+                        } else {
+                            LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+                        }
+                    } else {
+                        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+                    };
+                    let mut nid = NOTIFYICONDATAW {
+                        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                        hWnd: hwnd,
+                        uID: 0xC1EE,
+                        uFlags: NIF_ICON | NIF_TIP | NIF_INFO,
+                        hIcon: icon,
+                        hBalloonIcon: icon,
+                        dwInfoFlags: NIIF_USER | NIIF_LARGE_ICON,
+                        ..Default::default()
+                    };
+                    copy_utf16_fixed("CineeCatch 妙捕", &mut nid.szTip);
+                    copy_utf16_fixed(&title, &mut nid.szInfoTitle);
+                    copy_utf16_fixed(&body, &mut nid.szInfo);
+                    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                    std::thread::sleep(Duration::from_millis(5200));
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                }
             }
-        } else {
-            LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
-        };
-
-        while let Ok((title, body)) = rx.recv() {
-            // Keep transient notification icon strictly HIDDEN (NIS_HIDDEN) and delete immediately after
-            // firing toast into Windows Action Center so NO duplicate "CineeCatch 妙捕" tray icon ever appears! (Item #9)
-            let mut nid = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uID: 0xC1EE,
-                uFlags: NIF_ICON | NIF_TIP | NIF_INFO | NIF_STATE,
-                dwState: NIS_HIDDEN,
-                dwStateMask: NIS_HIDDEN,
-                hIcon: icon,
-                hBalloonIcon: icon,
-                dwInfoFlags: NIIF_USER | NIIF_LARGE_ICON,
-                ..Default::default()
-            };
-            copy_utf16_fixed("CineeCatch", &mut nid.szTip);
-            copy_utf16_fixed(&title, &mut nid.szInfoTitle);
-            copy_utf16_fixed(&body, &mut nid.szInfo);
-
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-            std::thread::sleep(Duration::from_millis(300));
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-            std::thread::sleep(Duration::from_millis(200));
         }
+        std::thread::sleep(Duration::from_millis(220));
     }
 }
 
@@ -5661,6 +5794,111 @@ pub fn p2p_share_to_portal(
         other => return Err(format!("Unsupported kind: {}", other)),
     }
     Ok(())
+}
+
+/// Summary of a top-level staged file or folder for 1-level staging cache display (v0.39.0 Item #3)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StagedItemSummary {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub file_count: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StagedPathsSummary {
+    pub items: Vec<StagedItemSummary>,
+    pub total_files: u64,
+    pub total_bytes: u64,
+}
+
+fn count_dir_files_and_bytes(dir: &Path, depth: usize) -> (u64, u64) {
+    if depth > 40 {
+        return (0, 0);
+    }
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                let (c, b) = count_dir_files_and_bytes(&p, depth + 1);
+                count += c;
+                bytes += b;
+            } else if meta.is_file() {
+                count += 1;
+                bytes += meta.len();
+            }
+        }
+    }
+    (count, bytes)
+}
+
+#[tauri::command]
+pub async fn summarize_staged_paths(paths: Vec<String>) -> Result<StagedPathsSummary, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut items = Vec::with_capacity(paths.len());
+        let mut total_files = 0u64;
+        let mut total_bytes = 0u64;
+        for raw in paths {
+            let norm = normalize_local_file_path(&raw);
+            let name = norm
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| raw.clone());
+            match std::fs::metadata(&norm) {
+                Ok(meta) if meta.is_dir() => {
+                    let (fc, tb) = count_dir_files_and_bytes(&norm, 0);
+                    total_files += fc;
+                    total_bytes += tb;
+                    items.push(StagedItemSummary {
+                        path: raw,
+                        name,
+                        is_dir: true,
+                        file_count: fc,
+                        total_bytes: tb,
+                    });
+                }
+                Ok(meta) => {
+                    let sz = meta.len();
+                    total_files += 1;
+                    total_bytes += sz;
+                    items.push(StagedItemSummary {
+                        path: raw,
+                        name,
+                        is_dir: false,
+                        file_count: 1,
+                        total_bytes: sz,
+                    });
+                }
+                Err(_) => {
+                    items.push(StagedItemSummary {
+                        path: raw,
+                        name,
+                        is_dir: false,
+                        file_count: 1,
+                        total_bytes: 0,
+                    });
+                    total_files += 1;
+                }
+            }
+        }
+        StagedPathsSummary {
+            items,
+            total_files,
+            total_bytes,
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// List selectable writable save directories on mobile (Documents/CineeCatch + subfolders)

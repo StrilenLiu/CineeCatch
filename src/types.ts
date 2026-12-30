@@ -252,6 +252,20 @@ export interface TransferProgressPayload {
   status_detail?: string | null;
 }
 
+export interface StagedItemSummary {
+  path: string;
+  name: string;
+  is_dir: boolean;
+  file_count: number;
+  total_bytes: number;
+}
+
+export interface StagedPathsSummary {
+  items: StagedItemSummary[];
+  total_files: number;
+  total_bytes: number;
+}
+
 export interface StunServerProbeResult {
   host_port: string;
   label: string;

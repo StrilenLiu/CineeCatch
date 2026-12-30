@@ -55,7 +55,8 @@ const PIPELINE_PIECE_SM_BYTES: usize = 256 * 1024; // 256 KB pieces for <= 4 MB 
 const PIPELINE_PIECE_MEDIUM_BYTES: usize = 512 * 1024; // 512 KB pieces for 4..32 MB
 const PIPELINE_PIECE_LARGE_BYTES: usize = 1024 * 1024; // 1 MB pieces for 32..200 MB
 const PIPELINE_PIECE_XL_BYTES: usize = 2 * 1024 * 1024; // 2 MB pieces for > 200 MB
-const PIPELINE_UPLOAD_CONCURRENCY: usize = 4; // 4 steady HTTP/1.1 TCP sockets (saturates uplink cleanly!)
+const PIPELINE_UPLOAD_CONCURRENCY: usize = 4; // 4 steady HTTP/1.1 TCP sockets for BYO R2/OSS/S3/B2
+const PIPELINE_PUBLIC_RELAY_CONCURRENCY: usize = 3; // 3 staggered sockets on public relays (prevents 429 burst throttling!)
 const PIPELINE_DOWNLOAD_CONCURRENCY: usize = 6; // 6 parallel download sockets drain pieces faster than arrival
 const PIPELINE_IN_FLIGHT_WINDOW: usize = 12; // Sliding-window backpressure: at most 12 unconfirmed pieces ahead of receiver!
 /// Free public cross-network relay ceiling (2 GiB). Same-LAN forward push & reverse LAN pull have NO size cap
@@ -717,6 +718,22 @@ enum RoomEnvelope {
         #[serde(default)]
         batch_id: Option<String>,
     },
+    /// Bidirectional 1:1 status, channel pill, retry narration, SHA-256 verification & error mirror (v0.39.0 Item #5)
+    #[serde(rename = "transfer_status_sync")]
+    TransferStatusSync {
+        transfer_id: String,
+        #[serde(default)]
+        target_id: Option<String>,
+        sender_id: String,
+        #[serde(default)]
+        channel_label: Option<String>,
+        #[serde(default)]
+        status_detail: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
     /// Backward-compatible reception ONLY (for pre-v0.25 senders)
     #[serde(rename = "relay_upload_progress")]
     RelayUploadProgress {
@@ -920,6 +937,8 @@ struct IncomingPipelineStream {
     dl_semaphore: Arc<Semaphore>,
     last_progress_emit: parking_lot::Mutex<Instant>,
     last_full_have_sync: parking_lot::Mutex<Instant>,
+    synced_channel: RwLock<Option<String>>,
+    synced_detail: RwLock<Option<String>>,
     finalized: AtomicBool,
 }
 
@@ -1017,8 +1036,12 @@ impl IncomingPipelineStream {
         } else if self.udp_p2p_active.load(Ordering::Relaxed) {
             Some("UDP 打洞直连".to_string())
         } else {
-            Some("全球加密中转".to_string())
+            self.synced_channel
+                .read()
+                .clone()
+                .or_else(|| Some("全球加密中转".to_string()))
         };
+        let active_det = self.synced_detail.read().clone();
 
         if !self.is_auto_sync {
             let _ = state.app_handle.emit(
@@ -1036,7 +1059,7 @@ impl IncomingPipelineStream {
                     batch_index: self.batch_index,
                     batch_total: self.batch_total,
                     channel_label: active_ch,
-                    status_detail: None,
+                    status_detail: active_det,
                 },
             );
         }
@@ -1068,7 +1091,12 @@ impl IncomingPipelineStream {
                 .current_session_tuple()
                 .map(|(c, _, _)| c)
                 .unwrap_or_else(|| client.clone());
-            spawn_publish(live_client, topic.to_string(), pkt);
+            // Use QoS 1 when reporting failed_piece or forced milestone ticks so 5G packet loss NEVER stalls failover!
+            if failed_piece.is_some() || force {
+                spawn_publish_qos1(live_client, topic.to_string(), pkt);
+            } else {
+                spawn_publish(live_client, topic.to_string(), pkt);
+            }
         }
     }
 }
@@ -1763,7 +1791,7 @@ fn build_mqtt_client_and_loop(
     let client_id = format!("cc-{}-{}", dev_prefix, rand_suffix);
 
     let mut mqttoptions = MqttOptions::new(client_id, host, port);
-    mqttoptions.set_keep_alive(Duration::from_secs(20));
+    mqttoptions.set_keep_alive(Duration::from_secs(15));
     mqttoptions.set_clean_session(true);
     mqttoptions.set_inflight(64);
     mqttoptions.set_max_packet_size(512 * 1024, 512 * 1024);
@@ -1886,12 +1914,64 @@ async fn finalize_incoming_stream_file(
         let _ = tokio::fs::remove_dir_all(piece_dir).await;
         dl_state.stream_receives.write().remove(&transfer_id);
         dl_state.active_controls.write().remove(&transfer_id);
-        let msg = "SHA-256 校验失败".to_string();
+        let msg = "SHA-256 完整性校验失败（文件分片受损，已自动拦截）".to_string();
         emit_fail(msg.clone());
         return Err(msg);
     }
 
-    let _ = tokio::fs::remove_dir_all(piece_dir).await;
+    // Mirror SHA-256 passed + disk commit milestone to BOTH Receiver and Sender (v0.39.0 Item #5)!
+    if !stream_arc.is_auto_sync {
+        let verify_msg = "SHA-256 完整性校验通过，正在写入目标目录…".to_string();
+        let ch_label = if stream_arc.lan_pull_active.load(Ordering::Relaxed) {
+            Some("局域网直连".to_string())
+        } else if stream_arc.udp_p2p_active.load(Ordering::Relaxed) {
+            Some("UDP 打洞直连".to_string())
+        } else {
+            stream_arc
+                .synced_channel
+                .read()
+                .clone()
+                .or_else(|| Some("全球加密中转".to_string()))
+        };
+        let _ = dl_state.app_handle.emit(
+            "p2p://progress",
+            TransferProgressPayload {
+                transfer_id: transfer_id.clone(),
+                file_name: stream_arc.file_name.clone(),
+                direction: "incoming".to_string(),
+                transferred_bytes: total_written,
+                total_bytes: stream_arc.total_bytes,
+                percent: 99.6,
+                speed_bps: 0,
+                status: "transferring".to_string(),
+                batch_id: stream_arc.batch_id.clone(),
+                batch_index: stream_arc.batch_index,
+                batch_total: stream_arc.batch_total,
+                channel_label: ch_label.clone(),
+                status_detail: Some(verify_msg.clone()),
+            },
+        );
+        let sync_env = RoomEnvelope::TransferStatusSync {
+            transfer_id: transfer_id.clone(),
+            target_id: Some(stream_arc.sender_id.clone()),
+            sender_id: responder_id.to_string(),
+            channel_label: ch_label,
+            status_detail: Some(verify_msg),
+            status: Some("transferring".to_string()),
+            error: None,
+        };
+        if let Ok(pkt) = encrypt_envelope(dl_key, &sync_env) {
+            let live_c = dl_state
+                .current_session_tuple()
+                .map(|(c, _, _)| c)
+                .unwrap_or_else(|| dl_client.clone());
+            spawn_publish(live_c, dl_topic.to_string(), pkt);
+        }
+    }
+
+    // CRITICAL FIX (v0.39.0 Item #1): NEVER delete `piece_dir` BEFORE reading/committing `temp_file`!
+    // Previously `remove_dir_all(piece_dir)` ran here and deleted `merged_temp` before `commit_temp_file_with_ios_bookmark_support`,
+    // causing EVERY cross-network relay transfer to fail at 99.5% with "接收端写入磁盘失败"!
     dl_state.stream_receives.write().remove(&transfer_id);
     dl_state.active_controls.write().remove(&transfer_id);
 
@@ -1953,6 +2033,7 @@ async fn finalize_incoming_stream_file(
         .await;
         if let Err(fat_err) = check_dest_fat32_limit(&dir, total_written) {
             let _ = tokio::fs::remove_file(temp_file).await;
+            let _ = tokio::fs::remove_dir_all(piece_dir).await;
             emit_fail(fat_err.clone());
             return Err(fat_err);
         }
@@ -1981,7 +2062,11 @@ async fn finalize_incoming_stream_file(
         .await;
         if !written_ok {
             let _ = tokio::fs::remove_file(temp_file).await;
-            let msg = "接收端写入磁盘失败".to_string();
+            let _ = tokio::fs::remove_dir_all(piece_dir).await;
+            let msg = format!(
+                "接收端写入目标目录失败（请检查「{}」权限或磁盘空间）",
+                dir.display()
+            );
             emit_fail(msg.clone());
             return Err(msg);
         }
@@ -2030,6 +2115,9 @@ async fn finalize_incoming_stream_file(
             );
         }
     }
+
+    // Safe to remove temporary piece directory now that `temp_file` has been committed to final destination!
+    let _ = tokio::fs::remove_dir_all(piece_dir).await;
 
     // Cache completion ONLY under this unique random transfer_id (300s) to heal lost `done: true` ACKs
     dl_state.completed_streams.write().insert(
@@ -3217,6 +3305,8 @@ impl CloudRoomState {
         let high_water_bytes = AtomicU64::new(0);
         let current_channel: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
         let current_detail: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+        let last_mirrored_sync: Arc<RwLock<(Option<String>, Option<String>, String)>> =
+            Arc::new(RwLock::new((None, None, String::new())));
 
         let emit_prog_ex = |transferred: u64,
                             pct: f32,
@@ -3268,10 +3358,44 @@ impl CloudRoomState {
                         batch_id: batch_id.clone(),
                         batch_index,
                         batch_total,
-                        channel_label: ch_val,
-                        status_detail: det_val,
+                        channel_label: ch_val.clone(),
+                        status_detail: det_val.clone(),
                     },
                 );
+
+                // v0.39.0 Item #5: Strictly mirror channel badge, phase narration, retries & errors 1:1 to Receiver!
+                if status != "completed" && status != "cancelled" {
+                    let sig = (ch_val.clone(), det_val.clone(), status.to_string());
+                    let should_mirror = {
+                        let mut guard = last_mirrored_sync.write();
+                        if *guard != sig {
+                            *guard = sig;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_mirror {
+                        if let Some((c, t, k)) = self.current_session_tuple() {
+                            let env = RoomEnvelope::TransferStatusSync {
+                                transfer_id: transfer_id.clone(),
+                                target_id: target_id.clone(),
+                                sender_id: my_id.clone(),
+                                channel_label: ch_val,
+                                status_detail: det_val.clone(),
+                                status: Some(status.to_string()),
+                                error: if status == "error" { det_val } else { None },
+                            };
+                            if let Ok(pkt) = encrypt_envelope(&k, &env) {
+                                if status == "error" || status == "stalled" {
+                                    spawn_publish_qos1(c, t, pkt);
+                                } else {
+                                    spawn_publish(c, t, pkt);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         };
 
@@ -3432,13 +3556,33 @@ impl CloudRoomState {
             let mut pipeline_err: Option<String> = None;
             let mut pipeline_notice: Option<String> = None;
 
-            for hs_try in 0..6 {
+            for hs_try in 0..9 {
                 if *ctrl_rx.borrow() == TransferControl::Stopped {
                     self.p2p_state.remove_lan_pull(&transfer_id);
                     self.stream_waiters.write().remove(&transfer_id);
                     self.active_controls.write().remove(&transfer_id);
                     emit_prog(0, 0.0, 0, "cancelled");
                     return Err("传输已停止".to_string());
+                }
+                // Wait gracefully if local MQTT is reconnecting mid-handshake (v0.39.0 Item #4)
+                if !*self.connected.read() {
+                    emit_prog_ex(
+                        0,
+                        0.0,
+                        0,
+                        "stalled",
+                        Some("自动重连"),
+                        Some("跨网信令链路波动，正在自动重连并唤醒对方设备…"),
+                    );
+                    for _ in 0..20 {
+                        if *self.connected.read() || *ctrl_rx.borrow() == TransferControl::Stopped {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    if let Some((c, t, _)) = self.current_session_tuple() {
+                        spawn_publish_qos1(c, t, start_stream_pkt.clone());
+                    }
                 }
                 if hs_try == 1 {
                     emit_prog_ex(
@@ -3449,6 +3593,19 @@ impl CloudRoomState {
                         Some("通道协商"),
                         Some("正在等待对方设备应答（若对方处于后台/锁屏，可能需要 1~3 秒唤醒）…"),
                     );
+                } else if hs_try == 3 || hs_try == 6 {
+                    emit_prog_ex(
+                        0,
+                        0.0,
+                        0,
+                        "transferring",
+                        Some("自动重连"),
+                        Some(&format!(
+                            "对方设备网络较慢，正在自动重发握手信号唤醒（第 {} 次尝试）…",
+                            hs_try + 1
+                        )),
+                    );
+                    self.broadcast_presence_now();
                 }
                 match tokio::time::timeout(Duration::from_millis(1200), srx.recv()).await {
                     Ok(Some(sp)) => {
@@ -3509,7 +3666,7 @@ impl CloudRoomState {
                         break;
                     }
                     _ => {
-                        if hs_try < 5 {
+                        if hs_try < 8 {
                             if let Some((c, t, _)) = self.current_session_tuple() {
                                 spawn_publish_qos1(c, t, start_stream_pkt.clone());
                             }
@@ -3973,7 +4130,12 @@ impl CloudRoomState {
                     }
 
                     let session_ref = self.session.clone();
-                    for worker_idx in 0..PIPELINE_UPLOAD_CONCURRENCY {
+                    let worker_count = if custom_relay_cfg.is_some() {
+                        PIPELINE_UPLOAD_CONCURRENCY
+                    } else {
+                        PIPELINE_PUBLIC_RELAY_CONCURRENCY
+                    };
+                    for worker_idx in 0..worker_count {
                         let q_rx = offer_queue_rx.clone();
                         let w_source = source.clone();
                         let mut w_ctrl = ctrl_rx.clone();
@@ -3992,10 +4154,19 @@ impl CloudRoomState {
                         let w_last_host = last_active_host_idx.clone();
                         let w_ch = current_channel.clone();
                         let w_det = current_detail.clone();
+                        let w_app = self.app_handle.clone();
+                        let w_fname = file_name.clone();
+                        let w_bid = batch_id.clone();
+                        let w_bidx = batch_index;
+                        let w_btot = batch_total;
+                        let w_auto = is_auto_sync;
+                        let w_hw_bytes = high_water_bytes.load(Ordering::Relaxed);
+                        let w_hw_pct = high_water_pct_x100.load(Ordering::Relaxed);
+                        let _ = (w_hw_bytes, w_hw_pct);
 
                         worker_handles.push(tauri::async_runtime::spawn(async move {
                             if worker_idx > 0 {
-                                tokio::time::sleep(Duration::from_millis(80 * worker_idx as u64))
+                                tokio::time::sleep(Duration::from_millis(120 * worker_idx as u64))
                                     .await;
                             }
                             loop {
@@ -4050,7 +4221,7 @@ impl CloudRoomState {
                                         pidx,
                                         uuid::Uuid::new_v4().simple()
                                     );
-                                    for retry in 0..3 {
+                                    for retry in 0..5 {
                                         if *w_ctrl.borrow() == TransferControl::Stopped {
                                             return;
                                         }
@@ -4070,26 +4241,82 @@ impl CloudRoomState {
                                             Err(e) => {
                                                 last_err = e;
                                                 tokio::time::sleep(Duration::from_millis(
-                                                    350 * (retry + 1) as u64,
+                                                    400 * (retry + 1) as u64,
                                                 ))
                                                 .await;
                                             }
                                         }
                                     }
                                 } else {
-                                    let pref_slice = if w_pref_hosts.is_empty() {
-                                        None
-                                    } else {
-                                        Some(w_pref_hosts.as_slice())
-                                    };
-                                    for retry in 0..3 {
+                                    let mut dynamic_pref: Vec<usize> = (*w_pref_hosts).clone();
+                                    for retry in 0..5 {
                                         if *w_ctrl.borrow() == TransferControl::Stopped {
                                             return;
                                         }
+                                        // On retry #2, run a fresh millisecond probe across all 7 global relays to rescue from node fluctuations! (v0.39.0 Item #4)
+                                        if retry == 2 {
+                                            let note = format!(
+                                                "中转节点出现波动，正在自动重探全球最优节点并重试分片 #{}（第 {} 次自动重试）…",
+                                                pidx + 1,
+                                                retry + 1
+                                            );
+                                            *w_det.write() = Some(note.clone());
+                                            if !w_auto {
+                                                let _ = w_app.emit(
+                                                    "p2p://progress",
+                                                    TransferProgressPayload {
+                                                        transfer_id: w_tid.clone(),
+                                                        file_name: w_fname.clone(),
+                                                        direction: "outgoing".to_string(),
+                                                        transferred_bytes: 0,
+                                                        total_bytes,
+                                                        percent: 0.0,
+                                                        speed_bps: 0,
+                                                        status: "transferring".to_string(),
+                                                        batch_id: w_bid.clone(),
+                                                        batch_index: w_bidx,
+                                                        batch_total: w_btot,
+                                                        channel_label: w_ch.read().clone(),
+                                                        status_detail: Some(note.clone()),
+                                                    },
+                                                );
+                                                let live_c = w_session
+                                                    .read()
+                                                    .as_ref()
+                                                    .map(|s| s.client.clone());
+                                                if let Some(c) = live_c {
+                                                    let sync_env = RoomEnvelope::TransferStatusSync {
+                                                        transfer_id: w_tid.clone(),
+                                                        target_id: w_target.clone(),
+                                                        sender_id: w_my_id.clone(),
+                                                        channel_label: w_ch.read().clone(),
+                                                        status_detail: Some(note),
+                                                        status: Some("transferring".to_string()),
+                                                        error: None,
+                                                    };
+                                                    if let Ok(pkt) = encrypt_envelope(&w_key, &sync_env) {
+                                                        spawn_publish(c, w_topic.clone(), pkt);
+                                                    }
+                                                }
+                                            }
+                                            let refreshed = probe_global_relay_pool(true).await;
+                                            let fresh_scores = probe_details_to_scores(&refreshed);
+                                            if !fresh_scores.is_empty() {
+                                                dynamic_pref = fresh_scores
+                                                    .into_iter()
+                                                    .map(|s| s.host_idx)
+                                                    .collect();
+                                            }
+                                        }
+                                        let pref_slice = if dynamic_pref.is_empty() {
+                                            None
+                                        } else {
+                                            Some(dynamic_pref.as_slice())
+                                        };
                                         match upload_pipeline_piece_https(
                                             &enc_piece,
                                             worker_idx + retry,
-                                            avoid_host,
+                                            if retry == 0 { avoid_host } else { None },
                                             pref_slice,
                                             w_ctrl.clone(),
                                         )
@@ -4099,17 +4326,43 @@ impl CloudRoomState {
                                                 let prev_h = w_last_host
                                                     .swap(used_host as u32, Ordering::Relaxed)
                                                     as usize;
-                                                *w_ch.write() = Some(format!(
+                                                let next_ch = format!(
                                                     "加密中转 · {}",
                                                     host_name(used_host)
-                                                ));
-                                                if avoid_host.is_some() && prev_h != used_host {
-                                                    *w_det.write() = Some(format!(
-                                                        "节点热切换：检测到 {} 波动，已无缝切换至 {} 续传分片 #{}",
-                                                        host_name(prev_h),
+                                                );
+                                                *w_ch.write() = Some(next_ch.clone());
+                                                if (avoid_host.is_some() || retry > 0)
+                                                    && prev_h != used_host
+                                                {
+                                                    let sw_note = format!(
+                                                        "节点热切换：已无缝切换至 {} 续传分片 #{}",
                                                         host_name(used_host),
                                                         pidx + 1
-                                                    ));
+                                                    );
+                                                    *w_det.write() = Some(sw_note.clone());
+                                                    let live_c = w_session
+                                                        .read()
+                                                        .as_ref()
+                                                        .map(|s| s.client.clone());
+                                                    if let Some(c) = live_c {
+                                                        let sync_env =
+                                                            RoomEnvelope::TransferStatusSync {
+                                                                transfer_id: w_tid.clone(),
+                                                                target_id: w_target.clone(),
+                                                                sender_id: w_my_id.clone(),
+                                                                channel_label: Some(next_ch),
+                                                                status_detail: Some(sw_note),
+                                                                status: Some(
+                                                                    "transferring".to_string(),
+                                                                ),
+                                                                error: None,
+                                                            };
+                                                        if let Ok(pkt) =
+                                                            encrypt_envelope(&w_key, &sync_env)
+                                                        {
+                                                            spawn_publish(c, w_topic.clone(), pkt);
+                                                        }
+                                                    }
                                                 }
                                                 uploaded = Some((dl_url, used_host, None));
                                                 break;
@@ -4120,7 +4373,7 @@ impl CloudRoomState {
                                                     return;
                                                 }
                                                 tokio::time::sleep(Duration::from_millis(
-                                                    280 * (retry + 1) as u64,
+                                                    350 * (retry + 1) as u64,
                                                 ))
                                                 .await;
                                             }
@@ -4161,7 +4414,7 @@ impl CloudRoomState {
                                             piece_sha256: piece_sha,
                                             download_url: dl_url,
                                         };
-                                        // ALWAYS read the freshest live MQTT session so mid-transfer reconnects NEVER drop offers!
+                                        // ALWAYS publish offers with QoS 1 over freshest LIVE MQTT session so 5G packet loss NEVER drops pieces!
                                         let live_c = w_session
                                             .read()
                                             .as_ref()
@@ -4169,7 +4422,7 @@ impl CloudRoomState {
                                         if let (Some(c), Ok(pkt)) =
                                             (live_c, encrypt_envelope(&w_key, &offer))
                                         {
-                                            spawn_publish(c, w_topic.clone(), pkt);
+                                            spawn_publish_qos1(c, w_topic.clone(), pkt);
                                         }
                                     }
                                     None => {
@@ -4196,7 +4449,7 @@ impl CloudRoomState {
                 let mut up_err_open = !worker_handles.is_empty();
                 let mut idle_ticks = 0u32;
 
-                while idle_ticks < 35 {
+                while idle_ticks < 55 {
                     loop {
                         let ctrl_now = *ctrl_rx.borrow();
                         match ctrl_now {
@@ -4316,7 +4569,7 @@ impl CloudRoomState {
                                                 let mut avoid_h: Option<usize> = None;
                                                 let mut can_reupload = false;
                                                 if let Some(rec) = offered_pieces.write().get_mut(&bad_pidx) {
-                                                    if rec.reupload_count < 3 {
+                                                    if rec.reupload_count < 5 {
                                                         rec.reupload_count += 1;
                                                         rec.last_offered_at = Instant::now();
                                                         avoid_h = Some(rec.host_idx);
@@ -4384,7 +4637,7 @@ impl CloudRoomState {
                                                             download_url: dl_url,
                                                         };
                                                         if let Ok(pkt) = encrypt_envelope(&cipher_key, &offer) {
-                                                            spawn_publish(c.clone(), t.clone(), pkt);
+                                                            spawn_publish_qos1(c.clone(), t.clone(), pkt);
                                                         }
                                                     }
                                                 }
@@ -4431,7 +4684,27 @@ impl CloudRoomState {
                                     }
                                 }
                                 _ => {
-                                    idle_ticks += 1;
+                                    // If local MQTT briefly reconnected, wait gracefully without burning timeout budget! (v0.39.0 Item #4)
+                                    if !*self.connected.read() {
+                                        emit_prog_ex(
+                                            high_water_bytes.load(Ordering::Relaxed),
+                                            high_water_pct_x100.load(Ordering::Relaxed) as f32 / 100.0,
+                                            0,
+                                            "stalled",
+                                            None,
+                                            Some("信令连接波动，正在自动重连并恢复分片同步…"),
+                                        );
+                                        for _ in 0..12 {
+                                            if *self.connected.read()
+                                                || *ctrl_rx.borrow() == TransferControl::Stopped
+                                            {
+                                                break;
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(250)).await;
+                                        }
+                                    } else {
+                                        idle_ticks += 1;
+                                    }
                                     if !receiver_using_lan_pull {
                                         let mut to_reoffer: Vec<(u32, String, String, u64)> = Vec::new();
                                         let mut to_reupload: Vec<(u32, Option<usize>)> = Vec::new();
@@ -4453,7 +4726,7 @@ impl CloudRoomState {
                                                                 rec.piece_bytes,
                                                             ));
                                                         }
-                                                    } else if rec.reupload_count < 3 {
+                                                    } else if rec.reupload_count < 5 {
                                                         rec.reupload_count += 1;
                                                         rec.reoffer_count = 0;
                                                         to_reupload.push((pidx, Some(rec.host_idx)));
@@ -4475,7 +4748,7 @@ impl CloudRoomState {
                                                     download_url: dl_url,
                                                 };
                                                 if let Ok(pkt) = encrypt_envelope(&cipher_key, &offer) {
-                                                    spawn_publish(c.clone(), t.clone(), pkt);
+                                                    spawn_publish_qos1(c.clone(), t.clone(), pkt);
                                                 }
                                             }
                                             if idle_ticks >= 1
@@ -4484,7 +4757,7 @@ impl CloudRoomState {
                                                     || confirmed_pieces.len()
                                                         >= total_pieces as usize)
                                             {
-                                                spawn_publish(c, t, start_stream_pkt.clone());
+                                                spawn_publish_qos1(c, t, start_stream_pkt.clone());
                                             }
                                         }
 
@@ -4493,7 +4766,7 @@ impl CloudRoomState {
                                         }
                                     } else if idle_ticks >= 1 {
                                         if let Some((c, t, _)) = self.current_session_tuple() {
-                                            spawn_publish(c, t, start_stream_pkt.clone());
+                                            spawn_publish_qos1(c, t, start_stream_pkt.clone());
                                         }
                                     }
                                 }
@@ -4588,6 +4861,8 @@ impl CloudRoomState {
                         || err_s.contains("FAT32")
                         || err_s.contains("仅限局域网")
                         || err_s.contains("2GB")
+                        || err_s.contains("写入")
+                        || err_s.contains("SHA-256")
                         || total_bytes > MQTT_FALLBACK_MAX_BYTES
                     {
                         self.active_controls.write().remove(&transfer_id);
@@ -5256,6 +5531,115 @@ fn dispatch_decrypted_envelope_nonblocking(
             });
         }
 
+        RoomEnvelope::TransferStatusSync {
+            transfer_id,
+            target_id,
+            sender_id,
+            channel_label,
+            status_detail,
+            status,
+            error,
+        } => {
+            if sender_id == my_id {
+                return;
+            }
+            state.touch_peer_online(&sender_id);
+            if let Some(ref tid) = target_id {
+                if tid != &my_id {
+                    return;
+                }
+            }
+            // Case A: Receiver receiving Sender's mirrored channel/narration/retry/error status!
+            if let Some(stream_arc) = state.stream_receives.read().get(&transfer_id).cloned() {
+                if let Some(ref ch) = channel_label {
+                    *stream_arc.synced_channel.write() = Some(ch.clone());
+                }
+                if status_detail.is_some() {
+                    *stream_arc.synced_detail.write() = status_detail.clone();
+                }
+                let st_str = status.unwrap_or_else(|| "transferring".to_string());
+                if st_str == "error" || error.is_some() {
+                    let err_text = error
+                        .or(status_detail)
+                        .unwrap_or_else(|| "传输异常中断".to_string());
+                    stream_arc.finalized.store(true, Ordering::SeqCst);
+                    state.stream_receives.write().remove(&transfer_id);
+                    state.active_controls.write().remove(&transfer_id);
+                    let pdir =
+                        resume_cache_dir(state).join(format!("pipe_{}", stream_arc.resume_key));
+                    let _ = std::fs::remove_dir_all(&pdir);
+                    if !stream_arc.is_auto_sync {
+                        let _ = state.app_handle.emit(
+                            "p2p://progress",
+                            TransferProgressPayload {
+                                transfer_id,
+                                file_name: stream_arc.file_name.clone(),
+                                direction: "incoming".to_string(),
+                                transferred_bytes: stream_arc.confirmed_bytes(),
+                                total_bytes: stream_arc.total_bytes,
+                                percent: 0.0,
+                                speed_bps: 0,
+                                status: "error".to_string(),
+                                batch_id: stream_arc.batch_id.clone(),
+                                batch_index: stream_arc.batch_index,
+                                batch_total: stream_arc.batch_total,
+                                channel_label: stream_arc.synced_channel.read().clone(),
+                                status_detail: Some(err_text),
+                            },
+                        );
+                    }
+                    return;
+                }
+                if !stream_arc.is_auto_sync && !stream_arc.finalized.load(Ordering::Relaxed) {
+                    let confirmed = stream_arc.confirmed_bytes();
+                    let pct = if stream_arc.total_bytes > 0 {
+                        ((confirmed as f64 / stream_arc.total_bytes as f64) * 99.5).min(99.5) as f32
+                    } else {
+                        0.0
+                    };
+                    let _ = state.app_handle.emit(
+                        "p2p://progress",
+                        TransferProgressPayload {
+                            transfer_id,
+                            file_name: stream_arc.file_name.clone(),
+                            direction: "incoming".to_string(),
+                            transferred_bytes: confirmed,
+                            total_bytes: stream_arc.total_bytes,
+                            percent: pct,
+                            speed_bps: 0,
+                            status: st_str,
+                            batch_id: stream_arc.batch_id.clone(),
+                            batch_index: stream_arc.batch_index,
+                            batch_total: stream_arc.batch_total,
+                            channel_label: stream_arc.synced_channel.read().clone(),
+                            status_detail: stream_arc.synced_detail.read().clone(),
+                        },
+                    );
+                }
+            } else if state.stream_waiters.read().contains_key(&transfer_id) {
+                // Case B: Sender receiving Receiver's live verification milestone (e.g. SHA-256 merge/verify!)
+                let st_str = status.unwrap_or_else(|| "transferring".to_string());
+                let _ = state.app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id,
+                        file_name: String::new(),
+                        direction: "outgoing".to_string(),
+                        transferred_bytes: 0,
+                        total_bytes: 0,
+                        percent: 99.6,
+                        speed_bps: 0,
+                        status: st_str,
+                        batch_id: None,
+                        batch_index: None,
+                        batch_total: None,
+                        channel_label,
+                        status_detail: error.or(status_detail),
+                    },
+                );
+            }
+        }
+
         RoomEnvelope::ChunkControl {
             transfer_id,
             sender_id,
@@ -5904,6 +6288,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                                 .unwrap_or_else(Instant::now),
                         ),
                         last_full_have_sync: parking_lot::Mutex::new(Instant::now()),
+                        synced_channel: RwLock::new(None),
+                        synced_detail: RwLock::new(None),
                         finalized: AtomicBool::new(false),
                     });
                     st.stream_receives
@@ -6087,7 +6473,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                                             {
                                                 (direct_tmp, f)
                                             } else {
-                                                let fallback_tmp = piece_dir.join(format!(
+                                                let fallback_tmp = resume_cache_dir(&pull_st).join(format!(
                                                     "lanpull_{}.part",
                                                     uuid::Uuid::new_v4()
                                                 ));
@@ -6462,7 +6848,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                                         if tokio::fs::File::create(&direct_tmp).await.is_ok() {
                                             direct_tmp
                                         } else {
-                                            piece_dir.join(format!(
+                                            resume_cache_dir(&pull_st).join(format!(
                                                 "udpp2p_{}.part",
                                                 uuid::Uuid::new_v4()
                                             ))
@@ -6788,7 +7174,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                 let mut enc_buf: Vec<u8> = Vec::with_capacity(piece_bytes as usize + 64);
                 let mut ok = false;
 
-                for attempt in 0..3 {
+                let mut last_dl_err = String::new();
+                for attempt in 0..4 {
                     if dl_state.cancelled_ids.read().contains(&transfer_id)
                         || stream_arc.lan_pull_active.load(Ordering::Relaxed)
                         || stream_arc.finalized.load(Ordering::Relaxed)
@@ -6807,7 +7194,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                             let mut body = resp.bytes_stream();
                             let mut broken = false;
                             loop {
-                                match tokio::time::timeout(Duration::from_secs(14), body.next()).await {
+                                match tokio::time::timeout(Duration::from_secs(18), body.next()).await {
                                     Ok(Some(item)) => {
                                         if dl_state.cancelled_ids.read().contains(&transfer_id)
                                             || stream_arc.lan_pull_active.load(Ordering::Relaxed)
@@ -6834,7 +7221,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                                                     None,
                                                 );
                                             }
-                                            Err(_) => {
+                                            Err(e) => {
+                                                last_dl_err = format!("stream read: {}", e);
                                                 broken = true;
                                                 break;
                                             }
@@ -6842,6 +7230,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                                     }
                                     Ok(None) => break,
                                     Err(_) => {
+                                        last_dl_err = "chunk timeout (18s)".to_string();
                                         broken = true;
                                         break;
                                     }
@@ -6853,14 +7242,29 @@ fn dispatch_decrypted_envelope_nonblocking(
                             }
                         }
                         Ok(r) if r.status().as_u16() == 404 || r.status().as_u16() == 410 => {
+                            last_dl_err = format!("HTTP {}", r.status().as_u16());
                             break;
                         }
-                        _ => {}
+                        Ok(r) => {
+                            last_dl_err = format!("HTTP {}", r.status().as_u16());
+                        }
+                        Err(e) => {
+                            last_dl_err = e.to_string();
+                        }
                     }
-                    tokio::time::sleep(Duration::from_millis(250 * (attempt + 1) as u64)).await;
+                    tokio::time::sleep(Duration::from_millis(280 * (attempt + 1) as u64)).await;
                 }
 
                 if !ok {
+                    log_warn(
+                        "transfer",
+                        format!(
+                            "Receiver piece #{} download failed from {} ({}) — requesting Sender host hot-failover",
+                            piece_index + 1,
+                            download_url.chars().take(48).collect::<String>(),
+                            last_dl_err
+                        ),
+                    );
                     stream_arc.in_progress_bytes.write().remove(&piece_index);
                     stream_arc.emit_synced_progress(
                         &dl_state,
@@ -6944,8 +7348,53 @@ fn dispatch_decrypted_envelope_nonblocking(
                     return;
                 }
 
-                // Zero-RAM streaming merge of all pieces into one temp file + incremental SHA-256!
-                let merged_temp = piece_dir.join(format!("merged_{}.part", uuid::Uuid::new_v4()));
+                // Mirror merge + SHA-256 verification stage 1:1 on BOTH Receiver and Sender (v0.39.0 Item #5)!
+                if !stream_arc.is_auto_sync {
+                    let merge_msg = "全部分片已送达，正在合并并校验 SHA-256 文件完整性…".to_string();
+                    let ch_label = stream_arc
+                        .synced_channel
+                        .read()
+                        .clone()
+                        .or_else(|| Some("全球加密中转".to_string()));
+                    let _ = dl_state.app_handle.emit(
+                        "p2p://progress",
+                        TransferProgressPayload {
+                            transfer_id: transfer_id.clone(),
+                            file_name: stream_arc.file_name.clone(),
+                            direction: "incoming".to_string(),
+                            transferred_bytes: stream_arc.total_bytes,
+                            total_bytes: stream_arc.total_bytes,
+                            percent: 99.5,
+                            speed_bps: 0,
+                            status: "transferring".to_string(),
+                            batch_id: stream_arc.batch_id.clone(),
+                            batch_index: stream_arc.batch_index,
+                            batch_total: stream_arc.batch_total,
+                            channel_label: ch_label.clone(),
+                            status_detail: Some(merge_msg.clone()),
+                        },
+                    );
+                    let sync_env = RoomEnvelope::TransferStatusSync {
+                        transfer_id: transfer_id.clone(),
+                        target_id: Some(stream_arc.sender_id.clone()),
+                        sender_id: responder_id.clone(),
+                        channel_label: ch_label,
+                        status_detail: Some(merge_msg),
+                        status: Some("transferring".to_string()),
+                        error: None,
+                    };
+                    if let Ok(pkt) = encrypt_envelope(&dl_key, &sync_env) {
+                        let live_c = dl_state
+                            .current_session_tuple()
+                            .map(|(c, _, _)| c)
+                            .unwrap_or_else(|| dl_client.clone());
+                        spawn_publish(live_c, dl_topic.clone(), pkt);
+                    }
+                }
+
+                // Zero-RAM streaming merge of all pieces into one temp file OUTSIDE `piece_dir` + incremental SHA-256!
+                let merged_temp =
+                    resume_cache_dir(&dl_state).join(format!("merged_{}.part", uuid::Uuid::new_v4()));
                 let merge_res = {
                     let pdir = piece_dir.clone();
                     let mtemp = merged_temp.clone();

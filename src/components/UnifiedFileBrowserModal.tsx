@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowLeft,
   ArrowUp,
@@ -17,8 +18,17 @@ import {
   Square,
   X,
 } from "lucide-react";
-import type { FsBrowserEntry, FsQuickRoot, LangCode } from "../types";
-import { getFsQuickRoots, listFsEntries } from "../services/tauriBridge";
+import type {
+  FsBrowserEntry,
+  FsQuickRoot,
+  LangCode,
+  StagedPathsSummary,
+} from "../types";
+import {
+  getFsQuickRoots,
+  listFsEntries,
+  summarizeStagedPaths,
+} from "../services/tauriBridge";
 
 interface UnifiedFileBrowserModalProps {
   open: boolean;
@@ -51,6 +61,8 @@ export const UnifiedFileBrowserModal: React.FC<
   const [selectedMap, setSelectedMap] = useState<Map<string, FsBrowserEntry>>(
     new Map()
   );
+  const [selectionSizeSummary, setSelectionSizeSummary] =
+    useState<StagedPathsSummary | null>(null);
 
   const navigateTo = async (targetPath: string, pushHistory = true) => {
     setLoading(true);
@@ -114,12 +126,36 @@ export const UnifiedFileBrowserModal: React.FC<
   const selectedCounts = useMemo(() => {
     let files = 0;
     let folders = 0;
+    let knownFileBytes = 0;
     for (const item of selectedMap.values()) {
       if (item.is_dir) folders++;
-      else files++;
+      else {
+        files++;
+        knownFileBytes += item.size_bytes || 0;
+      }
     }
-    return { files, folders, total: files + folders };
+    return { files, folders, total: files + folders, knownFileBytes };
   }, [selectedMap]);
+
+  useEffect(() => {
+    if (!open || selectedMap.size === 0) {
+      setSelectionSizeSummary(null);
+      return;
+    }
+    let cancelled = false;
+    const paths = Array.from(selectedMap.keys());
+    const timer = window.setTimeout(() => {
+      summarizeStagedPaths(paths)
+        .then((sum) => {
+          if (!cancelled) setSelectionSizeSummary(sum);
+        })
+        .catch(() => {});
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, selectedMap]);
 
   if (!open) return null;
 
@@ -206,7 +242,7 @@ export const UnifiedFileBrowserModal: React.FC<
     filteredEntries.length > 0 &&
     filteredEntries.every((e) => selectedMap.has(e.path));
 
-  return (
+  return createPortal(
     <div className="modal-backdrop">
       <div
         className="glass-card unified-browser-modal"
@@ -401,9 +437,22 @@ export const UnifiedFileBrowserModal: React.FC<
               </span>
             ) : (
               <span>
-                {isZh
-                  ? `已选择 ${selectedCounts.total} 项（${selectedCounts.folders} 个文件夹、${selectedCounts.files} 个文件）`
-                  : `Selected ${selectedCounts.total} item(s) (${selectedCounts.folders} folder(s), ${selectedCounts.files} file(s))`}
+                {(() => {
+                  const totalBytes =
+                    selectionSizeSummary?.total_bytes ??
+                    selectedCounts.knownFileBytes;
+                  const totalFiles =
+                    selectionSizeSummary?.total_files ?? selectedCounts.files;
+                  const sizeText = formatEntrySize(totalBytes);
+                  if (isZh) {
+                    return selectedCounts.folders > 0
+                      ? `已选 ${selectedCounts.total} 项（${selectedCounts.folders} 个文件夹、共含 ${totalFiles} 个文件，${sizeText}）`
+                      : `已选 ${selectedCounts.total} 个文件，共 ${sizeText}`;
+                  }
+                  return selectedCounts.folders > 0
+                    ? `Selected ${selectedCounts.total} (${selectedCounts.folders} folder(s), ${totalFiles} files, ${sizeText})`
+                    : `Selected ${selectedCounts.total} file(s), ${sizeText}`;
+                })()}
               </span>
             )}
             {selectedCounts.total > 0 && (
@@ -433,6 +482,7 @@ export const UnifiedFileBrowserModal: React.FC<
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

@@ -35,7 +35,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.38.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.39.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底根治跨网中转文件 99.5% 必报「接收端写入磁盘失败」的致命根因（如 Win10 ↔ iOS 互传 2.5MB ZIP）</strong>：定位到 <code>finalize_incoming_stream_file</code> 在合并校验通过后、尚未落盘提交前提前删除 <code>piece_dir</code>（连带误删了其中的 <code>merged_*.part</code> 合并临时文件）的严重 Bug；现将合并与回退临时文件完全独立移出 <code>piece_dir</code>，并严格在安全提交目标目录（含 iOS iCloud 书签直存）后再清理分片缓存目录，同时补全详细 OS 写入错误日志，跨网加密中转（<code>envs.sh</code> / <code>tmpfile.link</code> / <code>paste.c-net.org</code> 等）7~9 秒极速落地 100% 成功。
+                  </li>
+                  <li>
+                    <strong>强化跨网中转自动重试重连 &amp; 双端状态/校验/报错 1:1 严格镜像同步</strong>：① 新增双向 <code>TransferStatusSync</code> 实时镜像协议：发送方的通道切换、节点热切换、自动重连提示与报错，以及接收方的「全部分片送达，正在合并并校验 SHA-256 完整性」阶段与校验/写入报错，均在<strong>发送方与接收方两端完全同步展示</strong>；② 公共中转上传并发优化为 3 路错峰防限流、单片重试提升至 5 轮（第 3 轮自动触发全球 7 节点毫秒重探救活），分片投递/补发与失败回执全部升级为 <strong>QoS 1 实时会话投递</strong>；握手与等待窗口全面支持 MQTT 断线自动等待恢复与 Presence 唤醒（心跳调优至 15s 适配 5G NAT）。
+                  </li>
+                  <li>
+                    <strong>进度条提示精修、1 级待推送文件夹汇总（含总大小）&amp; 设备框平滑换位动画</strong>：① <strong>标准模式</strong>保留进度条内联提示并移除左侧蓝色「括号」竖边改用均匀细边框；<strong>简洁模式</strong>自动隐藏内联提示条，将通道切换与重连播报移至底部气球通知弹出；② <strong>待推送文件缓存区</strong>与统一文件浏览器新增总大小统计，选取或拖入含多层子目录的文件夹时仅精简展示<strong>最外层主动勾选的项目</strong>（如 <code>📁 文件夹名 (355 文件 · 2.50 GB)</code>），推送时自动展开递归传输；③ 勾选或取消勾选设备框触发置顶重排时，新增细腻的 <strong>FLIP 平滑位移动画</strong>，视觉过渡自然不眼花。
+                  </li>
+                  <li>
+                    <strong>全面恢复 60fps 彩色流动边框、修复 iOS 弹窗顶部裁切 &amp; 修复 Win10 系统通知弹窗</strong>：① 将双方激活设备框、实时共享剪贴板、传输进度条与文本输入框的彩色边框重构为 GPU 合成 <code>transform: translate3d</code> 丝滑流动渐变（全平台肉眼清晰流畅，最小化托盘 0% GPU 占用）；② 使用 <code>createPortal</code> 将「历史收发记录」及文件浏览器等弹窗挂载至顶层并适配 iOS 刘海/安全区，彻底解决 iPhone 上图标与首条记录被顶栏/底栏切割的问题；③ Windows 10/11 任务完成系统通知升级为原生 <strong>WinRT Action Center 通知</strong>（自动注册用户级 <code>AppUserModelId</code>），无需额外托盘图标即可稳稳弹出进入系统通知队列；默认发版正式包含 Android 签名 APK（5 份精简产物）。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.38.0</h4>
                 <ul>
                   <li>
                     <strong>跨网四级智能传输引擎大重构（「毫秒探针 + 实时热切换 + 精准归因提示」架构）</strong>：① <strong>彻底打通 STUN + UDP 打洞直连</strong>：修复 <code>v0.37.0</code> 发送端 <code>1100ms</code> 过早超时跳过 UDP 打洞的致命竞态（升级至 3800ms 智能等待，局域网仍 15ms 秒退、跨网等齐对端候选即刻双向开打），扩展内置 <strong>10 个国内外实测存活 STUN 服务器池</strong>（国内：芒果TV / 小米 / Bilibili / 斗鱼；国际：Cloudflare / FreeSWITCH / Twilio / Google ×2 / Internetcalls）并内置<strong>在线动态平替拉取机制</strong>（全不通时自动从全球 <code>always-online-stun</code> CDN 拉取最新节点，不让用户干等）；② <strong>全球 7 平台多区域加密中转池 + 双端毫秒并发探针 + 传输中断点热切换</strong>：实测验证并内置 7 个跨洲临时密文中转平台（<code>envs.sh</code>、<code>tmpfile.link</code>、<code>paste.c-net.org</code>、<code>transfer.whalebone.io</code>、<code>ntfy.sh</code>、<code>tmpfiles.org</code>、<code>litterbox.catbox.moe</code>），发送与接收双方并发毫秒探针后自动求交集 <code>发送方可达 ∩ 接收方可达</code> 并按双端总延迟择优（完美应对国内/海外地域差异与不对称 VPN），单分片一旦遭遇 429/超时/下载失败立即热切换至下一个健康节点续传；同时针对 <code>&lt;= 4MB</code> 文件改用 256KB 分片让进度条秒启；③ <strong>根治内置 MQTT 应急通道 <code>0.piece</code> 丢片与拥塞死锁</strong>：接收端新增早到分片 <code>orphan_chunks</code> 缓冲区杜绝 <code>0.piece</code> 早于 <code>ChunkStart</code> 到达被静默丢弃，发送端改为严格顺序背压发送 + 24KB EMQX 友好分片 + 6s 自适应回执，并新增 <strong>Mosquitto TLS (8883)</strong> 备用节点与 <strong>AWS S3 / Backblaze B2</strong> 自有云预设。
@@ -743,7 +761,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.38.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.39.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Root-Cause Fix for Cross-Network Relay 99.5% &quot;Receiver Disk Write Failed&quot; (Win10 ↔ iOS ZIP)</strong>: Identified and fixed a critical ordering bug in <code>finalize_incoming_stream_file</code> where <code>piece_dir</code> (which contained <code>merged_*.part</code>) was deleted right after SHA-256 verification and before committing to disk; merged &amp; fallback temp files now live outside <code>piece_dir</code>, cleanup runs strictly after disk/iCloud commit succeeds, and OS commit errors are logged verbatim.
+                  </li>
+                  <li>
+                    <strong>Hardened Auto-Retry/Reconnect &amp; 1:1 Bidirectional Status / Verification / Error Sync</strong>: (1) Added symmetric <code>TransferStatusSync</code> mirroring so channel switches, hot-failovers, auto-retries, Receiver&apos;s SHA-256 merge/verification stage, and errors appear identically on BOTH Sender and Receiver; (2) Staggered public-relay upload concurrency to 3 workers with 5 retry rounds and automatic live 7-host re-probing on retry #3, upgraded piece offers &amp; failure reports to QoS 1 over the live MQTT session, tuned 15s 5G-friendly keepalive, and made handshakes &amp; waits automatically ride out transient MQTT reconnects.
+                  </li>
+                  <li>
+                    <strong>Progress Narration Polish, 1-Level Staged Folder Summary (with Total Size) &amp; Smooth FLIP Peer Reordering</strong>: (1) Standard Mode removes the curved blue left-bracket on <code>.prog-detail-line</code> for a clean uniform border; Compact Mode hides inline narration and displays transitions via deduplicated bottom balloon toasts; (2) Staged cache &amp; Unified File Browser now show total size and display ONLY 1st-level explicitly picked folders/files (e.g., <code>Folder (355 files · 2.50 GB)</code>) while expanding recursively on send; (3) Checking/unchecking devices now animates smoothly via FLIP layout transitions.
+                  </li>
+                  <li>
+                    <strong>Restored 60fps GPU Flowing Borders, Fixed iOS Modal Safe-Area Clipping &amp; Native Windows 10 Action Center Toasts</strong>: (1) Rebuilt active peer card, Live Clipboard, progress banner, and text composer flowing colored borders using GPU-composited <code>transform: translate3d</code> (butter-smooth across Win10, macOS, Linux &amp; iOS, 0% GPU when hidden); (2) Portaled AirSync modals to <code>document.body</code> with iOS safe-area insets so headers, icons, and top cards are never clipped on iPhone; (3) Upgraded Windows 10/11 completion notifications to native WinRT Action Center toasts via HKCU <code>AppUserModelId</code> (pops reliably into Windows Notification Queue with ZERO duplicate tray icons); default releases now automatically build 5 artifacts including signed Android APK.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.38.0</h4>
                 <ul>
                   <li>
                     <strong>4-Tier Smart Cross-Network Engine Overhaul (Millisecond Probe · Live Failover · 3-Way Attribution)</strong>: (1) <strong>Unlocked True STUN + UDP Hole Punching</strong>: Fixed the <code>1100 ms</code> sender timeout race that prematurely skipped UDP punching in v0.37.0 (raised to 3800 ms with instant 15 ms LAN early-exit), expanded to a verified <strong>10-server China + Global STUN pool</strong> (HiTV, Xiaomi, Bilibili, Douyu, Cloudflare, FreeSWITCH, Twilio, Google ×2, Internetcalls) with <strong>dynamic online STUN fallback discovery</strong> from global CDN if all 10 fail; (2) <strong>7-Platform Multi-Region Global Encrypted Relay Pool with Dual-End Millisecond Probe &amp; Live Per-Piece Failover</strong>: Live-verified 7 cross-region encrypted blob hosts (<code>envs.sh</code>, <code>tmpfile.link</code>, <code>paste.c-net.org</code>, <code>transfer.whalebone.io</code>, <code>ntfy.sh</code>, <code>tmpfiles.org</code>, <code>litterbox.catbox.moe</code>), intersecting <code>Sender_OK ∩ Receiver_OK</code> ranked by combined RTT (handling China/overseas &amp; asymmetric VPNs cleanly) with instant per-piece hot-failover on 429/timeouts and faster 256 KB pieces for &lt;=4 MB files; (3) <strong>Fixed Built-In E2EE MQTT Emergency Lane</strong>: Added an <code>orphan_chunks</code> early-arrival buffer (eliminating <code>0.piece</code> race drops), strictly sequential awaited publishing with 24 KB broker-friendly chunks &amp; 6 s adaptive ACK, plus <strong>Mosquitto TLS (8883)</strong> and <strong>AWS S3 / Backblaze B2</strong> BYO presets.

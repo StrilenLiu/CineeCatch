@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   ArrowDown,
@@ -16,6 +17,7 @@ import {
   ExternalLink,
   FileText,
   FileUp,
+  Folder,
   FolderOpen,
   FolderPlus,
   GripVertical,
@@ -48,6 +50,7 @@ import type {
   LiveClipboardState,
   PeerDevice,
   PlatformInfo,
+  StagedPathsSummary,
   TransferProgressPayload,
   TransferRecord,
 } from "../types";
@@ -94,6 +97,7 @@ import {
   stageBrowserFilesToTemp,
   startNativeFileDrag,
   subscribeTauriEvent,
+  summarizeStagedPaths,
 } from "../services/tauriBridge";
 import { getText } from "../i18n";
 import { UnifiedFileBrowserModal } from "./UnifiedFileBrowserModal";
@@ -464,8 +468,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const [incomingInterrupted, setIncomingInterrupted] = useState<{
     fileName: string;
     percent: number;
+    errorMsg?: string;
   } | null>(null);
   const resumeFloorByFileRef = useRef<Map<string, number>>(new Map());
+  const uiModeRef = useRef<"standard" | "compact">(uiMode);
+  uiModeRef.current = uiMode;
+  const lastToastedDetailRef = useRef<Map<string, string>>(new Map());
+  const peerCardNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const prevPeerRectsRef = useRef<Map<string, DOMRect>>(new Map());
   const [batchProgress, setBatchProgress] = useState<{
     currentIndex: number;
     totalFiles: number;
@@ -534,8 +544,28 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const activeTargetDirRef = useRef<string>(activeTargetDir);
   activeTargetDirRef.current = activeTargetDir;
 
-  // Fallback queue if iOS Open-With files arrived while offline
+  // Top-level staged files / folders queue + fast 1-level size & file-count summary (v0.39.0 Item #3)
   const [pendingSharedQueue, setPendingSharedQueue] = useState<string[]>([]);
+  const [stagedSummary, setStagedSummary] = useState<StagedPathsSummary | null>(
+    null
+  );
+  const [expandingStaged, setExpandingStaged] = useState(false);
+
+  useEffect(() => {
+    if (pendingSharedQueue.length === 0) {
+      setStagedSummary(null);
+      return;
+    }
+    let cancelled = false;
+    summarizeStagedPaths(pendingSharedQueue)
+      .then((res) => {
+        if (!cancelled) setStagedSummary(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingSharedQueue]);
 
   const handleSelectTargetDir = (dir: string) => {
     setActiveTargetDir(dir);
@@ -926,6 +956,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       if (prog.status === "error") {
         cancelledTransferIdsRef.current.add(tid);
         resumeFloorByFileRef.current.delete(tid);
+        lastToastedDetailRef.current.delete(tid);
         if (activeOutgoingTransferIdRef.current === tid) {
           activeOutgoingTransferIdRef.current = null;
         }
@@ -936,7 +967,16 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               prog.percent,
               resumeFloorByFileRef.current.get(tid) || 0
             ),
+            errorMsg: prog.status_detail || undefined,
           });
+          if (prog.status_detail) {
+            onToast(
+              lang === "zh"
+                ? `接收「${prog.file_name || "文件"}」失败：${prog.status_detail}`
+                : `Receive failed (${prog.file_name || "file"}): ${prog.status_detail}`,
+              "error"
+            );
+          }
         }
         setActiveTransfers((prev) => {
           if (!prev[tid]) return prev;
@@ -946,6 +986,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         });
       } else if (prog.status === "completed" || prog.percent >= 100) {
         resumeFloorByFileRef.current.delete(tid);
+        lastToastedDetailRef.current.delete(tid);
         if (activeOutgoingTransferIdRef.current === tid) {
           activeOutgoingTransferIdRef.current = null;
         }
@@ -961,6 +1002,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           [tid]: {
             ...prog,
             file_name: prog.file_name || prev[tid]?.file_name || "",
+            total_bytes: prog.total_bytes || prev[tid]?.total_bytes || 0,
+            channel_label: prog.channel_label ?? prev[tid]?.channel_label ?? null,
           },
         }));
         // v0.37.0 Item #6: Seamless multi-file progress bar!
@@ -980,6 +1023,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           activeOutgoingTransferIdRef.current = tid;
         } else if (prog.direction === "incoming") {
           setIncomingInterrupted(null);
+        }
+        // v0.39.0 Item #2: In Compact Mode, move channel-switch / retry / verification narration into bottom toast balloons (deduplicated)!
+        if (uiModeRef.current === "compact" && prog.status_detail) {
+          const prevToasted = lastToastedDetailRef.current.get(tid);
+          if (prevToasted !== prog.status_detail) {
+            lastToastedDetailRef.current.set(tid, prog.status_detail);
+            onToast(prog.status_detail, "info");
+          }
         }
         setActiveTransfers((prev) => {
           const existing = prev[tid];
@@ -1002,6 +1053,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               if (sameBatchFinished || staleSameFileRetry) {
                 if (staleSameFileRetry) cancelledTransferIdsRef.current.add(oldId);
                 resumeFloorByFileRef.current.delete(oldId);
+                lastToastedDetailRef.current.delete(oldId);
                 delete cleaned[oldId];
               }
             }
@@ -1021,9 +1073,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             [tid]: {
               ...prog,
               file_name: prog.file_name || existing?.file_name || "",
+              total_bytes: prog.total_bytes || existing?.total_bytes || 0,
               batch_id: prog.batch_id ?? existing?.batch_id ?? null,
               batch_index: prog.batch_index ?? existing?.batch_index ?? null,
               batch_total: prog.batch_total ?? existing?.batch_total ?? null,
+              channel_label: prog.channel_label ?? existing?.channel_label ?? null,
+              status_detail: prog.status_detail ?? existing?.status_detail ?? null,
               percent: nextPct,
               transferred_bytes: existing
                 ? Math.max(existing.transferred_bytes, prog.transferred_bytes)
@@ -1145,6 +1200,18 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             return;
           }
 
+          // Zone 3: Dropped onto "选择文件 文件夹" button -> stage ONLY 1st-level explicitly dropped items! (v0.39.0 Item #3)
+          if (zone === "send-files") {
+            stageFilesIntoCache(droppedPaths);
+            onToast(
+              lang === "zh"
+                ? `已载入 ${droppedPaths.length} 个项目至待推送区，点击「推送文件」发送`
+                : `Staged ${droppedPaths.length} item(s) — click Push Files to send`,
+              "success"
+            );
+            return;
+          }
+
           // Expand any dropped directories into concrete file list WITH relative paths preserved! (Item #7)
           let expanded: string[] = droppedPaths;
           try {
@@ -1188,18 +1255,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               });
               return;
             }
-          }
-
-          // Zone 3: Dropped onto "选择文件 文件夹" button -> stage into cache (same as clicking to select! Item #12)
-          if (zone === "send-files") {
-            stageFilesIntoCache(expanded);
-            onToast(
-              lang === "zh"
-                ? `已载入 ${expanded.length} 个文件至待推送区，点击「推送文件」发送`
-                : `Staged ${expanded.length} file(s) — click Push Files to send`,
-              "success"
-            );
-            return;
           }
 
           // Anywhere else -> send to checked peers
@@ -2277,30 +2332,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     });
   };
 
-  // v0.37.0 Item #5: Unified Direct File & Folder Picker (NO dropdown menu!)
-  // - macOS: native NSOpenPanel supporting single/multi files AND single/multi folders simultaneously!
-  // - Windows / Linux: directly opens UnifiedFileBrowserModal supporting single/multi files AND folders simultaneously!
+  // v0.39.0 Item #3: Keep ONLY 1st-level explicitly chosen files & folders in the Staged Files Cache!
+  // Folders show as 1 compact chip with recursive file count & total size; expand only when clicking "Push Files"!
   const handleUnifiedSelectionConfirmed = async (selectedPaths: string[]) => {
     if (selectedPaths.length === 0) return;
-    const pairs = await expandPathsWithRel(selectedPaths);
-    if (pairs.length === 0) {
-      onToast(
-        lang === "zh"
-          ? "所选项目中没有可传送的文件"
-          : "No transferable files found in selection",
-        "info"
-      );
-      return;
-    }
-    const paths = pairs.map(([abs, rel]) => {
-      if (rel) relPathMapRef.current.set(abs, rel);
-      return abs;
-    });
-    stageFilesIntoCache(paths);
+    stageFilesIntoCache(selectedPaths);
     onToast(
       lang === "zh"
-        ? `已载入 ${paths.length} 个文件至待推送区`
-        : `Staged ${paths.length} file(s) ready to push`,
+        ? `已载入 ${selectedPaths.length} 个项目至待推送区`
+        : `Staged ${selectedPaths.length} item(s) ready to push`,
       "success"
     );
   };
@@ -2461,6 +2501,59 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   const totalPeerCount = mergedPeers.length;
   const onlinePeerCount = mergedPeers.filter((m) => m.online).length;
+  const peerOrderSig = useMemo(
+    () => mergedPeers.map((m) => m.key).join("|"),
+    [mergedPeers]
+  );
+
+  // v0.39.0 Item #6: Smooth FLIP layout animation when checking/unchecking reorders device cards!
+  useLayoutEffect(() => {
+    const nextRects = new Map<string, DOMRect>();
+    for (const [key, node] of peerCardNodesRef.current.entries()) {
+      if (!node.isConnected) continue;
+      nextRects.set(key, node.getBoundingClientRect());
+    }
+    const prevRects = prevPeerRectsRef.current;
+    const animatedNodes: HTMLDivElement[] = [];
+
+    for (const [key, nextRect] of nextRects.entries()) {
+      const prevRect = prevRects.get(key);
+      const node = peerCardNodesRef.current.get(key);
+      if (!prevRect || !node) continue;
+      const dx = prevRect.left - nextRect.left;
+      const dy = prevRect.top - nextRect.top;
+      if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+        node.style.transition = "none";
+        node.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+        animatedNodes.push(node);
+      }
+    }
+
+    if (animatedNodes.length > 0) {
+      // Force a single synchronous reflow before transitioning back to natural grid position
+      void animatedNodes[0].getBoundingClientRect();
+      const rafId = window.requestAnimationFrame(() => {
+        for (const node of animatedNodes) {
+          node.style.transition =
+            "transform 340ms cubic-bezier(0.22, 1, 0.36, 1)";
+          node.style.transform = "translate3d(0, 0, 0)";
+        }
+      });
+      const cleanupTimer = window.setTimeout(() => {
+        for (const node of animatedNodes) {
+          node.style.transition = "";
+          node.style.transform = "";
+        }
+      }, 380);
+      prevPeerRectsRef.current = nextRects;
+      return () => {
+        window.cancelAnimationFrame(rafId);
+        window.clearTimeout(cleanupTimer);
+      };
+    }
+
+    prevPeerRectsRef.current = nextRects;
+  }, [peerOrderSig, peerGridLayout.cardWidth]);
 
   // Measure longest peer card width so ALL device cards share strictly equal width & height,
   // then decide 3 -> 2 -> 1 columns per row based on container width! (Item #4)
@@ -2634,6 +2727,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               return (
                 <div
                   key={mp.key}
+                  ref={(el) => {
+                    if (el) peerCardNodesRef.current.set(mp.key, el);
+                    else peerCardNodesRef.current.delete(mp.key);
+                  }}
                   data-drop-peer-id={dropId}
                   data-drop-peer-kind={dropKind}
                   title={
@@ -3003,7 +3100,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             </div>
           </div>
 
-          {prog.status_detail && (
+          {uiMode === "standard" && prog.status_detail && (
             <div className="prog-detail-line">{prog.status_detail}</div>
           )}
 
@@ -3273,11 +3370,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <strong>
                 {lang === "zh" ? "接收中断" : "Receive Interrupted"}:
               </strong>{" "}
-              {incomingInterrupted.fileName} (
-              {incomingInterrupted.percent.toFixed(0)}%) —{" "}
-              {lang === "zh"
-                ? "已保留断点缓存，可刷新连接或请发送方重试续传"
-                : "Breakpoint cached; refresh to resume"}
+              {incomingInterrupted.fileName}
+              {incomingInterrupted.percent > 0
+                ? ` (${incomingInterrupted.percent.toFixed(0)}%)`
+                : ""}{" "}
+              —{" "}
+              {incomingInterrupted.errorMsg ||
+                (lang === "zh"
+                  ? "已保留断点缓存，可刷新连接或请发送方重试续传"
+                  : "Breakpoint cached; refresh to resume")}
             </span>
           </div>
           <div className="action-btn-group">
@@ -3664,43 +3765,101 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             <div className="staged-files-header">
               <span className="staged-files-title">
                 <FileUp size={14} className="accent-icon" />{" "}
-                {lang === "zh"
-                  ? `待推送文件缓存 (${pendingSharedQueue.length} 项)`
-                  : `Staged Files (${pendingSharedQueue.length})`}
+                {(() => {
+                  const topCount = pendingSharedQueue.length;
+                  const totalFiles = stagedSummary?.total_files ?? topCount;
+                  const totalBytes = stagedSummary?.total_bytes ?? 0;
+                  const sizeSuffix = stagedSummary
+                    ? lang === "zh"
+                      ? `，共 ${formatBytes(totalBytes)}`
+                      : `, ${formatBytes(totalBytes)}`
+                    : "";
+                  if (lang === "zh") {
+                    return totalFiles > topCount
+                      ? `待推送文件缓存 (${topCount} 项 · 含 ${totalFiles} 个文件${sizeSuffix})`
+                      : `待推送文件缓存 (${topCount} 项${sizeSuffix})`;
+                  }
+                  return totalFiles > topCount
+                    ? `Staged (${topCount} item(s) · ${totalFiles} files${sizeSuffix})`
+                    : `Staged (${topCount} item(s)${sizeSuffix})`;
+                })()}
               </span>
             </div>
             <div className="file-chips-wrap">
-              {pendingSharedQueue.map((fp, idx) => (
-                <span key={`${fp}-${idx}`} className="file-chip-item" title={fp}>
-                  <FileText size={12} /> {baseName(fp)}
-                  <span
-                    className="dir-tag-del"
-                    style={{ marginLeft: 4 }}
-                    onClick={() => {
-                      cleanupStagedFiles([fp]).catch(() => {});
-                      setPendingSharedQueue((prev) =>
-                        prev.filter((_, i) => i !== idx)
-                      );
-                    }}
-                  >
-                    ×
+              {pendingSharedQueue.map((fp, idx) => {
+                const info = stagedSummary?.items.find((it) => it.path === fp);
+                const isDir = info?.is_dir ?? false;
+                const chipMeta = info
+                  ? isDir
+                    ? lang === "zh"
+                      ? `${info.file_count} 文件 · ${formatBytes(info.total_bytes)}`
+                      : `${info.file_count} files · ${formatBytes(info.total_bytes)}`
+                    : formatBytes(info.total_bytes)
+                  : "";
+                return (
+                  <span key={`${fp}-${idx}`} className="file-chip-item" title={fp}>
+                    {isDir ? (
+                      <Folder size={12} className="accent-icon" />
+                    ) : (
+                      <FileText size={12} />
+                    )}{" "}
+                    {info?.name || baseName(fp)}
+                    {chipMeta && (
+                      <span className="staged-chip-meta">({chipMeta})</span>
+                    )}
+                    <span
+                      className="dir-tag-del"
+                      style={{ marginLeft: 4 }}
+                      onClick={() => {
+                        cleanupStagedFiles([fp]).catch(() => {});
+                        setPendingSharedQueue((prev) =>
+                          prev.filter((_, i) => i !== idx)
+                        );
+                      }}
+                    >
+                      ×
+                    </span>
                   </span>
-                </span>
-              ))}
+                );
+              })}
             </div>
             <div className="staged-files-actions">
               <button
                 className="btn btn-sm btn-primary btn-pill"
-                onClick={() => {
-                  const files = [...pendingSharedQueue];
-                  const accepted = executeSendFilePaths(files);
-                  if (accepted) {
-                    setPendingSharedQueue([]);
+                disabled={expandingStaged}
+                onClick={async () => {
+                  const rawEntries = [...pendingSharedQueue];
+                  setExpandingStaged(true);
+                  try {
+                    const pairs = await expandPathsWithRel(rawEntries);
+                    const expandedFiles = pairs.map(([abs, rel]) => {
+                      if (rel) relPathMapRef.current.set(abs, rel);
+                      return abs;
+                    });
+                    if (expandedFiles.length === 0) {
+                      onToast(
+                        lang === "zh"
+                          ? "所选项目中没有可传送的文件"
+                          : "No transferable files found in selection",
+                        "info"
+                      );
+                      return;
+                    }
+                    const accepted = executeSendFilePaths(expandedFiles);
+                    if (accepted) {
+                      setPendingSharedQueue([]);
+                    }
+                  } finally {
+                    setExpandingStaged(false);
                   }
                 }}
               >
                 <Send size={14} />{" "}
-                {fileTransferBusy
+                {expandingStaged
+                  ? lang === "zh"
+                    ? "扫描目录中..."
+                    : "Scanning..."
+                  : fileTransferBusy
                   ? lang === "zh"
                     ? "加入传输队列"
                     : "Add to Queue"
@@ -4817,79 +4976,73 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </div>
         </div>
       )}
-      {/* Full Transfer History Modal — Matching Main Transfer History Card Layout (NO Resend button! v0.37.0 Item #4) */}
-      {showFullHistoryModal && (
-        <div
-          className="modal-backdrop"
-          onClick={() => setShowFullHistoryModal(false)}
-        >
+      {/* Full Transfer History Modal — Portaled to document.body to prevent iOS WKWebView overflow clipping (v0.39.0 Item #7) */}
+      {showFullHistoryModal &&
+        createPortal(
           <div
-            className="glass-card full-history-modal-card"
-            onClick={(e) => e.stopPropagation()}
+            className="modal-backdrop"
+            onClick={() => setShowFullHistoryModal(false)}
           >
-            <div className="card-header-bar settings-modal-header">
-              <h3>
-                <ScrollText size={18} className="accent-icon" />{" "}
-                {lang === "zh"
-                  ? `历史收发记录 (${fullHistoryList.length} 条)`
-                  : `Transfer History File (${fullHistoryList.length})`}
-              </h3>
-              <div className="action-btn-group">
-                <button
-                  className="btn btn-sm btn-outline"
-                  onClick={async () => {
-                    const { filePath, records } = await p2pGetFullHistory();
-                    setFullHistoryPath(filePath);
-                    setFullHistoryList(records);
-                  }}
-                >
-                  <RefreshCw size={13} />{" "}
-                  {lang === "zh" ? "刷新" : "Refresh"}
-                </button>
-                <button
-                  className="btn btn-sm btn-primary"
-                  onClick={async () => {
-                    try {
-                      const txt = await p2pExportHistoryText();
-                      const saved = await saveHistoryWithDialog(txt);
-                      if (saved) {
-                        onToast(
-                          lang === "zh"
-                            ? `历史收发记录已导出至：${saved}`
-                            : `History exported to: ${saved}`,
-                          "success"
-                        );
+            <div
+              className="glass-card full-history-modal-card"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="card-header-bar settings-modal-header">
+                <h3>
+                  <ScrollText size={18} className="accent-icon" />{" "}
+                  {lang === "zh"
+                    ? `历史收发记录 (${fullHistoryList.length} 条)`
+                    : `Transfer History File (${fullHistoryList.length})`}
+                </h3>
+                <div className="action-btn-group">
+                  <button
+                    className="btn btn-sm btn-outline"
+                    onClick={async () => {
+                      const { filePath, records } = await p2pGetFullHistory();
+                      setFullHistoryPath(filePath);
+                      setFullHistoryList(records);
+                    }}
+                  >
+                    <RefreshCw size={13} />{" "}
+                    {lang === "zh" ? "刷新" : "Refresh"}
+                  </button>
+                  <button
+                    className="btn btn-sm btn-primary"
+                    onClick={async () => {
+                      try {
+                        const txt = await p2pExportHistoryText();
+                        const saved = await saveHistoryWithDialog(txt);
+                        if (saved) {
+                          onToast(
+                            lang === "zh"
+                              ? `历史收发记录已导出至：${saved}`
+                              : `History exported to: ${saved}`,
+                            "success"
+                          );
+                        }
+                      } catch (err) {
+                        onToast(String(err), "error");
                       }
-                    } catch (err) {
-                      onToast(String(err), "error");
-                    }
-                  }}
-                >
-                  <Download size={13} />{" "}
-                  {lang === "zh" ? "导出另存" : "Export"}
-                </button>
-                <button
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => setShowFullHistoryModal(false)}
-                >
-                  <X size={16} />
-                </button>
+                    }}
+                  >
+                    <Download size={13} />{" "}
+                    {lang === "zh" ? "导出另存" : "Export"}
+                  </button>
+                  <button
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setShowFullHistoryModal(false)}
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
               </div>
-            </div>
-            {fullHistoryPath && (
-              <div
-                style={{
-                  padding: "6px 14px 2px",
-                  fontSize: 11.5,
-                  color: "var(--text-muted)",
-                  wordBreak: "break-all",
-                }}
-              >
-                {lang === "zh" ? "本地文件：" : "File: "}
-                <code>{fullHistoryPath}</code>
-              </div>
-            )}
-            <div className="full-history-list-body">
+              {fullHistoryPath && (
+                <div className="full-history-path-bar">
+                  {lang === "zh" ? "本地文件：" : "File: "}
+                  <code>{fullHistoryPath}</code>
+                </div>
+              )}
+              <div className="full-history-list-body">
               {fullHistoryList.length === 0 ? (
                 <p className="muted-text" style={{ padding: 16 }}>
                   {lang === "zh"
@@ -5156,10 +5309,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   );
                 })
               )}
+              </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
 
       {/* Unified File & Folder Browser Modal for Windows & Linux (v0.37.0 Item #5) */}
       <UnifiedFileBrowserModal

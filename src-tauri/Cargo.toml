@@ -1,6 +1,6 @@
 [package]
 name = "cineecatch"
-version = "0.38.0"
+version = "0.39.0"
 license = "GPL-3.0-only"
 description = "CineeCatch — Cross-platform Screen Capture, Whiteboard, OCR & Real-Time Encrypted Shared Clipboard"
 authors = ["StrilenLiu"]
@@ -71,10 +71,13 @@ windows = { version = "0.58", features = [
     "Foundation",
     "Foundation_Collections",
     "Globalization",
+    "Data_Xml_Dom",
+    "UI_Notifications",
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Ole",
+    "Win32_System_Registry",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
