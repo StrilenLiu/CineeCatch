@@ -50,22 +50,23 @@ impl CustomRelayConfig {
     }
 
     pub fn provider_display_name(&self) -> &'static str {
+        let ep = self.endpoint.to_ascii_lowercase();
         if self.is_aliyun_oss() {
             "阿里云 OSS"
-        } else if self.provider == "cloudflare_r2"
-            || self
-                .endpoint
-                .to_ascii_lowercase()
-                .contains("r2.cloudflarestorage.com")
-        {
+        } else if self.provider == "cloudflare_r2" || ep.contains("r2.cloudflarestorage.com") {
             "Cloudflare R2"
+        } else if self.provider == "aws_s3" || ep.contains(".amazonaws.com") {
+            "AWS S3"
+        } else if self.provider == "backblaze_b2" || ep.contains(".backblazeb2.com") {
+            "Backblaze B2"
         } else {
             "自定义 S3"
         }
     }
 }
 
-/// Auto-infer region when user leaves it blank (e.g. "auto" for R2, "cn-hangzhou" from "oss-cn-hangzhou.aliyuncs.com")
+/// Auto-infer region when user leaves it blank (e.g. "auto" for R2, "cn-hangzhou" from "oss-cn-hangzhou.aliyuncs.com",
+/// "us-east-1" from "s3.us-east-1.amazonaws.com", "us-west-004" from "s3.us-west-004.backblazeb2.com")
 pub fn resolve_effective_region(provider: &str, endpoint: &str, raw_region: &str) -> String {
     let trimmed = raw_region.trim();
     if !trimmed.is_empty() {
@@ -95,8 +96,21 @@ pub fn resolve_effective_region(provider: &str, endpoint: &str, raw_region: &str
             }
         }
     }
+    if let Some(rest) = host.strip_prefix("s3.") {
+        if let Some((reg, tail)) = rest.split_once('.') {
+            if !reg.is_empty()
+                && (tail.contains("amazonaws.com") || tail.contains("backblazeb2.com"))
+            {
+                return reg.to_string();
+            }
+        }
+    }
     if provider == "aliyun_oss" || host.contains(".aliyuncs.com") {
         "cn-hangzhou".to_string()
+    } else if provider == "aws_s3" || host.contains(".amazonaws.com") {
+        "us-east-1".to_string()
+    } else if provider == "backblaze_b2" || host.contains(".backblazeb2.com") {
+        "us-west-004".to_string()
     } else {
         "auto".to_string()
     }

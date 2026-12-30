@@ -71,16 +71,39 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               </section>
 
               <section className="doc-block">
-                <h4>2.5 大文件传输、加密隐私与公网中转透明说明</h4>
+                <h4>2.5 跨网四级智能传输引擎（「毫秒探针 + 实时热切换 + 精准归因提示」架构）</h4>
                 <ul>
                   <li>
-                    <strong>同局域网满速直连（不设大小限制）</strong>：两台设备在同一局域网内时，采用全链路低内存磁盘流式直传（正向推送 / 反向局域网拉取，50–100 MB/s），<strong>文件内容不经过任何公网文件站，且不限制单文件大小</strong>（支持多 GB 大文件，iPhone 也不会爆内存）；仅当接收端保存目录位于 <strong>FAT32（及 FAT16 / FAT12）</strong> 等老旧分区时，才会自动检测并拦截大于 <strong>4GB</strong> 的文件并提示更换至 NTFS / exFAT / APFS / ext4 分区。
+                    <strong>第 1 级 · 同局域网满速直连（不设大小限制）</strong>：两台设备在同一局域网内时，优先采用全链路低内存磁盘流式直传（正向推送 / 反向局域网拉取，30–100 MB/s），<strong>文件内容不经过任何公网服务器，且不限制单文件大小</strong>（支持多 GB 大文件，iPhone 也不会爆内存）；仅当接收端保存目录位于 <strong>FAT32（及 FAT16 / FAT12）</strong> 等老旧分区时，自动检测并拦截大于 <strong>4GB</strong> 的文件并提示更换至 NTFS / exFAT / APFS / ext4 分区。
                   </li>
                   <li>
-                    <strong>跨网传输三级引擎（UDP 打洞直连 + 内置高速加密通道 + 自有 Cloudflare R2 / 阿里云 OSS 兜底）</strong>：跨网段或跨公网传输大于 128KB 文件时，优先通过 <strong>RFC 5389 STUN + 双向同步 UDP 打洞</strong>建立 <strong>AES-256-GCM 端到端加密点对点直连</strong>（免费、不经过第三方文件服务器、无大小限制，轻松穿透有线↔Wi-Fi 隔离子网与路由 NAT）。若遭遇同公网回环隔离或严格对称 NAT 导致打洞未穿透，50MB 以内自动秒切内置 <strong>96KB 滑动窗口端到端加密高速通道</strong>；超过 50MB 的大文件可在「软件设置 → 跨网兜底存储账号」填入您自己的 <strong>Cloudflare R2（国外免费 10GB + 0 出口流量费）</strong>或 <strong>阿里云 OSS（国内满速）</strong>账号（仅发送方填写，接收方免配置，密文分片送达即自动删除）。
+                    <strong>第 2 级 · 10 节点国内外 STUN 池 + UDP 打洞点对点直连（0 字节经第三方）</strong>：跨 Wi-Fi/有线子网或跨公网时，先通过内置 <strong>10 个国内外低延迟 RFC 5389 STUN 节点</strong>（国内：芒果TV、小米、Bilibili、斗鱼；国际：Cloudflare、FreeSWITCH、Twilio、Google ×2、Internetcalls；若 10 个全不通则自动在线拉取全球实时存活 STUN 平替清单）照出双方公网映射地址，再由加密信令交换名片并发起<strong>双向 ACK 同步 UDP 打洞</strong>。<strong>注意：STUN 仅像“一面镜子”收发几十字节，打洞成功后整个文件的 AES-256-GCM 密文点对点直传，0 字节经过任何第三方平台！</strong>
                   </li>
                   <li>
-                    <strong>「仅限局域网直连（禁用公网中转）」安全开关</strong>：如需传输公司涉密或严禁离开内网的文件，可在「软件设置 → 设备配对与跨网互联」中开启该开关；开启后将彻底禁止向任何公网中转站上传文件数据，仅允许同局域网直连传输。
+                    <strong>第 3 级 · 自有云兜底（R2 / 阿里云 OSS / AWS S3 / B2）或全球 7 平台加密中转池（「毫秒探针 + 实时热切换」）</strong>：当路由器/公司防火墙/手机 5G/VPN 形成<strong>对称型 NAT</strong> 或屏蔽 UDP 导致物理上无法打洞时，文件会自动无缝切入加密中转：
+                    <br />① <strong>自有云对象存储（推荐大文件用户）</strong>：在「软件设置 → 跨网兜底存储账号」填入自己的 <strong>Cloudflare R2（免费 10GB + 0 出口费）/ 阿里云 OSS / AWS S3 / Backblaze B2 / 自定义 S3</strong>（仅发送方填写，接收方免配置，密文分片送达即自动删除，突破 2GB 限制）。
+                    <br />② <strong>全球 7 平台免费加密中转池（免配置即用）</strong>：覆盖欧、美、亚太与国内友好 CDN（<code>envs.sh</code>、<code>tmpfile.link</code>、<code>paste.c-net.org</code>、<code>transfer.whalebone.io</code>、<code>ntfy.sh</code>、<code>tmpfiles.org</code>、<code>litterbox.catbox.moe</code>）。传输前<strong>发送方与接收方同步执行毫秒级并发探针</strong>，自动求交集 <code>发送方可达 ∩ 接收方可达</code> 并按双端总延迟排序，避开地域封锁与不对称 VPN 死路；传输中若某平台出现限流（429）、超时或波动，<strong>单分片立即无感热切换至下一个健康节点</strong>，无需从头重传！
+                  </li>
+                  <li>
+                    <strong>第 4 级 · 内置 AES-256 加密信令应急通道（50MB 以内保底）</strong>：极端隔离网络下若上述公共中转均无双方交集，50MB 以内自动切入升级后的顺序背压 + 乱序分片缓冲加密信令通道（支持 EMQX TLS / WSS、Mosquitto TLS、HiveMQ WSS），确保必达。
+                  </li>
+                  <li>
+                    <strong>「精准归因提示」与实时进度播报</strong>：传输进度条实时显示当前生效通道徽章（局域网直连 / UDP 打洞 / 加密中转节点 / 自有云 / 应急通道）与阶段播报（正在探测、正在打洞、热切换原因等），绝不让人误以为死机；遇异常时明确区分<strong>「本机网络/VPN 异常」「对方设备网络异常」「地域/VPN 节点错位」</strong>或<strong>「平台波动」</strong>；亦可在「软件设置 → 网络穿透与全球中转节点实测」随时一键查看 NAT 类型、VPN 网卡提示及全部 10 个 STUN + 7 个中转节点实时毫秒延迟。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>2.6 端到端加密与安全防护机制</h4>
+                <ul>
+                  <li>
+                    <strong>首次陌生设备默认「未勾选」（白名单信任制）</strong>：即使在公共网络中遇到同口令陌生新设备，首次上线默认处于<strong>未信任（未勾选）</strong>状态，<strong>接收端内核直接拒收其任何文件与剪贴板推送</strong>；必须由您在设备列表中手动点击勾选一次表示同意后，双方才会开启互传（已信任过的常用设备将永久记住，无需重复操作）。建议设置 8 位以上字母+数字强口令或保留系统默认随机口令。
+                  </li>
+                  <li>
+                    <strong>局域网直连口令鉴权（防公共 Wi-Fi 未授权推送）</strong>：同局域网 HTTP 高速直传（端口 <code>53319</code>）自动附带基于配对口令派生的 <code>X-Cinee-Auth</code> 校验令牌；公共 Wi-Fi 下未持有相同口令的陌生设备无法直接向您推送文件或篡改剪贴板。
+                  </li>
+                  <li>
+                    <strong>全链路 AES-256-GCM 端到端加密 &amp;「仅限局域网直连」开关</strong>：跨网密钥经 10 万次 PBKDF2-HMAC-SHA256 派生，且每次传输使用独立 256 位随机临时文件密钥，任何中转节点均无法解密明文或文件名；涉密场景开启「仅限局域网直连（禁用公网中转）」后将彻底阻断所有公网出站。
                   </li>
                 </ul>
               </section>
@@ -162,7 +185,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. 软件与作者信息</h4>
                 <p>
-                  <strong>软件名称</strong>：CineeCatch 妙捕 v0.35.0 · 开源协议：GPL-3.0
+                  <strong>软件名称</strong>：CineeCatch 妙捕 v0.38.0 · 开源协议：GPL-3.0
                   License
                 </p>
                 <p>
@@ -230,22 +253,41 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               </section>
 
               <section className="doc-block">
-                <h4>2.5 Large Files, E2EE Security &amp; Public Relay Transparency</h4>
+                <h4>2.5 4-Tier Smart Cross-Network Engine (Millisecond Probe · Live Failover · 3-Way Attribution)</h4>
                 <ul>
                   <li>
-                    <strong>Unlimited Same-LAN Direct Streaming (FAT32 4 GB Guard)</strong>:
-                    When peers share the same LAN, files stream directly from disk (forward push or reverse LAN pull at 50–100 MB/s) with{" "}
-                    <strong>zero public file relay traffic and no arbitrary file-size cap</strong>{" "}
-                    (low-RAM streaming even on iOS). Only destinations on{" "}
-                    <strong>FAT32 / FAT16 / FAT12</strong> volumes are checked against the 4 GB filesystem ceiling with an actionable notice to pick an NTFS / exFAT / APFS / ext4 folder.
+                    <strong>Tier 1 · Unlimited Same-LAN Direct Streaming (FAT32 4 GB Guard)</strong>:
+                    When peers share the same LAN, files stream directly from disk (forward push or reverse LAN pull at 30–100 MB/s) with{" "}
+                    <strong>zero internet relay traffic and no arbitrary file-size cap</strong>{" "}
+                    (only checks the 4 GB filesystem ceiling on FAT32/FAT16/FAT12 volumes).
                   </li>
                   <li>
-                    <strong>3-Tier Cross-Network Engine (STUN UDP Hole Punching P2P + Built-In 96 KB E2EE Fast Lane + Optional BYO R2 / Aliyun OSS)</strong>:
-                    Across subnets or different networks, payloads &gt;128 KB first attempt <strong>RFC 5389 STUN + Simultaneous UDP Hole Punching P2P Direct</strong> with <strong>AES-256-GCM</strong> encryption—free, zero third-party file servers, and no file-size cap. If same-router hairpinning or strict symmetric NAT blocks UDP punching, files up to 50 MB automatically switch to the upgraded built-in <strong>96 KB sliding-window E2EE fast lane</strong>, while larger files can use your own <strong>Cloudflare R2</strong> (10 GB free + $0 egress) or <strong>Aliyun OSS</strong> account under <em>Settings → Cross-Network Fallback Storage</em> (sender-only setup; receiver needs zero keys and encrypted pieces auto-delete upon delivery).
+                    <strong>Tier 2 · 10-Server China + Global STUN Pool &amp; Simultaneous UDP Hole Punching P2P (0 Bytes via Third-Party)</strong>:
+                    Queries 10 verified China + Global RFC 5389 STUN servers in parallel (HiTV, Xiaomi, Bilibili, Douyu, Cloudflare, FreeSWITCH, Twilio, Google ×2, Internetcalls; plus automatic live online fallback list discovery if all 10 fail) to discover public NAT mappings, then punches a direct <strong>AES-256-GCM</strong> UDP tunnel. STUN acts strictly as a tiny address mirror—zero file bytes ever pass through STUN!
                   </li>
                   <li>
-                    <strong>LAN-Only Direct Mode (Disable Public Relay)</strong>:
-                    Toggle this privacy switch in <em>Settings → Device Pairing &amp; Cross-Network</em> to strictly block all uploads to public relays when handling confidential or intranet-only files.
+                    <strong>Tier 3 · BYO Cloud Storage (R2 / Aliyun OSS / AWS S3 / B2) or 7-Platform Global Encrypted Relay Pool</strong>:
+                    When symmetric NAT, corporate firewalls, 5G CGNAT, or VPN adapters physically prevent UDP hole punching:
+                    <br />1) <strong>Optional BYO Cloud</strong>: Configure your own <strong>Cloudflare R2</strong>, <strong>Aliyun OSS</strong>, <strong>AWS S3</strong>, <strong>Backblaze B2</strong>, or Custom S3 in Settings (sender-only keys; encrypted pieces auto-delete upon delivery).
+                    <br />2) <strong>7-Platform Global Encrypted Relay Pool</strong> (<code>envs.sh</code>, <code>tmpfile.link</code>, <code>paste.c-net.org</code>, <code>transfer.whalebone.io</code>, <code>ntfy.sh</code>, <code>tmpfiles.org</code>, <code>litterbox.catbox.moe</code>): Both Sender and Receiver run concurrent <strong>millisecond probes</strong> and intersect <code>Sender_OK ∩ Receiver_OK</code> ranked by combined RTT—automatically handling regional firewalls &amp; asymmetric VPNs! If any node throttles or drops mid-transfer, individual pieces hot-failover immediately to the next healthy node without restarting.
+                  </li>
+                  <li>
+                    <strong>Tier 4 · Built-In E2EE Signaling Emergency Lane (&lt;=50 MB) &amp; Live Progress Narration</strong>:
+                    If no public relay overlaps, files up to 50 MB seamlessly use the repaired sequential-backpressure E2EE MQTT/WSS lane (supporting EMQX TLS/WSS, Mosquitto TLS, HiveMQ WSS). Active progress banners display a live channel badge and real-time phase narration so you always know what CineeCatch is doing and why, plus 3-way network attribution (Local/VPN vs. Peer vs. Relay/Regional mismatch) and a one-click live probe panel in Settings.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>2.6 Zero-Trust First-Contact Security &amp; LAN Passphrase Guard</h4>
+                <ul>
+                  <li>
+                    <strong>First-Contact Opt-In Consent (New Devices Default Untrusted)</strong>:
+                    Brand-new unseen devices appear <strong>unchecked by default</strong> and are blocked at the receiver kernel until you click once to trust them (trusted devices stay remembered permanently). Weak/short passphrases trigger a security reminder in Settings.
+                  </li>
+                  <li>
+                    <strong>LAN Passphrase Auth (<code>X-Cinee-Auth</code>) &amp; E2EE</strong>:
+                    Same-LAN HTTP transfers on port <code>53319</code> attach a passphrase-derived authentication token so strangers on shared public Wi-Fi cannot push files or overwrite your clipboard. Cross-network transfers use PBKDF2-HMAC-SHA256 (100k rounds) + per-file random 256-bit AES-256-GCM keys, and <em>LAN-Only Direct Mode</em> strictly blocks all internet relays.
                   </li>
                 </ul>
               </section>
@@ -344,7 +386,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. Credits & Author</h4>
                 <p>
-                  <strong>Application</strong>: CineeCatch v0.35.0 · License:
+                  <strong>Application</strong>: CineeCatch v0.38.0 · License:
                   GPL-3.0
                 </p>
                 <p>

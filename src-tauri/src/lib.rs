@@ -681,6 +681,7 @@ pub fn run() {
             cloud_room::cloud_leave_room,
             cloud_room::cloud_send_clipboard,
             cloud_room::cloud_send_file,
+            cloud_room::diagnose_network_and_relays,
             s3_relay::cloud_test_custom_relay,
             storage::load_capture_history,
             storage::save_capture_history_item,

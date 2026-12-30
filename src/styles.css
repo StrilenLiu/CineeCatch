@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg-page: radial-gradient(circle at 12% 8%, #162038 0%, #0b0f18 68%);
   --bg-sidebar: rgba(13, 17, 28, 0.94);
   --bg-surface: rgba(20, 26, 40, 0.86);
@@ -25,6 +26,7 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --bg-page: linear-gradient(145deg, #eef3fb 0%, #f6f8fc 100%);
   --bg-sidebar: rgba(255, 255, 255, 0.95);
   --bg-surface: rgba(255, 255, 255, 0.92);
@@ -4084,7 +4086,17 @@ select.mini-select:focus {
   opacity: 0.65 !important;
 }
 
-/* Items #14 & #16: Flowing colorful animated border when Live Clipboard or Text Composer is non-empty */
+/* Items #14 & #16 + v0.38.0 Item #6: Restored smooth flowing colorful border on Live Clipboard, Text Composer & Transfer Banners!
+   (Automatically paused at 0% idle GPU via html[data-window-hidden="true"] when minimized to tray!) */
+@keyframes flowingBorderWave {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 200% 50%;
+  }
+}
+
 .flowing-active-border {
   position: relative !important;
   border-color: transparent !important;
@@ -4096,16 +4108,19 @@ select.mini-select:focus {
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  padding: 1px;
+  padding: 1.2px;
   background: linear-gradient(
     90deg,
-    #38bdf8,
-    #4f8cff,
-    #8b5cf6,
-    #38bdf8
+    #38bdf8 0%,
+    #4f8cff 16.66%,
+    #8b5cf6 33.33%,
+    #c084fc 50%,
+    #8b5cf6 66.66%,
+    #4f8cff 83.33%,
+    #38bdf8 100%
   );
-  background-size: 100% 100%;
-  animation: none;
+  background-size: 200% 100%;
+  animation: flowingBorderWave 4.6s linear infinite;
   -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
   -webkit-mask-composite: xor;
   mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
@@ -4114,10 +4129,9 @@ select.mini-select:focus {
   z-index: 1;
 }
 
-/* Reserve flowing gradient border ONLY for actively running file transfer progress banners (Item #9: 0% idle GPU!) */
 .transfer-progress-banner.flowing-active-border::before {
-  background-size: 240% 100%;
-  animation: progFlowShift 3.6s linear infinite;
+  background-size: 200% 100%;
+  animation: flowingBorderWave 3.6s linear infinite;
 }
 
 .beam-textarea-wrap {
@@ -4559,6 +4573,15 @@ select.mini-select:focus {
   z-index: 1;
 }
 
+@keyframes peerBorderWaveFlow {
+  0% {
+    background-position: 0% 0%, 0% 0%, 0% 50%;
+  }
+  100% {
+    background-position: 0% 0%, 0% 0%, 200% 50%;
+  }
+}
+
 .peer-grid.peer-grid-uniform .peer-item.mutual-flowing {
   border: 1.5px solid transparent !important;
   background-image:
@@ -4567,15 +4590,18 @@ select.mini-select:focus {
     linear-gradient(
       90deg,
       #38bdf8 0%,
-      #60a5fa 32%,
-      #818cf8 66%,
-      #c084fc 100%
+      #60a5fa 16.66%,
+      #818cf8 33.33%,
+      #c084fc 50%,
+      #818cf8 66.66%,
+      #60a5fa 83.33%,
+      #38bdf8 100%
     ) !important;
   background-origin: padding-box, padding-box, border-box !important;
   background-clip: padding-box, padding-box, border-box !important;
-  background-size: 100% 100%, 100% 100%, 100% 100% !important;
+  background-size: 100% 100%, 100% 100%, 200% 100% !important;
   background-color: transparent !important;
-  animation: none !important;
+  animation: peerBorderWaveFlow 4.8s linear infinite !important;
   box-shadow: none !important;
 }
 
@@ -4832,6 +4858,8 @@ html[data-window-hidden="true"] *::after {
   animation: none !important;
 }
 
+/* v0.38.0 Screenshots #2 & #3 Fix: 100% symmetric seamless palindrome flowing gradient on ALL progress bars
+   (Zero hard purple->cyan color jump seam at the left edge; wide, calm, continuously flowing wave!) */
 .prog-fill::after,
 .prog-fill-flowing::after,
 .prog-fill-batch::after {
@@ -4841,20 +4869,24 @@ html[data-window-hidden="true"] *::after {
   bottom: 0;
   left: 0;
   width: 200%;
-  min-width: 720px;
+  min-width: 1200px;
   background: linear-gradient(
     90deg,
     #38bdf8 0%,
-    #4f8cff 12.5%,
-    #6366f1 25%,
-    #8b5cf6 37.5%,
+    #4f8cff 8.33%,
+    #6366f1 16.66%,
+    #8b5cf6 25%,
+    #6366f1 33.33%,
+    #4f8cff 41.66%,
     #38bdf8 50%,
-    #4f8cff 62.5%,
-    #6366f1 75%,
-    #8b5cf6 87.5%,
+    #4f8cff 58.33%,
+    #6366f1 66.66%,
+    #8b5cf6 75%,
+    #6366f1 83.33%,
+    #4f8cff 91.66%,
     #38bdf8 100%
   );
-  animation: progFlowSlideSlowV29 4.8s linear infinite;
+  animation: progFlowSlideSlowV29 6.2s linear infinite;
   will-change: transform;
   pointer-events: none;
 }
@@ -5527,4 +5559,315 @@ button[data-drop-zone="send-files"].drop-active {
 .cache-stats-meta span {
   font-size: 11.5px;
   color: var(--text-muted);
+}
+
+/* ===== v0.38.0 Styles: Live Channel Pill, Phase Narration, Diagnostics Panel, Stepper & Security Hints ===== */
+
+.prog-channel-pill {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 7px;
+  padding: 1px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+  border: 1px solid transparent;
+}
+
+.prog-channel-pill.ch-lan {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+  border-color: rgba(34, 197, 94, 0.34);
+}
+
+.prog-channel-pill.ch-udp {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.34);
+}
+
+.prog-channel-pill.ch-relay {
+  background: rgba(139, 92, 246, 0.16);
+  color: #c084fc;
+  border-color: rgba(139, 92, 246, 0.34);
+}
+
+.prog-channel-pill.ch-emergency {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.34);
+}
+
+[data-theme="light"] .prog-channel-pill.ch-lan {
+  color: #15803d;
+}
+[data-theme="light"] .prog-channel-pill.ch-udp {
+  color: #0369a1;
+}
+[data-theme="light"] .prog-channel-pill.ch-relay {
+  color: #6d28d9;
+}
+[data-theme="light"] .prog-channel-pill.ch-emergency {
+  color: #b45309;
+}
+
+.prog-detail-line {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin: 4px 0 6px;
+  line-height: 1.45;
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: var(--bg-sunken);
+  border-left: 2.5px solid var(--accent);
+}
+
+.peer-consent-badge.new-peer {
+  display: inline-block;
+  margin-top: 2px;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.32);
+}
+
+[data-theme="light"] .peer-consent-badge.new-peer {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.weak-pass-hint {
+  margin-top: 7px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  color: #fbbf24;
+  font-size: 11.5px;
+  line-height: 1.45;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+[data-theme="light"] .weak-pass-hint {
+  color: #92400e;
+  background: rgba(245, 158, 11, 0.1);
+}
+
+/* Screenshot #1 Fix: Theme-matched numeric stepper without ugly white native webkit spin arrows! */
+.settings-num-row {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-subtle);
+}
+
+.num-stepper-group {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 8px;
+  border: 1px solid var(--border-input);
+  background: var(--bg-input);
+  overflow: hidden;
+}
+
+.num-stepper-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: none;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.num-stepper-btn:hover {
+  background: rgba(79, 140, 255, 0.22);
+  color: var(--accent);
+}
+
+.themed-num-input {
+  width: 56px !important;
+  height: 28px !important;
+  border: none !important;
+  border-left: 1px solid var(--border-subtle) !important;
+  border-right: 1px solid var(--border-subtle) !important;
+  border-radius: 0 !important;
+  background: var(--bg-input) !important;
+  color: var(--text-primary) !important;
+  text-align: center !important;
+  padding: 0 4px !important;
+  font-size: 13px !important;
+  font-weight: 600 !important;
+  -moz-appearance: textfield !important;
+  appearance: textfield !important;
+}
+
+.themed-num-input::-webkit-outer-spin-button,
+.themed-num-input::-webkit-inner-spin-button {
+  -webkit-appearance: none !important;
+  margin: 0 !important;
+  display: none !important;
+}
+
+/* Live Network, NAT & Global Relay Diagnostic Panel */
+.net-diag-card {
+  margin-top: 9px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.net-diag-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.net-diag-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.net-diag-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.net-diag-summary {
+  padding: 6px 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 1.45;
+  font-weight: 500;
+}
+
+.net-diag-summary.ok {
+  background: rgba(34, 197, 94, 0.12);
+  border: 1px solid rgba(34, 197, 94, 0.3);
+  color: #4ade80;
+}
+
+.net-diag-summary.warn {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  color: #fbbf24;
+}
+
+.net-diag-summary.err {
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.34);
+  color: #f87171;
+}
+
+[data-theme="light"] .net-diag-summary.ok {
+  color: #15803d;
+}
+[data-theme="light"] .net-diag-summary.warn {
+  color: #92400e;
+}
+[data-theme="light"] .net-diag-summary.err {
+  color: #b91c1c;
+}
+
+.net-diag-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.net-diag-vpn-tag {
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.3);
+}
+
+[data-theme="light"] .net-diag-vpn-tag {
+  color: #b45309;
+}
+
+.net-diag-subhead {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+
+.net-diag-chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.net-diag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.net-diag-chip .net-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.net-diag-chip.chip-good .net-dot {
+  background: #22c55e;
+}
+.net-diag-chip.chip-mid .net-dot {
+  background: #f59e0b;
+}
+.net-diag-chip.chip-bad .net-dot {
+  background: #ef4444;
+}
+
+.net-diag-chip.chip-bad {
+  opacity: 0.72;
+}
+
+.net-diag-chip .chip-ms {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--text-secondary);
 }

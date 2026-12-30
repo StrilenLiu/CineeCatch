@@ -13,6 +13,7 @@ import type {
   LocalDeviceProfile,
   LogEntry,
   MonitorInfo,
+  NetworkDiagnosticReport,
   OcrCapabilities,
   OcrResultPayload,
   PeerDevice,
@@ -1049,6 +1050,13 @@ export async function cloudTestCustomRelay(params: {
     accessKey: params.accessKey,
     secretKey: params.secretKey,
   });
+}
+
+export async function diagnoseNetworkAndRelays(): Promise<NetworkDiagnosticReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("Only available in desktop/mobile app");
+  }
+  return invoke<NetworkDiagnosticReport>("diagnose_network_and_relays");
 }
 
 export async function p2pGetFullHistory(): Promise<{

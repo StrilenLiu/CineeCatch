@@ -2,11 +2,13 @@ use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Key, Nonce,
 };
+use parking_lot::RwLock;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
@@ -40,13 +42,241 @@ const MIN_WINDOW_PKTS: usize = 24;
 const MAX_WINDOW_PKTS: usize = 512;
 const MAX_NACKS_PER_SACK: usize = 80;
 
-/// Live-verified fast domestic + global RFC 5389 STUN servers (v0.37.0: removed dead miwifi & qq!)
-const STUN_SERVERS: &[&str] = &[
-    "stun.chat.bilibili.com:3478",
-    "stun.nextcloud.com:443",
-    "stun.cloudflare.com:3478",
-    "stun.l.google.com:19302",
+/// Live-verified 10-server China + Global RFC 5389 STUN Pool (v0.38.0):
+/// Domestic China nodes respond in 60-140ms even without VPN; Global nodes cover overseas & VPN users.
+/// If ALL 10 built-in nodes fail, `fetch_online_fallback_stuns()` dynamically pulls fresh live hosts!
+pub struct StunPoolEntry {
+    pub host_port: &'static str,
+    pub label: &'static str,
+    pub region: &'static str, // "cn" | "global"
+}
+
+pub const STUN_POOL: &[StunPoolEntry] = &[
+    StunPoolEntry {
+        host_port: "stun.hitv.com:3478",
+        label: "芒果TV STUN",
+        region: "cn",
+    },
+    StunPoolEntry {
+        host_port: "stun.miwifi.com:3478",
+        label: "小米 STUN",
+        region: "cn",
+    },
+    StunPoolEntry {
+        host_port: "stun.chat.bilibili.com:3478",
+        label: "Bilibili STUN",
+        region: "cn",
+    },
+    StunPoolEntry {
+        host_port: "stun.douyucdn.cn:18000",
+        label: "斗鱼 STUN",
+        region: "cn",
+    },
+    StunPoolEntry {
+        host_port: "stun.cloudflare.com:3478",
+        label: "Cloudflare Anycast",
+        region: "global",
+    },
+    StunPoolEntry {
+        host_port: "stun.freeswitch.org:3478",
+        label: "FreeSWITCH US",
+        region: "global",
+    },
+    StunPoolEntry {
+        host_port: "global.stun.twilio.com:3478",
+        label: "Twilio Global",
+        region: "global",
+    },
+    StunPoolEntry {
+        host_port: "stun1.l.google.com:19302",
+        label: "Google Global #1",
+        region: "global",
+    },
+    StunPoolEntry {
+        host_port: "stun.l.google.com:19302",
+        label: "Google Global #2",
+        region: "global",
+    },
+    StunPoolEntry {
+        host_port: "stun.internetcalls.com:3478",
+        label: "Internetcalls EU",
+        region: "global",
+    },
 ];
+
+/// Dynamic online STUN fallback feeds (hourly-verified public STUN lists via global CDN + GitHub raw)
+const ONLINE_STUN_FEED_URLS: &[&str] = &[
+    "https://cdn.jsdelivr.net/gh/pradt2/always-online-stun@master/valid_hosts.txt",
+    "https://raw.githubusercontent.com/pradt2/always-online-stun/master/valid_hosts.txt",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StunServerProbeResult {
+    pub host_port: String,
+    pub label: String,
+    pub region: String, // "cn" | "global" | "dynamic"
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub mapped_addr: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StunDiagnosticReport {
+    /// "cone" | "symmetric" | "restricted" | "blocked"
+    pub nat_type: String,
+    pub nat_label_zh: String,
+    pub nat_label_en: String,
+    pub udp_punch_ready: bool,
+    pub public_ip: Option<String>,
+    pub vpn_proxy_detected: bool,
+    pub vpn_interface_hint: Option<String>,
+    pub used_dynamic_fallback: bool,
+    pub servers: Vec<StunServerProbeResult>,
+}
+
+fn dynamic_stun_cache() -> &'static RwLock<(Option<Instant>, Vec<String>)> {
+    static CACHE: std::sync::OnceLock<RwLock<(Option<Instant>, Vec<String>)>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new((None, Vec::new())))
+}
+
+/// Detect whether a local VPN / proxy TUN adapter (e.g. Clash/Mihomo 198.18.x.x, WireGuard, utun) is active
+pub fn detect_active_vpn_proxy_hint() -> Option<String> {
+    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
+        for (name, ip) in ifaces {
+            if let IpAddr::V4(v4) = ip {
+                if v4.is_loopback() || v4.is_link_local() {
+                    continue;
+                }
+                let ip_s = v4.to_string();
+                let lc = name.to_ascii_lowercase();
+                if ip_s.starts_with("198.18.")
+                    || ip_s.starts_with("198.19.")
+                    || lc.contains("clash")
+                    || lc.contains("meta")
+                    || lc.contains("mihomo")
+                    || lc.contains("sing-box")
+                    || lc.contains("wintun")
+                    || lc.contains("wireguard")
+                    || lc.contains("tailscale")
+                    || lc.contains("zerotier")
+                    || lc.contains("vpn")
+                    || lc.starts_with("utun")
+                    || lc.starts_with("tun")
+                {
+                    return Some(format!("{} ({})", name, ip_s));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Classify NAT behavior from reflexive addresses returned by distinct STUN servers on ONE local UDP socket.
+pub fn classify_nat_type_from_mappings(
+    mapped_addrs: &[SocketAddr],
+) -> (&'static str, &'static str, &'static str, bool) {
+    if mapped_addrs.is_empty() {
+        return (
+            "blocked",
+            "UDP 受限或被防火墙/VPN 拦截（无法直连打洞，将自动启用加密中转池）",
+            "UDP blocked by firewall/VPN (using encrypted relay pool)",
+            false,
+        );
+    }
+    let mut distinct_ips: HashSet<IpAddr> = HashSet::new();
+    let mut distinct_ports: HashSet<u16> = HashSet::new();
+    for a in mapped_addrs {
+        distinct_ips.insert(a.ip());
+        distinct_ports.insert(a.port());
+    }
+    if mapped_addrs.len() >= 2 {
+        if distinct_ports.len() == 1 && distinct_ips.len() == 1 {
+            (
+                "cone",
+                "圆锥型 NAT（支持 UDP 打洞跨网直连，文件不经过中转站）",
+                "Cone NAT (UDP hole punching supported — direct P2P!)",
+                true,
+            )
+        } else if distinct_ports.len() > 1 {
+            (
+                "symmetric",
+                "对称型 NAT（路由器/VPN 随机变换端口，打洞受限时将自动热切全球加密中转池）",
+                "Symmetric NAT (port varies per target — auto-failover to encrypted relay pool)",
+                false,
+            )
+        } else {
+            (
+                "restricted",
+                "多出口 NAT（尝试 UDP 打洞，不通时自动热切全球加密中转池）",
+                "Multi-egress NAT (attempts UDP punch, falls back to relay pool)",
+                true,
+            )
+        }
+    } else {
+        (
+            "restricted",
+            "单节点响应 NAT（已获取公网映射，支持尝试 UDP 打洞）",
+            "Single-STUN NAT (public mapping obtained, ready to attempt UDP punch)",
+            true,
+        )
+    }
+}
+
+/// Dynamically fetch live public STUN servers from `always-online-stun` CDN/GitHub ONLY when built-in STUNs fail.
+pub async fn fetch_online_fallback_stuns(max_count: usize) -> Vec<String> {
+    {
+        let guard = dynamic_stun_cache().read();
+        if let Some(ts) = guard.0 {
+            if ts.elapsed() < Duration::from_secs(600) && !guard.1.is_empty() {
+                return guard.1.iter().take(max_count).cloned().collect();
+            }
+        }
+    }
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .connect_timeout(Duration::from_millis(1800))
+        .user_agent(concat!("CineeCatch/", env!("CARGO_PKG_VERSION")))
+        .build()
+    else {
+        return Vec::new();
+    };
+
+    let builtin_set: HashSet<&str> = STUN_POOL.iter().map(|e| e.host_port).collect();
+    for url in ONLINE_STUN_FEED_URLS {
+        if let Ok(resp) = client.get(*url).send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    let mut picked = Vec::new();
+                    for line in body.lines() {
+                        let s = line.trim();
+                        if s.is_empty() || s.starts_with('#') || !s.contains(':') {
+                            continue;
+                        }
+                        if builtin_set.contains(s) {
+                            continue;
+                        }
+                        if let Some((host, port_s)) = s.rsplit_once(':') {
+                            if !host.is_empty() && port_s.parse::<u16>().is_ok() {
+                                picked.push(s.to_string());
+                                if picked.len() >= max_count.max(12) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !picked.is_empty() {
+                        *dynamic_stun_cache().write() = (Some(Instant::now()), picked.clone());
+                        return picked.into_iter().take(max_count).collect();
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 
@@ -164,8 +394,16 @@ pub fn parse_stun_binding_response(buf: &[u8], expected_tx_id: &[u8; 12]) -> Opt
 }
 
 /// Bind a tuned ephemeral UDP socket and discover BOTH local LAN candidates and STUN reflexive public IP:Port.
-/// Never breaks on transient socket errors (ICMP Port Unreachable); returns promptly (~80-220ms) once a public addr arrives!
+/// Queries all 10 China + Global STUN servers in parallel (~65-220ms typical).
+/// If 0 built-in STUN servers respond and `allow_online_rescue` is true, dynamically fetches fresh global
+/// STUN servers online (`always-online-stun`) and probes them before giving up!
 pub async fn bind_and_discover_udp_candidates() -> Option<(Arc<UdpSocket>, Vec<String>)> {
+    bind_and_discover_udp_candidates_opts(true).await
+}
+
+pub async fn bind_and_discover_udp_candidates_opts(
+    allow_online_rescue: bool,
+) -> Option<(Arc<UdpSocket>, Vec<String>)> {
     let sock = bind_tuned_udp_socket().ok()?;
     let local_port = sock.local_addr().ok()?.port();
     let sock = Arc::new(sock);
@@ -182,10 +420,11 @@ pub async fn bind_and_discover_udp_candidates() -> Option<(Arc<UdpSocket>, Vec<S
     rand::thread_rng().fill_bytes(&mut tx_id);
     let stun_req = build_stun_binding_request(&tx_id);
 
-    // Resolve and blast all 4 live STUN servers in parallel (800ms DNS timeout!)
-    let mut resolve_handles = Vec::with_capacity(STUN_SERVERS.len());
-    for &srv in STUN_SERVERS {
+    // Blast all 10 built-in CN + Global STUN servers in parallel (750ms DNS timeout)
+    let mut resolve_handles = Vec::with_capacity(STUN_POOL.len());
+    for entry in STUN_POOL {
         let s = sock.clone();
+        let srv = entry.host_port;
         resolve_handles.push(tauri::async_runtime::spawn(async move {
             if let Ok(Ok(addrs)) =
                 tokio::time::timeout(Duration::from_millis(750), tokio::net::lookup_host(srv))
@@ -201,33 +440,32 @@ pub async fn bind_and_discover_udp_candidates() -> Option<(Arc<UdpSocket>, Vec<S
         }));
     }
 
-    // Collect up to 2 distinct reflexive public addresses within 850ms;
-    // once first public addr arrives, wait at most 140ms extra so latency stays ~80-250ms!
-    let mut deadline = Instant::now() + Duration::from_millis(850);
+    // Collect reflexive public addresses within 900ms; once first public addr arrives, wait at most 150ms
+    // so both fast China STUN (~65ms) and a 2nd independent STUN arrive cleanly!
+    let mut deadline = Instant::now() + Duration::from_millis(900);
     let mut buf = [0u8; 512];
     let mut found_public = 0usize;
-    while Instant::now() < deadline && found_public < 2 {
+    let mut distinct_responders: HashSet<SocketAddr> = HashSet::new();
+    while Instant::now() < deadline && distinct_responders.len() < 3 {
         let rem = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, _from))) => {
+            Ok(Ok((n, from))) => {
                 if let Some(pub_addr) = parse_stun_binding_response(&buf[..n], &tx_id) {
+                    distinct_responders.insert(from);
                     let s = pub_addr.to_string();
                     if !candidates.contains(&s) {
                         candidates.push(s);
-                        found_public += 1;
-                        if found_public == 1 {
-                            let short_end = Instant::now() + Duration::from_millis(140);
-                            if short_end < deadline {
-                                deadline = short_end;
-                            }
+                    }
+                    found_public += 1;
+                    if found_public == 1 {
+                        let short_end = Instant::now() + Duration::from_millis(160);
+                        if short_end < deadline {
+                            deadline = short_end;
                         }
                     }
                 }
             }
-            Ok(Err(_)) => {
-                // NEVER break on ICMP Port Unreachable / WSAECONNRESET!
-                continue;
-            }
+            Ok(Err(_)) => continue,
             Err(_) => break,
         }
     }
@@ -236,7 +474,255 @@ pub async fn bind_and_discover_udp_candidates() -> Option<(Arc<UdpSocket>, Vec<S
         h.abort();
     }
 
+    // Dynamic online STUN rescue ONLY if 0 out of 10 built-in STUN servers responded!
+    if found_public == 0 && allow_online_rescue {
+        let extra = fetch_online_fallback_stuns(8).await;
+        if !extra.is_empty() {
+            let mut rescue_handles = Vec::with_capacity(extra.len());
+            for srv in extra {
+                let s = sock.clone();
+                rescue_handles.push(tauri::async_runtime::spawn(async move {
+                    if let Ok(Ok(addrs)) = tokio::time::timeout(
+                        Duration::from_millis(700),
+                        tokio::net::lookup_host(srv.as_str()),
+                    )
+                    .await
+                    {
+                        for addr in addrs {
+                            if addr.is_ipv4() {
+                                let _ = s.send_to(&stun_req, addr).await;
+                                break;
+                            }
+                        }
+                    }
+                }));
+            }
+            let r_deadline = Instant::now() + Duration::from_millis(1100);
+            while Instant::now() < r_deadline && found_public < 2 {
+                let rem = r_deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+                    Ok(Ok((n, _from))) => {
+                        if let Some(pub_addr) = parse_stun_binding_response(&buf[..n], &tx_id) {
+                            let s = pub_addr.to_string();
+                            if !candidates.contains(&s) {
+                                candidates.push(s);
+                            }
+                            found_public += 1;
+                        }
+                    }
+                    Ok(Err(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            for h in rescue_handles {
+                h.abort();
+            }
+        }
+    }
+
     Some((sock, candidates))
+}
+
+/// Full NAT Type & Multi-Region STUN Live Diagnostic Probe (for Settings panel + 3-way attribution!)
+pub async fn probe_stun_and_nat_type(allow_online_rescue: bool) -> StunDiagnosticReport {
+    let vpn_hint = detect_active_vpn_proxy_hint();
+    let Ok(sock) = bind_tuned_udp_socket() else {
+        return StunDiagnosticReport {
+            nat_type: "blocked".to_string(),
+            nat_label_zh: "本机无法创建 UDP 套接字".to_string(),
+            nat_label_en: "Failed to bind local UDP socket".to_string(),
+            udp_punch_ready: false,
+            public_ip: None,
+            vpn_proxy_detected: vpn_hint.is_some(),
+            vpn_interface_hint: vpn_hint,
+            used_dynamic_fallback: false,
+            servers: Vec::new(),
+        };
+    };
+    let sock = Arc::new(sock);
+
+    // Assign each STUN server a unique 12-byte transaction ID so we attribute every response with exact ms latency!
+    let mut tx_to_idx: HashMap<[u8; 12], usize> = HashMap::new();
+    let mut results: Vec<StunServerProbeResult> = Vec::with_capacity(STUN_POOL.len());
+    let mut sent_at: Vec<Option<Instant>> = vec![None; STUN_POOL.len()];
+    let mut handles = Vec::with_capacity(STUN_POOL.len());
+    let (sent_tx, mut sent_rx) = mpsc::unbounded_channel::<(usize, Instant, Option<String>)>();
+
+    for (idx, entry) in STUN_POOL.iter().enumerate() {
+        let mut tx_id = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut tx_id);
+        tx_to_idx.insert(tx_id, idx);
+        results.push(StunServerProbeResult {
+            host_port: entry.host_port.to_string(),
+            label: entry.label.to_string(),
+            region: entry.region.to_string(),
+            ok: false,
+            latency_ms: None,
+            mapped_addr: None,
+            error: Some("超时未响应".to_string()),
+        });
+        let req = build_stun_binding_request(&tx_id);
+        let s = sock.clone();
+        let hp = entry.host_port;
+        let stx = sent_tx.clone();
+        handles.push(tauri::async_runtime::spawn(async move {
+            match tokio::time::timeout(Duration::from_millis(900), tokio::net::lookup_host(hp))
+                .await
+            {
+                Ok(Ok(addrs)) => {
+                    if let Some(v4) = addrs.into_iter().find(|a| a.is_ipv4()) {
+                        let t0 = Instant::now();
+                        match s.send_to(&req, v4).await {
+                            Ok(_) => {
+                                let _ = stx.send((idx, t0, None));
+                            }
+                            Err(e) => {
+                                let _ = stx.send((idx, t0, Some(e.to_string())));
+                            }
+                        }
+                    } else {
+                        let _ = stx.send((idx, Instant::now(), Some("无 IPv4 记录".to_string())));
+                    }
+                }
+                Ok(Err(e)) => {
+                    let _ = stx.send((idx, Instant::now(), Some(format!("DNS: {}", e))));
+                }
+                Err(_) => {
+                    let _ = stx.send((idx, Instant::now(), Some("DNS 解析超时".to_string())));
+                }
+            }
+        }));
+    }
+    drop(sent_tx);
+
+    let deadline = Instant::now() + Duration::from_millis(1600);
+    let mut buf = [0u8; 512];
+    let mut mapped_list: Vec<SocketAddr> = Vec::new();
+    let mut responded_count = 0usize;
+
+    while Instant::now() < deadline && responded_count < STUN_POOL.len() {
+        while let Ok((i, t0, err)) = sent_rx.try_recv() {
+            sent_at[i] = Some(t0);
+            if let Some(e) = err {
+                results[i].error = Some(e);
+            }
+        }
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(120));
+        match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, _from))) if n >= 20 => {
+                let mut rx_tx = [0u8; 12];
+                rx_tx.copy_from_slice(&buf[8..20]);
+                if let Some(&idx) = tx_to_idx.get(&rx_tx) {
+                    if let Some(pub_addr) = parse_stun_binding_response(&buf[..n], &rx_tx) {
+                        while let Ok((i, t0, err)) = sent_rx.try_recv() {
+                            sent_at[i] = Some(t0);
+                            if let Some(e) = err {
+                                results[i].error = Some(e);
+                            }
+                        }
+                        if !results[idx].ok {
+                            let ms = sent_at[idx]
+                                .map(|t0| t0.elapsed().as_millis() as u64)
+                                .unwrap_or(50);
+                            results[idx].ok = true;
+                            results[idx].latency_ms = Some(ms.max(1));
+                            results[idx].mapped_addr = Some(pub_addr.to_string());
+                            results[idx].error = None;
+                            mapped_list.push(pub_addr);
+                            responded_count += 1;
+                        }
+                    }
+                }
+            }
+            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
+        }
+    }
+    for h in handles {
+        h.abort();
+    }
+
+    let mut used_dynamic = false;
+    if mapped_list.is_empty() && allow_online_rescue {
+        let dyn_list = fetch_online_fallback_stuns(6).await;
+        if !dyn_list.is_empty() {
+            used_dynamic = true;
+            let base = results.len();
+            let mut r_handles = Vec::new();
+            let t_start = Instant::now();
+            for (off, hp) in dyn_list.into_iter().enumerate() {
+                let idx = base + off;
+                let mut tx_id = [0u8; 12];
+                rand::thread_rng().fill_bytes(&mut tx_id);
+                tx_to_idx.insert(tx_id, idx);
+                results.push(StunServerProbeResult {
+                    host_port: hp.clone(),
+                    label: format!("在线动态平替 #{}", off + 1),
+                    region: "dynamic".to_string(),
+                    ok: false,
+                    latency_ms: None,
+                    mapped_addr: None,
+                    error: Some("超时未响应".to_string()),
+                });
+                let req = build_stun_binding_request(&tx_id);
+                let s = sock.clone();
+                r_handles.push(tauri::async_runtime::spawn(async move {
+                    if let Ok(Ok(addrs)) = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        tokio::net::lookup_host(hp.as_str()),
+                    )
+                    .await
+                    {
+                        if let Some(v4) = addrs.into_iter().find(|a| a.is_ipv4()) {
+                            let _ = s.send_to(&req, v4).await;
+                        }
+                    }
+                }));
+            }
+            let r_dl = Instant::now() + Duration::from_millis(1300);
+            while Instant::now() < r_dl && mapped_list.len() < 2 {
+                let rem = r_dl.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+                    Ok(Ok((n, _))) if n >= 20 => {
+                        let mut rx_tx = [0u8; 12];
+                        rx_tx.copy_from_slice(&buf[8..20]);
+                        if let Some(&idx) = tx_to_idx.get(&rx_tx) {
+                            if let Some(pub_addr) = parse_stun_binding_response(&buf[..n], &rx_tx) {
+                                if !results[idx].ok {
+                                    results[idx].ok = true;
+                                    results[idx].latency_ms =
+                                        Some((t_start.elapsed().as_millis() as u64).max(1));
+                                    results[idx].mapped_addr = Some(pub_addr.to_string());
+                                    results[idx].error = None;
+                                    mapped_list.push(pub_addr);
+                                }
+                            }
+                        }
+                    }
+                    Ok(Ok(_)) | Ok(Err(_)) | Err(_) => break,
+                }
+            }
+            for h in r_handles {
+                h.abort();
+            }
+        }
+    }
+
+    let (nat_type, zh, en, punch_ready) = classify_nat_type_from_mappings(&mapped_list);
+    let public_ip = mapped_list.first().map(|a| a.ip().to_string());
+
+    StunDiagnosticReport {
+        nat_type: nat_type.to_string(),
+        nat_label_zh: zh.to_string(),
+        nat_label_en: en.to_string(),
+        udp_punch_ready: punch_ready,
+        public_ip,
+        vpn_proxy_detected: vpn_hint.is_some(),
+        vpn_interface_hint: vpn_hint,
+        used_dynamic_fallback: used_dynamic,
+        servers: results,
+    }
 }
 
 fn compute_ctrl_tag(key: &[u8; 32], transfer_uuid: &[u8; 16], pkt_type: u8, body: &[u8]) -> [u8; 16] {
@@ -1254,5 +1740,24 @@ mod tests {
         assert_eq!(recv_sha, expected_sha);
         assert_eq!(outcome.final_sha256, expected_sha);
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_classify_nat_type_from_mappings() {
+        let a1: SocketAddr = "114.242.10.5:41892".parse().unwrap();
+        let a2: SocketAddr = "114.242.10.5:41892".parse().unwrap();
+        let a3: SocketAddr = "114.242.10.5:53719".parse().unwrap();
+
+        assert_eq!(classify_nat_type_from_mappings(&[]).0, "blocked");
+        assert!(!classify_nat_type_from_mappings(&[]).3);
+
+        assert_eq!(classify_nat_type_from_mappings(&[a1]).0, "restricted");
+        assert!(classify_nat_type_from_mappings(&[a1]).3);
+
+        assert_eq!(classify_nat_type_from_mappings(&[a1, a2]).0, "cone");
+        assert!(classify_nat_type_from_mappings(&[a1, a2]).3);
+
+        assert_eq!(classify_nat_type_from_mappings(&[a1, a3]).0, "symmetric");
+        assert!(!classify_nat_type_from_mappings(&[a1, a3]).3);
     }
 }

@@ -42,18 +42,19 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, watch, Semaphore};
 
-// v0.37.0 Core Transfer & Real-Time Presence Engine:
-// 1. Tier 1: Forward LAN Push + Fast 650ms Reverse LAN Pull (30-100 MB/s, no size cap except FAT32 4GB)
-// 2. Tier 2: Deadlock-free STUN + Simultaneous UDP Hole Punching (Windows SIO_UDP_CONNRESET fixed, 4MB buffers, bidirectional ACK)
-// 3. Tier 3A: User's BYO Cloudflare R2 / Aliyun OSS / S3 4-worker parallel E2EE pipeline (unlimited size, auto-delete)
-// 4. Tier 3B: Upgraded 96KB / 12..32 sliding-window / 2ms-pacing strict-ACK E2EE MQTT/WSS fast lane (up to 50MB, zero dead temp.sh hangs!)
-// 5. Strict 1:1 Sender/Receiver dual progress bar & bidirectional Pause/Resume/Stop sync!
-const CHUNK_RAW_BYTES: usize = 96 * 1024;
-const FAST_MQTT_THRESHOLD_BYTES: u64 = 128 * 1024; // <=128KB (1-2 chunks): instant <250ms direct MQTT with strict ACK
-const MQTT_FALLBACK_MAX_BYTES: u64 = 50 * 1024 * 1024; // <=50MB built-in E2EE WSS/MQTT fast fallback when UDP punch blocked & no BYO R2/OSS
-const PIPELINE_PIECE_XL_BYTES: usize = 2 * 1024 * 1024; // 2 MB pieces for files > 200 MB (halves HTTP/MQTT overhead!)
-const PIPELINE_PIECE_LARGE_BYTES: usize = 1024 * 1024; // 1 MB pieces for 16 MB..200 MB
-const PIPELINE_PIECE_MEDIUM_BYTES: usize = 512 * 1024; // 512 KB pieces for <= 16 MB for faster first-byte streaming
+// v0.38.0 Core Transfer Engine ("毫秒探针 + 实时热切换 + 精准归因提示"):
+// 1. Tier 1: Forward LAN Push (with X-Cinee-Auth passphrase guard) + Fast 650ms Reverse LAN Pull (30-100 MB/s, no size cap except FAT32 4GB)
+// 2. Tier 2: 10-Server CN+Global STUN Pool (+ Online Dynamic Rescue) + Simultaneous Bidirectional-ACK UDP Hole Punching (0 bytes via third-party!)
+// 3. Tier 3A: User's BYO Cloudflare R2 / Aliyun OSS / AWS S3 / Backblaze B2 4-worker parallel E2EE pipeline (unlimited size, auto-delete)
+// 4. Tier 3B: 7-Platform Multi-Region Global Encrypted Relay Pool with Dual-End Millisecond Probe (Sender_OK ∩ Receiver_OK) & Live Per-Piece Hot-Failover!
+// 5. Tier 3C: Repaired Built-In E2EE MQTT/WSS Emergency Lane (orphan 0.piece buffer, strict sequential backpressure, 24KB chunks, up to 50MB)
+const CHUNK_RAW_BYTES: usize = 24 * 1024;
+const FAST_MQTT_THRESHOLD_BYTES: u64 = 96 * 1024; // <=96KB (1-4 chunks): instant <350ms direct sequential MQTT with strict ACK
+const MQTT_FALLBACK_MAX_BYTES: u64 = 50 * 1024 * 1024; // <=50MB built-in E2EE WSS/MQTT emergency lane
+const PIPELINE_PIECE_SM_BYTES: usize = 256 * 1024; // 256 KB pieces for <= 4 MB (first piece lands in ~1.5s!)
+const PIPELINE_PIECE_MEDIUM_BYTES: usize = 512 * 1024; // 512 KB pieces for 4..32 MB
+const PIPELINE_PIECE_LARGE_BYTES: usize = 1024 * 1024; // 1 MB pieces for 32..200 MB
+const PIPELINE_PIECE_XL_BYTES: usize = 2 * 1024 * 1024; // 2 MB pieces for > 200 MB
 const PIPELINE_UPLOAD_CONCURRENCY: usize = 4; // 4 steady HTTP/1.1 TCP sockets (saturates uplink cleanly!)
 const PIPELINE_DOWNLOAD_CONCURRENCY: usize = 6; // 6 parallel download sockets drain pieces faster than arrival
 const PIPELINE_IN_FLIGHT_WINDOW: usize = 12; // Sliding-window backpressure: at most 12 unconfirmed pieces ahead of receiver!
@@ -66,19 +67,51 @@ const PBKDF2_ITERATIONS: u32 = 100_000;
 const HEARTBEAT_INTERVAL_SECS: u64 = 10;
 const PEER_OFFLINE_THRESHOLD_SECS: u64 = 32;
 const WATCHDOG_INTERVAL_SECS: u64 = 8;
-const INIT_WINDOW_CHUNKS: usize = 12;
-const MIN_WINDOW_CHUNKS: usize = 2;
-const MAX_WINDOW_CHUNKS: usize = 32;
+const INIT_WINDOW_CHUNKS: usize = 4;
+const MIN_WINDOW_CHUNKS: usize = 1;
+const MAX_WINDOW_CHUNKS: usize = 10;
 const MAGIC_JSON_FRAME: u8 = 0xCC;
 const MAGIC_BIN_CHUNK: u8 = 0xCB;
 const MAGIC_RELAY_BLOB: u8 = 0xCE;
-const CURRENT_STREAM_PROTO_VER: u8 = 3;
+const CURRENT_STREAM_PROTO_VER: u8 = 4;
 
-// 3 live verified E2EE temporary blob hosts (permanently dead 0x0.st removed!):
-// 0: temp.sh (POST upload + POST download -> fastest in China, unlocked when receiver proto_ver >= 2!)
-// 1: tmpfiles.org (GET download -> fastest outside China; resets in 0.29s in China -> auto-penalized 180s)
-// 2: litterbox.catbox.moe (GET download -> universal fallback & backward-compatible with pre-v0.28 receivers)
-const RELAY_HOST_COUNT: usize = 3;
+// 7 live-verified multi-region global encrypted temporary blob relay platforms (ALL use standard GET download!):
+// 0: envs.sh                (Global / EU — POST multipart + expires=1, verified 512KB byte-exact!)
+// 1: tmpfile.link           (CN-Friendly + Global CDN — POST multipart -> JSON downloadLink, verified 512KB!)
+// 2: paste.c-net.org        (Global / US — PUT raw binary, verified 512KB!)
+// 3: transfer.whalebone.io  (EU Enterprise CDN — PUT Max-Downloads:1 auto-burn, verified 512KB!)
+// 4: ntfy.sh                (Global / US Cloudflare — PUT binary attachment -> JSON url, verified 512KB!)
+// 5: tmpfiles.org           (Overseas / VPN Fast CDN — POST multipart -> /dl/..., fast outside China!)
+// 6: litterbox.catbox.moe   (Overseas / Global — POST multipart 1h auto-delete)
+const RELAY_HOST_COUNT: usize = 7;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayProbeScore {
+    pub host_idx: usize,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayHostProbeDetail {
+    pub host_idx: usize,
+    pub name: String,
+    pub region: String, // "cn_global" | "eu" | "us" | "global"
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkDiagnosticReport {
+    pub stun: udp_p2p::StunDiagnosticReport,
+    pub relays: Vec<RelayHostProbeDetail>,
+    pub mqtt_connected: bool,
+    pub mqtt_endpoint: String,
+    pub lan_only_mode: bool,
+    pub byo_provider: Option<String>,
+    pub summary_zh: String,
+    pub summary_en: String,
+}
 
 fn cloud_default_true() -> bool {
     true
@@ -100,18 +133,29 @@ struct RelayHostStats {
 impl RelayHostStats {
     fn new() -> Self {
         Self {
-            // Prioritize temp.sh (#0) & tmpfiles (#1) over throttled litterbox (#2)
             ewma_ms: [
-                AtomicU64::new(700),
-                AtomicU64::new(850),
-                AtomicU64::new(1600),
+                AtomicU64::new(650),  // 0: envs.sh
+                AtomicU64::new(750),  // 1: tmpfile.link
+                AtomicU64::new(850),  // 2: paste.c-net.org
+                AtomicU64::new(900),  // 3: transfer.whalebone.io
+                AtomicU64::new(1100), // 4: ntfy.sh
+                AtomicU64::new(1200), // 5: tmpfiles.org
+                AtomicU64::new(1500), // 6: litterbox.catbox.moe
             ],
             penalty_until_secs: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
                 AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
             ],
             fail_streak: [
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
                 AtomicU32::new(0),
                 AtomicU32::new(0),
                 AtomicU32::new(0),
@@ -123,9 +167,9 @@ impl RelayHostStats {
         if host_idx >= RELAY_HOST_COUNT {
             return;
         }
-        let clamped = elapsed_ms.clamp(50, 30_000);
+        let clamped = elapsed_ms.clamp(40, 30_000);
         let prev = self.ewma_ms[host_idx].load(Ordering::Relaxed);
-        let next = (prev * 3 + clamped) / 4;
+        let next = (prev * 2 + clamped * 2) / 4;
         self.ewma_ms[host_idx].store(next, Ordering::Relaxed);
         self.fail_streak[host_idx].store(0, Ordering::Relaxed);
         self.penalty_until_secs[host_idx].store(0, Ordering::Relaxed);
@@ -136,56 +180,73 @@ impl RelayHostStats {
             return;
         }
         let streak = self.fail_streak[host_idx].fetch_add(1, Ordering::Relaxed) + 1;
-        // Progressive cooldown (20s -> 50s -> 120s; 45s on 429) so fast hosts recover rapidly from a single transient blip
-        // instead of stranding large files on slow fallback hosts for 5 minutes!
         let penalty_secs = if rate_limited {
             (45u64 * (streak.min(3) as u64)).min(150)
         } else {
             match streak {
-                1 => 20,
-                2 => 50,
-                _ => 120,
+                1 => 25,
+                2 => 60,
+                _ => 150,
             }
         };
         self.penalty_until_secs[host_idx].store(epoch_secs_now() + penalty_secs, Ordering::Relaxed);
         let prev = self.ewma_ms[host_idx].load(Ordering::Relaxed);
-        self.ewma_ms[host_idx].store((prev + 900).min(12_000), Ordering::Relaxed);
+        self.ewma_ms[host_idx].store((prev + 1200).min(15_000), Ordering::Relaxed);
     }
 
     fn ranked_hosts(
         &self,
         worker_idx: usize,
         avoid_host: Option<usize>,
-        allow_post_download_hosts: bool,
+        preferred_order: Option<&[usize]>,
     ) -> Vec<usize> {
         let now = epoch_secs_now();
-        let mut healthy: Vec<(usize, u64)> = Vec::with_capacity(RELAY_HOST_COUNT);
+        let candidates: Vec<usize> = match preferred_order {
+            Some(list) if !list.is_empty() => {
+                let mut v: Vec<usize> = list
+                    .iter()
+                    .copied()
+                    .filter(|&i| i < RELAY_HOST_COUNT)
+                    .collect();
+                // Append any remaining non-listed hosts at the tail as last-resort rescue
+                for idx in 0..RELAY_HOST_COUNT {
+                    if !v.contains(&idx) {
+                        v.push(idx);
+                    }
+                }
+                v
+            }
+            _ => (0..RELAY_HOST_COUNT).collect(),
+        };
+
+        let mut healthy: Vec<(usize, u64, usize)> = Vec::with_capacity(RELAY_HOST_COUNT);
         let mut penalized: Vec<(usize, u64)> = Vec::with_capacity(RELAY_HOST_COUNT);
 
-        for idx in 0..RELAY_HOST_COUNT {
-            // Host 0 (temp.sh) requires POST download -> only use when receiver supports proto_ver >= 2!
-            if idx == 0 && !allow_post_download_hosts {
-                continue;
-            }
+        for (rank_pos, idx) in candidates.into_iter().enumerate() {
             let pen_until = self.penalty_until_secs[idx].load(Ordering::Relaxed);
             let lat = self.ewma_ms[idx].load(Ordering::Relaxed);
             if Some(idx) == avoid_host {
-                penalized.push((idx, pen_until.max(now + 10)));
+                penalized.push((idx, pen_until.max(now + 15)));
             } else if now >= pen_until {
-                healthy.push((idx, lat));
+                healthy.push((idx, lat, rank_pos));
             } else {
                 penalized.push((idx, pen_until));
             }
         }
 
-        healthy.sort_by_key(|&(_, lat)| lat);
+        if preferred_order.is_some() {
+            // Respect dual-end intersection ordering first, tie-breaking by live EWMA latency!
+            healthy.sort_by_key(|&(_, lat, pos)| (pos, lat));
+        } else {
+            healthy.sort_by_key(|&(_, lat, _)| lat);
+        }
         penalized.sort_by_key(|&(_, until)| until);
 
         if healthy.len() >= 2 {
             let fastest = healthy[0].1.max(100);
             let fast_tier_len = healthy
                 .iter()
-                .take_while(|&&(_, lat)| lat <= fastest * 20 / 10)
+                .take_while(|&&(_, lat, pos)| pos < 3 && lat <= fastest * 22 / 10)
                 .count()
                 .max(1);
             if fast_tier_len >= 2 {
@@ -194,7 +255,7 @@ impl RelayHostStats {
             }
         }
 
-        let mut order: Vec<usize> = healthy.into_iter().map(|(i, _)| i).collect();
+        let mut order: Vec<usize> = healthy.into_iter().map(|(i, _, _)| i).collect();
         order.extend(penalized.into_iter().map(|(i, _)| i));
         order
     }
@@ -205,17 +266,189 @@ fn relay_host_stats() -> &'static RelayHostStats {
     STATS.get_or_init(RelayHostStats::new)
 }
 
-fn host_name(idx: usize) -> &'static str {
+fn relay_probe_cache() -> &'static RwLock<(Option<Instant>, Vec<RelayHostProbeDetail>)> {
+    static CACHE: std::sync::OnceLock<RwLock<(Option<Instant>, Vec<RelayHostProbeDetail>)>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new((None, Vec::new())))
+}
+
+pub(crate) fn host_name(idx: usize) -> &'static str {
     match idx {
-        0 => "temp.sh",
-        1 => "tmpfiles",
-        _ => "litterbox",
+        0 => "envs.sh",
+        1 => "tmpfile.link",
+        2 => "paste.c-net.org",
+        3 => "transfer.whalebone.io",
+        4 => "ntfy.sh",
+        5 => "tmpfiles.org",
+        _ => "litterbox.catbox.moe",
     }
 }
 
-/// Dynamic piece sizing: 512 KB for <= 16 MB, 1 MB for 16..200 MB, 2 MB for > 200 MB.
+fn host_region_tag(idx: usize) -> &'static str {
+    match idx {
+        0 => "eu",
+        1 => "cn_global",
+        2 => "us",
+        3 => "eu",
+        4 => "us",
+        5 => "global",
+        _ => "global",
+    }
+}
+
+fn host_probe_url(idx: usize) -> &'static str {
+    match idx {
+        0 => "https://envs.sh/",
+        1 => "https://tmpfile.link/",
+        2 => "https://paste.c-net.org/",
+        3 => "https://transfer.whalebone.io/",
+        4 => "https://ntfy.sh/v1/health",
+        5 => "https://tmpfiles.org/",
+        _ => "https://litterbox.catbox.moe/",
+    }
+}
+
+/// Millisecond concurrent probe of all 7 multi-region encrypted relay platforms (cached 60s!).
+/// Completes in ~250-1400ms total because all 7 hosts are tested simultaneously!
+pub async fn probe_global_relay_pool(force_refresh: bool) -> Vec<RelayHostProbeDetail> {
+    if !force_refresh {
+        let guard = relay_probe_cache().read();
+        if let Some(ts) = guard.0 {
+            if ts.elapsed() < Duration::from_secs(60) && !guard.1.is_empty() {
+                return guard.1.clone();
+            }
+        }
+    }
+
+    let Ok(client) = reqwest::Client::builder()
+        .tcp_nodelay(true)
+        .timeout(Duration::from_millis(1600))
+        .connect_timeout(Duration::from_millis(1100))
+        .user_agent(concat!("CineeCatch/", env!("CARGO_PKG_VERSION")))
+        .build()
+    else {
+        return Vec::new();
+    };
+
+    let mut handles = Vec::with_capacity(RELAY_HOST_COUNT);
+    for idx in 0..RELAY_HOST_COUNT {
+        let c = client.clone();
+        handles.push(tauri::async_runtime::spawn(async move {
+            let started = Instant::now();
+            let url = host_probe_url(idx);
+            let res = if idx == 4 {
+                c.get(url).send().await
+            } else {
+                c.head(url).send().await
+            };
+            let ms = started.elapsed().as_millis() as u64;
+            match res {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    // Some hosts return 405 to HEAD -> treat < 500 && != 403 && != 429 as reachable TLS endpoint!
+                    let ok = code < 500 && code != 403 && code != 429;
+                    if ok {
+                        relay_host_stats().record_success(idx, ms.max(30));
+                        RelayHostProbeDetail {
+                            host_idx: idx,
+                            name: host_name(idx).to_string(),
+                            region: host_region_tag(idx).to_string(),
+                            ok: true,
+                            latency_ms: Some(ms.max(1)),
+                            error: None,
+                        }
+                    } else {
+                        relay_host_stats().record_failure(idx, code == 429);
+                        RelayHostProbeDetail {
+                            host_idx: idx,
+                            name: host_name(idx).to_string(),
+                            region: host_region_tag(idx).to_string(),
+                            ok: false,
+                            latency_ms: Some(ms.max(1)),
+                            error: Some(format!("HTTP {}", code)),
+                        }
+                    }
+                }
+                Err(e) => {
+                    relay_host_stats().record_failure(idx, false);
+                    let short_err = if e.is_timeout() {
+                        "连接超时".to_string()
+                    } else if e.is_connect() {
+                        "网络阻断/重置".to_string()
+                    } else {
+                        e.to_string().chars().take(48).collect()
+                    };
+                    RelayHostProbeDetail {
+                        host_idx: idx,
+                        name: host_name(idx).to_string(),
+                        region: host_region_tag(idx).to_string(),
+                        ok: false,
+                        latency_ms: None,
+                        error: Some(short_err),
+                    }
+                }
+            }
+        }));
+    }
+
+    let mut out = Vec::with_capacity(RELAY_HOST_COUNT);
+    for h in handles {
+        if let Ok(item) = h.await {
+            out.push(item);
+        }
+    }
+    out.sort_by_key(|r| r.host_idx);
+    *relay_probe_cache().write() = (Some(Instant::now()), out.clone());
+    out
+}
+
+pub fn probe_details_to_scores(details: &[RelayHostProbeDetail]) -> Vec<RelayProbeScore> {
+    let mut v: Vec<RelayProbeScore> = details
+        .iter()
+        .filter(|d| d.ok)
+        .map(|d| RelayProbeScore {
+            host_idx: d.host_idx,
+            latency_ms: d.latency_ms.unwrap_or(500),
+        })
+        .collect();
+    v.sort_by_key(|s| s.latency_ms);
+    v
+}
+
+/// Dual-End Millisecond Probe Intersection: `Sender_OK ∩ Receiver_OK` ranked by `sender_ms + receiver_ms`!
+/// Ensures asymmetric VPN / China vs Overseas pairs ONLY pick platforms reachable by BOTH ends!
+pub fn intersect_relay_probes(
+    sender_ok: &[RelayProbeScore],
+    receiver_ok: &[RelayProbeScore],
+    receiver_proto_ver: u8,
+) -> Vec<(usize, u64)> {
+    if receiver_proto_ver < 4 {
+        // Backward compatibility for pre-v0.38 receivers that do not report probe scores
+        let mut fallback: Vec<(usize, u64)> = sender_ok
+            .iter()
+            .map(|s| (s.host_idx, s.latency_ms))
+            .collect();
+        fallback.sort_by_key(|&(_, ms)| ms);
+        return fallback;
+    }
+    let rx_map: HashMap<usize, u64> = receiver_ok
+        .iter()
+        .map(|r| (r.host_idx, r.latency_ms))
+        .collect();
+    let mut common: Vec<(usize, u64)> = sender_ok
+        .iter()
+        .filter_map(|s| rx_map.get(&s.host_idx).map(|&rms| (s.host_idx, s.latency_ms + rms)))
+        .collect();
+    common.sort_by_key(|&(_, total_ms)| total_ms);
+    common
+}
+
+/// Dynamic piece sizing (v0.38.0): 256 KB for <= 4 MB (instant progress bar response!),
+/// 512 KB for 4..32 MB, 1 MB for 32..200 MB, 2 MB for > 200 MB.
 pub(crate) fn compute_pipeline_piece_size(total_bytes: u64) -> usize {
-    if total_bytes <= 16 * 1024 * 1024 {
+    if total_bytes <= 4 * 1024 * 1024 {
+        PIPELINE_PIECE_SM_BYTES
+    } else if total_bytes <= 32 * 1024 * 1024 {
         PIPELINE_PIECE_MEDIUM_BYTES
     } else if total_bytes <= 200 * 1024 * 1024 {
         PIPELINE_PIECE_LARGE_BYTES
@@ -239,6 +472,12 @@ pub(crate) fn alternate_same_cluster_endpoint(endpoint: &str) -> Option<String> 
             Some("mqtts://broker-cn.emqx.io:8883".to_string())
         } else {
             Some("wss://broker-cn.emqx.io:8084/mqtt".to_string())
+        }
+    } else if ep.contains("test.mosquitto.org") {
+        if ep.starts_with("wss://") {
+            Some("mqtts://test.mosquitto.org:8883".to_string())
+        } else {
+            Some("wss://test.mosquitto.org:8081".to_string())
         }
     } else if ep.contains("broker.hivemq.com") {
         if ep.starts_with("wss://") {
@@ -564,6 +803,9 @@ enum RoomEnvelope {
         /// v0.36.0: Sender's STUN + local LAN UDP hole-punching candidates (`ip:port`)
         #[serde(default)]
         sender_udp_candidates: Vec<String>,
+        /// v0.38.0: Sender's millisecond-probed reachable global relay platforms
+        #[serde(default)]
+        sender_relays: Vec<RelayProbeScore>,
     },
     /// Per-piece encrypted download offer (fired immediately as each piece finishes uploading)
     #[serde(rename = "relay_piece_offer")]
@@ -604,6 +846,9 @@ enum RoomEnvelope {
         udp_p2p_active: bool,
         #[serde(default)]
         udp_p2p_failed: bool,
+        /// v0.38.0: Receiver's millisecond-probed reachable global relay platforms
+        #[serde(default)]
+        receiver_relays: Vec<RelayProbeScore>,
         #[serde(default)]
         final_sha256: Option<String>,
         done: bool,
@@ -627,6 +872,7 @@ struct StreamProgressSignal {
     receiver_udp_candidates: Vec<String>,
     udp_p2p_active: bool,
     udp_p2p_failed: bool,
+    receiver_relays: Vec<RelayProbeScore>,
     final_sha256: Option<String>,
     done: bool,
     error: Option<String>,
@@ -766,6 +1012,14 @@ impl IncomingPipelineStream {
             0.0
         };
 
+        let active_ch = if self.lan_pull_active.load(Ordering::Relaxed) {
+            Some("局域网直连".to_string())
+        } else if self.udp_p2p_active.load(Ordering::Relaxed) {
+            Some("UDP 打洞直连".to_string())
+        } else {
+            Some("全球加密中转".to_string())
+        };
+
         if !self.is_auto_sync {
             let _ = state.app_handle.emit(
                 "p2p://progress",
@@ -781,6 +1035,8 @@ impl IncomingPipelineStream {
                     batch_id: self.batch_id.clone(),
                     batch_index: self.batch_index,
                     batch_total: self.batch_total,
+                    channel_label: active_ch,
+                    status_detail: None,
                 },
             );
         }
@@ -800,6 +1056,7 @@ impl IncomingPipelineStream {
             receiver_udp_candidates: Vec::new(),
             udp_p2p_active: self.udp_p2p_active.load(Ordering::Relaxed),
             udp_p2p_failed: false,
+            receiver_relays: Vec::new(),
             final_sha256: None,
             done: false,
             error: None,
@@ -939,18 +1196,19 @@ async fn wait_until_stopped(ctrl_rx: &mut watch::Receiver<TransferControl>) {
     }
 }
 
-/// Upload one encrypted 512KB / 1MB pipeline piece using adaptive fastest-host ranking.
-/// Returns `Ok((download_url, host_idx))`.
+/// Upload one encrypted 256KB..2MB pipeline piece across our 7-platform multi-region global relay pool.
+/// Respects dual-end millisecond probe intersection (`preferred_hosts`), skips penalized/failed hosts immediately,
+/// and returns `Ok((download_url, host_idx))`!
 async fn upload_pipeline_piece_https(
     enc_piece: &[u8],
     worker_idx: usize,
     avoid_host: Option<usize>,
-    allow_post_download_hosts: bool,
+    preferred_hosts: Option<&[usize]>,
     mut ctrl_rx: watch::Receiver<TransferControl>,
 ) -> Result<(String, usize), String> {
     let client = shared_pipeline_http_client();
     let stats = relay_host_stats();
-    let order = stats.ranked_hosts(worker_idx, avoid_host, allow_post_download_hosts);
+    let order = stats.ranked_hosts(worker_idx, avoid_host, preferred_hosts);
     let mut errors = Vec::new();
 
     for host_idx in order {
@@ -959,24 +1217,73 @@ async fn upload_pipeline_piece_https(
         }
 
         let started = Instant::now();
-        let part = reqwest::multipart::Part::bytes(enc_piece.to_vec())
-            .file_name("piece.ccenc")
-            .mime_str("application/octet-stream")
-            .map_err(|e| e.to_string())?;
-
         let req_fut = match host_idx {
+            // 0: envs.sh (Global / EU — POST multipart file + expires=1 -> direct GET URL)
             0 => {
-                let form = reqwest::multipart::Form::new().part("file", part);
-                client.post("https://temp.sh/upload").multipart(form).send()
+                let part = reqwest::multipart::Part::bytes(enc_piece.to_vec())
+                    .file_name("p.bin")
+                    .mime_str("application/octet-stream")
+                    .map_err(|e| e.to_string())?;
+                let form = reqwest::multipart::Form::new()
+                    .text("expires", "1")
+                    .part("file", part);
+                client.post("https://envs.sh").multipart(form).send()
             }
+            // 1: tmpfile.link (China-Friendly + Global CDN — POST multipart file -> JSON downloadLink -> direct GET)
             1 => {
+                let part = reqwest::multipart::Part::bytes(enc_piece.to_vec())
+                    .file_name("p.bin")
+                    .mime_str("application/octet-stream")
+                    .map_err(|e| e.to_string())?;
+                let form = reqwest::multipart::Form::new().part("file", part);
+                client
+                    .post("https://tmpfile.link/api/upload")
+                    .multipart(form)
+                    .send()
+            }
+            // 2: paste.c-net.org (Global / US — raw PUT body -> direct GET URL)
+            2 => client
+                .put("https://paste.c-net.org/")
+                .header("content-type", "application/octet-stream")
+                .body(enc_piece.to_vec())
+                .send(),
+            // 3: transfer.whalebone.io (EU Enterprise CDN — PUT auto-burn 1 download -> direct GET URL)
+            3 => client
+                .put("https://transfer.whalebone.io/p.bin")
+                .header("Max-Downloads", "1")
+                .header("Max-Days", "1")
+                .header("content-type", "application/octet-stream")
+                .body(enc_piece.to_vec())
+                .send(),
+            // 4: ntfy.sh (Global / US Cloudflare — PUT binary attachment -> JSON attachment.url -> direct GET)
+            4 => {
+                let topic = format!("ccr_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+                let url = format!("https://ntfy.sh/{}", topic);
+                client
+                    .put(url)
+                    .header("Filename", "p.bin")
+                    .header("content-type", "application/octet-stream")
+                    .body(enc_piece.to_vec())
+                    .send()
+            }
+            // 5: tmpfiles.org (Global / Overseas — POST multipart -> /dl/... direct GET)
+            5 => {
+                let part = reqwest::multipart::Part::bytes(enc_piece.to_vec())
+                    .file_name("p.bin")
+                    .mime_str("application/octet-stream")
+                    .map_err(|e| e.to_string())?;
                 let form = reqwest::multipart::Form::new().part("file", part);
                 client
                     .post("https://tmpfiles.org/api/v1/upload")
                     .multipart(form)
                     .send()
             }
+            // 6: litterbox.catbox.moe (Global / Overseas — POST multipart 1h auto-delete -> direct GET)
             _ => {
+                let part = reqwest::multipart::Part::bytes(enc_piece.to_vec())
+                    .file_name("p.bin")
+                    .mime_str("application/octet-stream")
+                    .map_err(|e| e.to_string())?;
                 let form = reqwest::multipart::Form::new()
                     .text("reqtype", "fileupload")
                     .text("time", "1h")
@@ -998,7 +1305,7 @@ async fn upload_pipeline_piece_https(
         match send_res {
             Ok(resp) if resp.status().is_success() => {
                 let parsed_url: Option<String> = match host_idx {
-                    0 => resp.text().await.ok().and_then(|txt| {
+                    0 | 2 | 3 | 6 => resp.text().await.ok().and_then(|txt| {
                         let t = txt.trim();
                         if t.starts_with("https://") || t.starts_with("http://") {
                             Some(t.replace("http://", "https://"))
@@ -1006,7 +1313,20 @@ async fn upload_pipeline_piece_https(
                             None
                         }
                     }),
-                    1 => resp
+                    1 => resp.json::<serde_json::Value>().await.ok().and_then(|v| {
+                        v.get("downloadLink")
+                            .and_then(|u| u.as_str())
+                            .filter(|s| s.starts_with("http"))
+                            .map(|s| s.to_string())
+                    }),
+                    4 => resp.json::<serde_json::Value>().await.ok().and_then(|v| {
+                        v.get("attachment")
+                            .and_then(|a| a.get("url"))
+                            .and_then(|u| u.as_str())
+                            .filter(|s| s.starts_with("http"))
+                            .map(|s| s.to_string())
+                    }),
+                    5 => resp
                         .json::<serde_json::Value>()
                         .await
                         .ok()
@@ -1025,14 +1345,7 @@ async fn upload_pipeline_piece_https(
                                     .replace("https://tmpfiles.org/", "https://tmpfiles.org/dl/")
                             }
                         }),
-                    _ => resp.text().await.ok().and_then(|txt| {
-                        let t = txt.trim();
-                        if t.starts_with("https://") {
-                            Some(t.to_string())
-                        } else {
-                            None
-                        }
-                    }),
+                    _ => None,
                 };
 
                 if let Some(dl_url) = parsed_url {
@@ -1510,6 +1823,8 @@ async fn finalize_incoming_stream_file(
                     batch_id: stream_arc.batch_id.clone(),
                     batch_index: stream_arc.batch_index,
                     batch_total: stream_arc.batch_total,
+                    channel_label: None,
+                    status_detail: Some(err_msg.clone()),
                 },
             );
             let _ = dl_state.app_handle.emit(
@@ -1547,6 +1862,7 @@ async fn finalize_incoming_stream_file(
             receiver_udp_candidates: Vec::new(),
             udp_p2p_active: false,
             udp_p2p_failed: false,
+            receiver_relays: Vec::new(),
             final_sha256: None,
             done: false,
             error: Some(err_msg),
@@ -1728,6 +2044,13 @@ async fn finalize_incoming_stream_file(
 
     let elapsed = stream_arc.started_at.elapsed().as_secs_f64().max(0.05);
     let final_spd = (total_written as f64 / elapsed) as u64;
+    let final_ch = if stream_arc.lan_pull_active.load(Ordering::Relaxed) {
+        Some("局域网直连".to_string())
+    } else if stream_arc.udp_p2p_active.load(Ordering::Relaxed) {
+        Some("UDP 打洞直连".to_string())
+    } else {
+        Some("全球加密中转".to_string())
+    };
     if !stream_arc.is_auto_sync {
         let _ = dl_state.app_handle.emit(
             "p2p://progress",
@@ -1743,6 +2066,8 @@ async fn finalize_incoming_stream_file(
                 batch_id: stream_arc.batch_id.clone(),
                 batch_index: stream_arc.batch_index,
                 batch_total: stream_arc.batch_total,
+                channel_label: final_ch,
+                status_detail: None,
             },
         );
     }
@@ -1781,6 +2106,7 @@ async fn finalize_incoming_stream_file(
         receiver_udp_candidates: Vec::new(),
         udp_p2p_active: stream_arc.udp_p2p_active.load(Ordering::Relaxed),
         udp_p2p_failed: false,
+        receiver_relays: Vec::new(),
         final_sha256: Some(actual_sha.to_string()),
         done: true,
         error: None,
@@ -1967,6 +2293,8 @@ impl CloudRoomState {
                     batch_id: batch_id.clone().or_else(|| stream_arc.batch_id.clone()),
                     batch_index: stream_arc.batch_index,
                     batch_total: stream_arc.batch_total,
+                    channel_label: None,
+                    status_detail: None,
                 },
             );
         }
@@ -2033,6 +2361,8 @@ impl CloudRoomState {
                     batch_id: effective_batch_id.clone(),
                     batch_index: stream_arc.batch_index,
                     batch_total: stream_arc.batch_total,
+                    channel_label: None,
+                    status_detail: None,
                 },
             );
         }
@@ -2062,6 +2392,7 @@ impl CloudRoomState {
                     receiver_udp_candidates: Vec::new(),
                     udp_p2p_active: false,
                     udp_p2p_failed: false,
+                    receiver_relays: Vec::new(),
                     final_sha256: None,
                     done: false,
                     error: Some("对方已停止传输".to_string()),
@@ -2271,6 +2602,8 @@ impl CloudRoomState {
         let mut legacy_stop = stop_rx.clone();
         tauri::async_runtime::spawn(async move {
             let mut assemblies: HashMap<String, IncomingAssembly> = HashMap::new();
+            // v0.38.0 Bug #2 fix: buffer early out-of-order BinChunks (like 0.piece arriving ahead of ChunkStart!)
+            let mut orphan_chunks: HashMap<String, Vec<(u32, Vec<u8>, Instant)>> = HashMap::new();
             loop {
                 tokio::select! {
                     _ = legacy_stop.changed() => break,
@@ -2278,17 +2611,46 @@ impl CloudRoomState {
                         let Some(task) = maybe_task else { break };
                         match task {
                             LegacyMqttTask::BinChunk { plain, client, topic, cipher_key } => {
-                                handle_binary_chunk(&legacy_state, &client, &topic, &cipher_key, &plain, &mut assemblies).await;
+                                handle_binary_chunk(
+                                    &legacy_state,
+                                    &client,
+                                    &topic,
+                                    &cipher_key,
+                                    &plain,
+                                    &mut assemblies,
+                                    &mut orphan_chunks,
+                                )
+                                .await;
                             }
                             LegacyMqttTask::Envelope { env, client, topic, cipher_key } => {
-                                handle_legacy_chunk_envelope(&legacy_state, &client, &topic, &cipher_key, env, &mut assemblies).await;
+                                handle_legacy_chunk_envelope(
+                                    &legacy_state,
+                                    &client,
+                                    &topic,
+                                    &cipher_key,
+                                    env,
+                                    &mut assemblies,
+                                    &mut orphan_chunks,
+                                )
+                                .await;
                             }
                         }
                         assemblies.retain(|_, a| a.started_at.elapsed() < Duration::from_secs(600));
+                        orphan_chunks.retain(|_, v| {
+                            v.retain(|(_, _, ts)| ts.elapsed() < Duration::from_secs(20));
+                            !v.is_empty()
+                        });
                     }
                 }
             }
         });
+
+        // Pre-warm the 7-platform global relay millisecond probe cache once asynchronously (0ms transfer startup!)
+        if !self.settings_state.get().lan_only_mode {
+            tauri::async_runtime::spawn(async move {
+                let _ = probe_global_relay_pool(false).await;
+            });
+        }
 
         // 1. Live 6s Presence Heartbeat Task
         let hb_state = self.clone();
@@ -2853,8 +3215,25 @@ impl CloudRoomState {
         let started = Instant::now();
         let high_water_pct_x100 = AtomicU32::new(0);
         let high_water_bytes = AtomicU64::new(0);
+        let current_channel: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+        let current_detail: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
 
-        let emit_prog = |transferred: u64, pct: f32, speed: u64, status: &str| {
+        let emit_prog_ex = |transferred: u64,
+                            pct: f32,
+                            speed: u64,
+                            status: &str,
+                            ch_opt: Option<&str>,
+                            detail_opt: Option<&str>| {
+            if let Some(ch) = ch_opt {
+                *current_channel.write() = Some(ch.to_string());
+            }
+            if let Some(det) = detail_opt {
+                *current_detail.write() = if det.is_empty() {
+                    None
+                } else {
+                    Some(det.to_string())
+                };
+            }
             if !is_auto_sync {
                 let (mono_bytes, mono_pct) = if status == "cancelled" || status == "error" {
                     (transferred, pct)
@@ -2868,6 +3247,12 @@ impl CloudRoomState {
                     let nx = cand_x100.max(prev_x100);
                     high_water_pct_x100.store(nx, Ordering::Relaxed);
                     (nb, nx as f32 / 100.0)
+                };
+                let ch_val = current_channel.read().clone();
+                let det_val = if status == "completed" || status == "cancelled" {
+                    None
+                } else {
+                    current_detail.read().clone()
                 };
                 let _ = self.app_handle.emit(
                     "p2p://progress",
@@ -2883,13 +3268,26 @@ impl CloudRoomState {
                         batch_id: batch_id.clone(),
                         batch_index,
                         batch_total,
+                        channel_label: ch_val,
+                        status_detail: det_val,
                     },
                 );
             }
         };
 
-        // Start strictly at 0.0% — receiver drives BOTH progress bars 1:1 from 0% -> 100%!
-        emit_prog(0, 0.0, 0, "transferring");
+        let emit_prog = |transferred: u64, pct: f32, speed: u64, status: &str| {
+            emit_prog_ex(transferred, pct, speed, status, None, None);
+        };
+
+        // Start strictly at 0.0% with live narration so user NEVER thinks it is frozen!
+        emit_prog_ex(
+            0,
+            0.0,
+            0,
+            "transferring",
+            Some("通道协商"),
+            Some("正在探测同网段高速通道与跨网直连路由…"),
+        );
 
         // =========================================================================
         // TIER 1B + TIER 2: REVERSE LAN PULL (30-100 MB/s) + 4-CONCURRENT PIPELINE
@@ -2914,23 +3312,24 @@ impl CloudRoomState {
             let stx_for_lan = stx;
             tauri::async_runtime::spawn(async move {
                 while let Some(n) = lan_done_rx.recv().await {
-                    let _ = stx_for_lan.send(StreamProgressSignal {
-                        responder_id: n.responder_id,
-                        confirmed_bytes: n.confirmed_bytes,
-                        speed_bps: 0,
-                        have_pieces: Vec::new(),
-                        failed_piece: None,
-                        proto_ver: CURRENT_STREAM_PROTO_VER,
-                        lan_pull_active: true,
-                        lan_pull_failed: false,
-                        receiver_udp_candidates: Vec::new(),
-                        udp_p2p_active: false,
-                        udp_p2p_failed: false,
-                        final_sha256: n.final_sha256,
-                        done: n.done,
-                        error: n.error,
-                        notice: n.notice,
-                    });
+                        let _ = stx_for_lan.send(StreamProgressSignal {
+                            responder_id: n.responder_id,
+                            confirmed_bytes: n.confirmed_bytes,
+                            speed_bps: 0,
+                            have_pieces: Vec::new(),
+                            failed_piece: None,
+                            proto_ver: CURRENT_STREAM_PROTO_VER,
+                            lan_pull_active: true,
+                            lan_pull_failed: false,
+                            receiver_udp_candidates: Vec::new(),
+                            udp_p2p_active: false,
+                            udp_p2p_failed: false,
+                            receiver_relays: Vec::new(),
+                            final_sha256: n.final_sha256,
+                            done: n.done,
+                            error: n.error,
+                            notice: n.notice,
+                        });
                 }
             });
 
@@ -2944,7 +3343,7 @@ impl CloudRoomState {
                 Some(lan_done_tx),
             );
 
-            // v0.36.0 Tier 2: Discover STUN + local LAN UDP hole-punching candidates in parallel (<= 480ms)
+            // v0.38.0: Run 10-server CN+Global STUN discovery IN PARALLEL WITH 7-platform global relay millisecond probe!
             let cfg_snap = self.settings_state.get();
             let lan_only_flag = cfg_snap.lan_only_mode;
             let custom_relay_cfg = if lan_only_flag {
@@ -2952,26 +3351,38 @@ impl CloudRoomState {
             } else {
                 CustomRelayConfig::from_settings(&cfg_snap)
             };
-            let (sender_udp_sock, sender_udp_candidates) =
-                match udp_p2p::bind_and_discover_udp_candidates().await {
-                    Some((sock, cands)) => (
-                        Some(sock),
-                        filter_udp_candidates_for_privacy(cands, lan_only_flag),
-                    ),
-                    None => (None, Vec::new()),
-                };
+            let need_public_relay_probe = !lan_only_flag && custom_relay_cfg.is_none();
+            let (udp_res, sender_relay_details) = tokio::join!(
+                udp_p2p::bind_and_discover_udp_candidates_opts(!lan_only_flag),
+                async {
+                    if need_public_relay_probe {
+                        probe_global_relay_pool(false).await
+                    } else {
+                        Vec::new()
+                    }
+                }
+            );
+            let (sender_udp_sock, sender_udp_candidates) = match udp_res {
+                Some((sock, cands)) => (
+                    Some(sock),
+                    filter_udp_candidates_for_privacy(cands, lan_only_flag),
+                ),
+                None => (None, Vec::new()),
+            };
+            let sender_relays = probe_details_to_scores(&sender_relay_details);
 
             let sender_pub_ip = udp_p2p::first_public_ip(&sender_udp_candidates);
             log_info(
                 "transfer",
                 format!(
-                    "Starting v0.37 stream '{}' ({} bytes, {} pieces x {} KB, udp_cands={}, pub_ip={:?}, byo={}, id={})",
+                    "Starting v0.38 stream '{}' ({} bytes, {} pieces x {} KB, udp_cands={}, pub_ip={:?}, sender_relays={}, byo={}, id={})",
                     file_name,
                     total_bytes,
                     total_pieces,
                     piece_size / 1024,
                     sender_udp_candidates.len(),
                     sender_pub_ip,
+                    sender_relays.len(),
                     custom_relay_cfg
                         .as_ref()
                         .map(|c| c.provider_display_name())
@@ -3002,6 +3413,7 @@ impl CloudRoomState {
                 pull_token: Some(pull_token),
                 file_key_b64: Some(BASE64.encode(file_key)),
                 sender_udp_candidates,
+                sender_relays: sender_relays.clone(),
             };
             let start_stream_pkt = encrypt_envelope(&cipher_key, &stream_start)?;
 
@@ -3013,6 +3425,7 @@ impl CloudRoomState {
             let mut receiver_proto_ver: u8 = 0;
             let mut receiver_using_lan_pull = false;
             let mut receiver_udp_candidates: Vec<String> = Vec::new();
+            let mut receiver_relays: Vec<RelayProbeScore> = Vec::new();
             let mut receiver_used_udp_p2p = false;
             let mut confirmed_pieces: HashSet<u32> = HashSet::new();
             let mut pipeline_done = false;
@@ -3026,6 +3439,16 @@ impl CloudRoomState {
                     self.active_controls.write().remove(&transfer_id);
                     emit_prog(0, 0.0, 0, "cancelled");
                     return Err("传输已停止".to_string());
+                }
+                if hs_try == 1 {
+                    emit_prog_ex(
+                        0,
+                        0.0,
+                        0,
+                        "transferring",
+                        Some("通道协商"),
+                        Some("正在等待对方设备应答（若对方处于后台/锁屏，可能需要 1~3 秒唤醒）…"),
+                    );
                 }
                 match tokio::time::timeout(Duration::from_millis(1200), srx.recv()).await {
                     Ok(Some(sp)) => {
@@ -3041,6 +3464,9 @@ impl CloudRoomState {
                                 sp.receiver_udp_candidates,
                                 lan_only_flag,
                             );
+                        }
+                        if !sp.receiver_relays.is_empty() {
+                            receiver_relays = sp.receiver_relays;
                         }
                         if sp.lan_pull_active {
                             receiver_using_lan_pull = true;
@@ -3064,12 +3490,14 @@ impl CloudRoomState {
                                 .unwrap_or(true);
                         if valid_done {
                             pipeline_done = true;
-                            emit_prog(
+                            emit_prog_ex(
                                 total_bytes,
                                 100.0,
                                 (total_bytes as f64 / started.elapsed().as_secs_f64().max(0.05))
                                     as u64,
                                 "completed",
+                                Some("局域网直连"),
+                                Some(""),
                             );
                             break;
                         }
@@ -3094,22 +3522,39 @@ impl CloudRoomState {
                 self.p2p_state.remove_lan_pull(&transfer_id);
                 self.stream_waiters.write().remove(&transfer_id);
                 self.active_controls.write().remove(&transfer_id);
-                emit_prog(0, 0.0, 0, "error");
-                return Err("目标设备无响应或已离线，请确认对方在线且已勾选本设备".to_string());
+                emit_prog_ex(
+                    0,
+                    0.0,
+                    0,
+                    "error",
+                    Some("连接超时"),
+                    Some("对方设备网络无响应或未勾选本设备"),
+                );
+                return Err("对方设备网络无响应或已离线，请确认对方在线、网络正常且已勾选信任本设备".to_string());
             }
 
             if let Some(ref err_s) = pipeline_err {
                 self.p2p_state.remove_lan_pull(&transfer_id);
                 self.stream_waiters.write().remove(&transfer_id);
                 self.active_controls.write().remove(&transfer_id);
-                emit_prog(0, 0.0, 0, "error");
+                emit_prog_ex(0, 0.0, 0, "error", None, Some(err_s.as_str()));
                 return Err(err_s.clone());
             }
 
-            // If Receiver supports v0.28+ Reverse LAN Pull, wait up to 1.1s (exiting immediately in ~15ms on LAN
-            // when Receiver reports `lan_pull_active: true`, OR immediately when Receiver reports `lan_pull_failed: true`!)
+            // BUG #1 FIX (v0.38.0): Raise `lan_wait_deadline` from 1100ms -> 3800ms!
+            // - On LAN: STILL exits in ~15ms the instant `lan_pull_active: true` arrives!
+            // - Cross-network: exits IMMEDIATELY (~700-1300ms) when Receiver finishes 650ms LAN race + STUN
+            //   and sends `lan_pull_failed: true` + `receiver_udp_candidates` + `receiver_relays`!
             if !pipeline_done && !receiver_using_lan_pull && receiver_proto_ver >= 2 {
-                let lan_wait_deadline = Instant::now() + Duration::from_millis(1100);
+                emit_prog_ex(
+                    0,
+                    0.0,
+                    0,
+                    "transferring",
+                    Some("局域网探测"),
+                    Some("正在探测同网段千兆直连，同时交换双方 STUN 穿透地址与节点延迟…"),
+                );
+                let lan_wait_deadline = Instant::now() + Duration::from_millis(3800);
                 while Instant::now() < lan_wait_deadline {
                     let rem = lan_wait_deadline.saturating_duration_since(Instant::now());
                     match tokio::time::timeout(rem, srx.recv()).await {
@@ -3127,6 +3572,9 @@ impl CloudRoomState {
                                     lan_only_flag,
                                 );
                             }
+                            if !sp.receiver_relays.is_empty() {
+                                receiver_relays = sp.receiver_relays;
+                            }
                             if let Some(n) = sp.notice {
                                 pipeline_notice = Some(n);
                             }
@@ -3134,8 +3582,6 @@ impl CloudRoomState {
                                 pipeline_err = Some(err);
                                 break;
                             }
-                            // CRITICAL (v0.34.0): ALWAYS check `done: true` BEFORE breaking on `lan_pull_active`!
-                            // Fast 1-10 MB LAN files often finish inside this 2.2s window with BOTH flags set!
                             if sp.done
                                 && sp.confirmed_bytes == total_bytes
                                 && sp
@@ -3148,29 +3594,33 @@ impl CloudRoomState {
                                     receiver_using_lan_pull = true;
                                 }
                                 pipeline_done = true;
-                                emit_prog(
+                                emit_prog_ex(
                                     total_bytes,
                                     100.0,
                                     (total_bytes as f64 / started.elapsed().as_secs_f64().max(0.05))
                                         as u64,
                                     "completed",
+                                    Some("局域网直连"),
+                                    Some(""),
                                 );
                                 break;
                             }
                             if sp.lan_pull_active {
                                 receiver_using_lan_pull = true;
-                                if sp.confirmed_bytes > 0 && total_bytes > 0 {
-                                    let pct = ((sp.confirmed_bytes as f64 / total_bytes as f64)
-                                        * 99.5)
-                                        .min(99.5)
-                                        as f32;
-                                    emit_prog(
-                                        sp.confirmed_bytes,
-                                        pct,
-                                        sp.speed_bps,
-                                        "transferring",
-                                    );
-                                }
+                                let pct = if total_bytes > 0 {
+                                    ((sp.confirmed_bytes as f64 / total_bytes as f64) * 99.5)
+                                        .min(99.5) as f32
+                                } else {
+                                    0.0
+                                };
+                                emit_prog_ex(
+                                    sp.confirmed_bytes,
+                                    pct,
+                                    sp.speed_bps,
+                                    "transferring",
+                                    Some("局域网直连"),
+                                    Some("已建立同网段千兆直连通道，高速传输中…"),
+                                );
                                 break;
                             }
                             if sp.lan_pull_failed {
@@ -3183,10 +3633,8 @@ impl CloudRoomState {
             }
 
             // =========================================================================
-            // TIER 2 (v0.37.0): STUN + SIMULTANEOUS BIDIRECTIONAL-ACK UDP HOLE PUNCHING!
-            // Windows SIO_UDP_CONNRESET disabled + 4MB buffers + deadlock-free bidirectional ACK.
+            // TIER 2 (v0.38.0): 10-SERVER CN+GLOBAL STUN + SIMULTANEOUS UDP HOLE PUNCHING!
             // =========================================================================
-            let mut udp_hairpin_suspected = false;
             if !pipeline_done
                 && pipeline_err.is_none()
                 && !receiver_using_lan_pull
@@ -3195,9 +3643,21 @@ impl CloudRoomState {
             {
                 if let Some(udp_sock) = sender_udp_sock {
                     let rx_pub_ip = udp_p2p::first_public_ip(&receiver_udp_candidates);
-                    udp_hairpin_suspected =
+                    let udp_hairpin_suspected =
                         sender_pub_ip.is_some() && sender_pub_ip == rx_pub_ip;
-                    let punch_budget_ms = if udp_hairpin_suspected { 1600 } else { 2800 };
+                    let punch_budget_ms = if udp_hairpin_suspected { 1500 } else { 2600 };
+                    let target_hint = rx_pub_ip.clone().unwrap_or_else(|| "对端".to_string());
+                    emit_prog_ex(
+                        0,
+                        0.0,
+                        0,
+                        "transferring",
+                        Some("UDP 打洞直连"),
+                        Some(&format!(
+                            "不在同局域网，正向 {} 发起 UDP 穿透握手（尝试绕过中转站直连加速）…",
+                            target_hint
+                        )),
+                    );
                     log_info(
                         "transfer",
                         format!(
@@ -3220,6 +3680,14 @@ impl CloudRoomState {
                     )
                     .await
                     {
+                        emit_prog_ex(
+                            0,
+                            0.5,
+                            0,
+                            "transferring",
+                            Some("UDP 打洞直连"),
+                            Some("UDP 点对点直连已打通，0 字节经过第三方中转，高速传输中…"),
+                        );
                         log_info(
                             "transfer",
                             format!(
@@ -3242,7 +3710,14 @@ impl CloudRoomState {
                                 } else {
                                     0.0
                                 };
-                                emit_prog(confirmed_b, pct, spd, st);
+                                emit_prog_ex(
+                                    confirmed_b,
+                                    pct,
+                                    spd,
+                                    st,
+                                    Some("UDP 打洞直连"),
+                                    Some("点对点加密直连传输中（0 字节经过第三方中转）"),
+                                );
                             },
                         )
                         .await
@@ -3251,12 +3726,14 @@ impl CloudRoomState {
                                 receiver_used_udp_p2p = true;
                                 pipeline_done = true;
                                 pipeline_notice = outcome.notice;
-                                emit_prog(
+                                emit_prog_ex(
                                     total_bytes,
                                     100.0,
                                     (total_bytes as f64 / started.elapsed().as_secs_f64().max(0.05))
                                         as u64,
                                     "completed",
+                                    Some("UDP 打洞直连"),
+                                    Some(""),
                                 );
                             }
                             Err(udp_err) => {
@@ -3266,7 +3743,7 @@ impl CloudRoomState {
                                     log_warn(
                                         "transfer",
                                         format!(
-                                            "UDP P2P Direct interrupted ({}), falling back to Tier 3",
+                                            "UDP P2P Direct interrupted ({}), switching to Tier 3 global encrypted relay pool",
                                             udp_err
                                         ),
                                     );
@@ -3277,7 +3754,7 @@ impl CloudRoomState {
                         log_warn(
                             "transfer",
                             format!(
-                                "Tier 2 UDP Hole Punching timed out (same_nat_hairpin={}) — switching immediately to Tier 3",
+                                "Tier 2 UDP Hole Punching timed out (same_nat_hairpin={}) — switching immediately to Tier 3 dual-end relay pool",
                                 udp_hairpin_suspected
                             ),
                         );
@@ -3285,51 +3762,152 @@ impl CloudRoomState {
                 }
             }
 
-            // v0.37.0 Item #1: If NOT using Reverse LAN Pull AND NOT using user's BYO Cloudflare R2 / Aliyun OSS,
-            // NEVER waste 20+ seconds retrying dead public relays (`temp.sh` HTTP 500 / `tmpfiles` reset / `litterbox` 403)!
-            // Instead:
-            //   - Files <= 50 MB: jump immediately (0s wasted!) into our upgraded 96KB / 12-32 window / 2ms-pacing E2EE WSS/MQTT fast lane!
-            //   - Files > 50 MB: return a crisp actionable message advising BYO free Cloudflare R2 / Aliyun OSS in Settings!
+            // =========================================================================
+            // TIER 3A (BYO Cloud R2/OSS/S3/B2) + TIER 3B (7-Platform Dual-End Millisecond Probe + Live Hot-Failover!)
+            // =========================================================================
             let mut skip_to_fast_mqtt_lane = false;
-            if !pipeline_done
-                && pipeline_err.is_none()
-                && !receiver_using_lan_pull
-                && custom_relay_cfg.is_none()
-            {
+            let mut preferred_relay_hosts: Vec<usize> = Vec::new();
+            let mut relay_attribution_hint: Option<String> = None;
+
+            if !pipeline_done && pipeline_err.is_none() && !receiver_using_lan_pull {
                 if lan_only_flag {
                     self.p2p_state.remove_lan_pull(&transfer_id);
                     self.stream_waiters.write().remove(&transfer_id);
                     self.active_controls.write().remove(&transfer_id);
-                    emit_prog(0, 0.0, 0, "error");
+                    emit_prog_ex(
+                        0,
+                        0.0,
+                        0,
+                        "error",
+                        Some("仅限局域网"),
+                        Some("已开启「仅限局域网直连」，局域网与内网打洞均未连通"),
+                    );
                     return Err(
                         "已开启「仅限局域网直连（禁用公网中转）」，局域网直连与内网打洞均未连通，已拦截公网中转以保护隐私"
                             .to_string(),
                     );
                 }
-                if total_bytes <= MQTT_FALLBACK_MAX_BYTES {
-                    log_info(
-                        "transfer",
-                        format!(
-                            "Skipping dead free HTTP relays -> jumping directly to 96KB E2EE WSS/MQTT fast lane for '{}' ({} bytes, hairpin={})",
-                            file_name, total_bytes, udp_hairpin_suspected
-                        ),
+
+                if let Some(ref s3cfg) = custom_relay_cfg {
+                    emit_prog_ex(
+                        0,
+                        0.0,
+                        0,
+                        "transferring",
+                        Some(&format!("自有云 · {}", s3cfg.provider_display_name())),
+                        Some(&format!(
+                            "UDP 受路由/VPN限制，已切至您的自有对象存储（{}）4 路并发端到端加密直传…",
+                            s3cfg.provider_display_name()
+                        )),
                     );
-                    skip_to_fast_mqtt_lane = true;
                 } else {
-                    self.p2p_state.remove_lan_pull(&transfer_id);
-                    self.stream_waiters.write().remove(&transfer_id);
-                    self.active_controls.write().remove(&transfer_id);
-                    emit_prog(0, 0.0, 0, "error");
-                    let reason = if udp_hairpin_suspected {
-                        "两台设备处于同一公网 IP 下的隔离网段，路由器禁用了 NAT 回环且跨网段端口不可达"
+                    // Refresh probe if sender list was empty (e.g. cold cache)
+                    let mut s_relays = sender_relays.clone();
+                    if s_relays.is_empty() {
+                        emit_prog_ex(
+                            0,
+                            0.0,
+                            0,
+                            "transferring",
+                            Some("毫秒探针"),
+                            Some("UDP 受路由/VPN 限制，正在并发探测 7 个全球加密中转节点…"),
+                        );
+                        let fresh = probe_global_relay_pool(true).await;
+                        s_relays = probe_details_to_scores(&fresh);
+                    }
+
+                    let common =
+                        intersect_relay_probes(&s_relays, &receiver_relays, receiver_proto_ver);
+                    let vpn_hint = udp_p2p::detect_active_vpn_proxy_hint();
+
+                    if !common.is_empty() {
+                        preferred_relay_hosts = common.iter().map(|&(idx, _)| idx).collect();
+                        let top_summary: String = common
+                            .iter()
+                            .take(3)
+                            .map(|&(idx, ms)| format!("{} ({}ms)", host_name(idx), ms))
+                            .collect::<Vec<_>>()
+                            .join(" / ");
+                        let primary_name = host_name(preferred_relay_hosts[0]);
+                        emit_prog_ex(
+                            0,
+                            0.0,
+                            0,
+                            "transferring",
+                            Some(&format!("加密中转 · {}", primary_name)),
+                            Some(&format!(
+                                "UDP 打洞受路由/VPN 限制，毫秒探针已锁定双方共优节点：{}（全程 AES-256 加密，波动时自动热切换）",
+                                top_summary
+                            )),
+                        );
+                        log_info(
+                            "transfer",
+                            format!(
+                                "Dual-end relay intersection for '{}': {} (sender_ok={}, rx_ok={})",
+                                file_name,
+                                top_summary,
+                                s_relays.len(),
+                                receiver_relays.len()
+                            ),
+                        );
                     } else {
-                        "当前网络为对称型 NAT 或屏蔽了 UDP 端口，直连打洞未能穿透"
-                    };
-                    return Err(format!(
-                        "{}；内置加密高速通道支持 50MB 以内文件（当前 {:.1} MB），大文件跨网请在「软件设置 → 跨网兜底账号」配置免费 Cloudflare R2 或阿里云 OSS 即可满速直传",
-                        reason,
-                        total_bytes as f64 / (1024.0 * 1024.0)
-                    ));
+                        // Precise 3-Way Attribution Diagnostics!
+                        let attr_msg = if s_relays.is_empty() {
+                            match vpn_hint {
+                                Some(ref vh) => format!(
+                                    "本机网络/VPN 异常：检测到代理网卡 {}，本机无法连通全球 7 个中转节点，请检查本机网络或 VPN 规则",
+                                    vh
+                                ),
+                                None => "本机网络异常：本机无法连通全球 7 个中转节点，请检查本机外网连接或防火墙".to_string(),
+                            }
+                        } else if receiver_proto_ver >= 4 && receiver_relays.is_empty() {
+                            "对方设备网络异常：本机中转节点正常，但对方设备无法访问任何中转节点，请检查对方网络或 VPN".to_string()
+                        } else {
+                            let s_names: Vec<&str> =
+                                s_relays.iter().take(3).map(|s| host_name(s.host_idx)).collect();
+                            let r_names: Vec<&str> = receiver_relays
+                                .iter()
+                                .take(3)
+                                .map(|r| host_name(r.host_idx))
+                                .collect();
+                            format!(
+                                "地域/VPN 节点错位：本机可用 [{}]，对方仅可用 [{}]（无共同可达公共中转节点）",
+                                s_names.join(", "),
+                                r_names.join(", ")
+                            )
+                        };
+                        relay_attribution_hint = Some(attr_msg.clone());
+                        log_warn("transfer", format!("Dual-end relay intersection empty: {}", attr_msg));
+
+                        if total_bytes <= MQTT_FALLBACK_MAX_BYTES {
+                            emit_prog_ex(
+                                0,
+                                0.0,
+                                0,
+                                "transferring",
+                                Some("内置加密应急通道"),
+                                Some(&format!("{}；已自动切换内置 AES-256 加密信令通道保底传输…", attr_msg)),
+                            );
+                            skip_to_fast_mqtt_lane = true;
+                        } else {
+                            self.p2p_state.remove_lan_pull(&transfer_id);
+                            self.stream_waiters.write().remove(&transfer_id);
+                            self.active_controls.write().remove(&transfer_id);
+                            emit_prog_ex(
+                                0,
+                                0.0,
+                                0,
+                                "error",
+                                Some("中转不可达"),
+                                Some(&attr_msg),
+                            );
+                            return Err(format!(
+                                "{}；大文件（{:.1} MB，超 50MB 应急通道上限）建议关闭不对称 VPN，或在「软件设置 → 跨网兜底账号」配置免费 Cloudflare R2 / 阿里云 OSS / AWS S3",
+                                attr_msg,
+                                total_bytes as f64 / (1024.0 * 1024.0)
+                            ));
+                        }
+                    }
                 }
             }
 
@@ -3341,30 +3919,22 @@ impl CloudRoomState {
                 let offered_pieces: Arc<RwLock<HashMap<u32, OfferedPieceRecord>>> =
                     Arc::new(RwLock::new(HashMap::new()));
                 let uploaded_count = Arc::new(AtomicU32::new(confirmed_pieces.len() as u32));
-                let allow_post_dl = receiver_proto_ver >= 2;
+                let preferred_hosts_arc: Arc<Vec<usize>> = Arc::new(preferred_relay_hosts.clone());
+                let last_active_host_idx = Arc::new(AtomicU32::new(
+                    preferred_relay_hosts.first().copied().unwrap_or(0) as u32,
+                ));
                 let mut worker_handles = Vec::new();
                 let custom_relay_for_cleanup = custom_relay_cfg.clone();
 
                 // Before uploading a single byte to cloud relays, enforce privacy & size guards!
                 if !receiver_using_lan_pull {
-                    if lan_only_flag {
-                        self.p2p_state.remove_lan_pull(&transfer_id);
-                        self.stream_waiters.write().remove(&transfer_id);
-                        self.active_controls.write().remove(&transfer_id);
-                        emit_prog(0, 0.0, 0, "error");
-                        return Err(
-                            "已开启「仅限局域网直连（禁用公网中转）」，局域网直连与内网打洞均未连通，已拦截公网中转以保护隐私"
-                                .to_string(),
-                        );
-                    }
-                    // User's own BYO Cloudflare R2 / Aliyun OSS has NO artificial 2GB public-relay limit!
                     if custom_relay_cfg.is_none() && total_bytes > PUBLIC_RELAY_MAX_BYTES {
                         self.p2p_state.remove_lan_pull(&transfer_id);
                         self.stream_waiters.write().remove(&transfer_id);
                         self.active_controls.write().remove(&transfer_id);
                         emit_prog(0, 0.0, 0, "error");
                         return Err(format!(
-                            "公共免费中转单文件上限为 2GB（该文件 {:.2} GB）；同局域网直连/UDP打洞不限大小，或在设置中配置 Cloudflare R2 / 阿里云 OSS 兜底账号突破限制",
+                            "公共免费中转单文件上限为 2GB（该文件 {:.2} GB）；同局域网直连/UDP打洞不限大小，或在设置中配置 Cloudflare R2 / 阿里云 OSS / AWS S3 突破限制",
                             total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
                         ));
                     }
@@ -3375,7 +3945,7 @@ impl CloudRoomState {
                         let _ = self.app_handle.emit(
                             "p2p://notice",
                             format!(
-                                "提示：文件「{}」({:.0} MB) 正通过端到端加密公网中转分片发送，耗时取决于公网带宽；同局域网直传可满速且不限大小",
+                                "提示：文件「{}」({:.0} MB) 正通过全球加密中转池分片发送，耗时取决于公网带宽；同局域网直传可满速且不限大小",
                                 file_name,
                                 total_bytes as f64 / (1024.0 * 1024.0)
                             ),
@@ -3418,10 +3988,14 @@ impl CloudRoomState {
                         let w_offered = offered_pieces.clone();
                         let w_uploaded = uploaded_count.clone();
                         let w_custom_cfg = custom_relay_cfg.clone();
+                        let w_pref_hosts = preferred_hosts_arc.clone();
+                        let w_last_host = last_active_host_idx.clone();
+                        let w_ch = current_channel.clone();
+                        let w_det = current_detail.clone();
 
                         worker_handles.push(tauri::async_runtime::spawn(async move {
                             if worker_idx > 0 {
-                                tokio::time::sleep(Duration::from_millis(100 * worker_idx as u64))
+                                tokio::time::sleep(Duration::from_millis(80 * worker_idx as u64))
                                     .await;
                             }
                             loop {
@@ -3467,7 +4041,7 @@ impl CloudRoomState {
                                 let mut uploaded: Option<(String, usize, Option<String>)> = None;
                                 let mut last_err = String::new();
 
-                                // TIER 3 (v0.36.0): User's BYO Cloudflare R2 / Aliyun OSS / Custom S3 bucket!
+                                // TIER 3A: User's BYO Cloudflare R2 / Aliyun OSS / AWS S3 / Backblaze B2!
                                 if let Some(ref s3cfg) = w_custom_cfg {
                                     let http = shared_pipeline_http_client();
                                     let obj_key = format!(
@@ -3503,6 +4077,11 @@ impl CloudRoomState {
                                         }
                                     }
                                 } else {
+                                    let pref_slice = if w_pref_hosts.is_empty() {
+                                        None
+                                    } else {
+                                        Some(w_pref_hosts.as_slice())
+                                    };
                                     for retry in 0..3 {
                                         if *w_ctrl.borrow() == TransferControl::Stopped {
                                             return;
@@ -3511,12 +4090,27 @@ impl CloudRoomState {
                                             &enc_piece,
                                             worker_idx + retry,
                                             avoid_host,
-                                            allow_post_dl,
+                                            pref_slice,
                                             w_ctrl.clone(),
                                         )
                                         .await
                                         {
                                             Ok((dl_url, used_host)) => {
+                                                let prev_h = w_last_host
+                                                    .swap(used_host as u32, Ordering::Relaxed)
+                                                    as usize;
+                                                *w_ch.write() = Some(format!(
+                                                    "加密中转 · {}",
+                                                    host_name(used_host)
+                                                ));
+                                                if avoid_host.is_some() && prev_h != used_host {
+                                                    *w_det.write() = Some(format!(
+                                                        "节点热切换：检测到 {} 波动，已无缝切换至 {} 续传分片 #{}",
+                                                        host_name(prev_h),
+                                                        host_name(used_host),
+                                                        pidx + 1
+                                                    ));
+                                                }
                                                 uploaded = Some((dl_url, used_host, None));
                                                 break;
                                             }
@@ -3526,7 +4120,7 @@ impl CloudRoomState {
                                                     return;
                                                 }
                                                 tokio::time::sleep(Duration::from_millis(
-                                                    300 * (retry + 1) as u64,
+                                                    280 * (retry + 1) as u64,
                                                 ))
                                                 .await;
                                             }
@@ -3731,6 +4325,22 @@ impl CloudRoomState {
                                                     }
                                                 }
                                                 if can_reupload {
+                                                    if let Some(bad_h) = avoid_h {
+                                                        emit_prog_ex(
+                                                            high_water_bytes.load(Ordering::Relaxed),
+                                                            high_water_pct_x100.load(Ordering::Relaxed)
+                                                                as f32
+                                                                / 100.0,
+                                                            0,
+                                                            "transferring",
+                                                            None,
+                                                            Some(&format!(
+                                                                "节点热切换：接收端从 {} 下载分片 #{} 受阻，正在自动切换至下一个最优节点重传…",
+                                                                host_name(bad_h),
+                                                                bad_pidx + 1
+                                                            )),
+                                                        );
+                                                    }
                                                     let _ = offer_queue_tx.send((bad_pidx, avoid_h));
                                                 }
                                             }
@@ -3986,27 +4596,36 @@ impl CloudRoomState {
                         } else {
                             "error"
                         };
-                        emit_prog(0, 0.0, 0, st);
+                        emit_prog_ex(0, 0.0, 0, st, None, Some(err_s.as_str()));
                         return Err(err_s.clone());
                     }
-                    log_warn(
-                        "transfer",
-                        format!(
-                            "Cloud S3/relay pipeline failed ({}), falling back to 96KB strict-ACK E2EE MQTT",
-                            err_s
-                        ),
+                    let fallback_note = format!(
+                        "全球中转节点出现波动（{}），已无缝切换至内置 AES-256 加密应急通道保底传输…",
+                        err_s.chars().take(60).collect::<String>()
                     );
+                    emit_prog_ex(
+                        0,
+                        0.0,
+                        0,
+                        "transferring",
+                        Some("内置加密应急通道"),
+                        Some(&fallback_note),
+                    );
+                    log_warn("transfer", format!("Global relay pool failed ({}), switching to repaired 24KB sequential E2EE MQTT emergency lane", err_s));
                 } else {
                     self.active_controls.write().remove(&transfer_id);
-                    emit_prog(
+                    emit_prog_ex(
                         high_water_bytes.load(Ordering::Relaxed),
                         high_water_pct_x100.load(Ordering::Relaxed) as f32 / 100.0,
                         0,
                         "error",
+                        None,
+                        Some("接收方长时间未确认分片落盘（请检查对方网络后重试）"),
                     );
                     return Err("接收方未确认接收完成（已中止且未写入记录，请重试）".to_string());
                 }
             }
+            let _ = relay_attribution_hint;
         }
 
         if kind == "file" && self.settings_state.get().lan_only_mode {
@@ -4019,9 +4638,19 @@ impl CloudRoomState {
         }
 
         // =========================================================================
-        // TINY PAYLOAD (<=128KB) OR FIREWALL FALLBACK: STRICT-ACK MQTT
-        // IRONCLAD RULE: NEVER skips receiver ACK! NEVER writes history without final saved ACK!
+        // REPAIRED BUILT-IN E2EE MQTT/WSS EMERGENCY LANE (v0.38.0 Bug #2 & #3 FIX):
+        // - Strict SEQUENTIAL awaited publish (ChunkStart QoS1 BEFORE BinChunk #0 -> ZERO 0.piece drops!)
+        // - 24 KB EMQX-friendly chunks + window 4..10 + 6s adaptive ACK timeout -> ZERO congestion collapse!
+        // - IRONCLAD RULE: NEVER skips receiver ACK! NEVER writes history without final saved ACK!
         // =========================================================================
+        emit_prog_ex(
+            0,
+            0.0,
+            0,
+            "transferring",
+            Some("内置加密应急通道"),
+            Some("正在通过内置 AES-256 加密信令通道稳健保底传输（严格落盘校验）…"),
+        );
         let raw_bytes = read_source_slice(&source, 0, total_bytes).await?;
         let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<ChunkStatusSignal>();
         self.ack_waiters
@@ -4054,12 +4683,18 @@ impl CloudRoomState {
         };
         let start_pkt = encrypt_envelope(&cipher_key, &start_env)?;
         if let Some((c, t, _)) = self.current_session_tuple() {
-            spawn_publish_qos1(c, t, start_pkt.clone());
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                c.publish(&t, QoS::AtLeastOnce, false, start_pkt.clone()),
+            )
+            .await;
+            // Small head-start so broker delivers ChunkStart strictly ahead of chunk #0!
+            tokio::time::sleep(Duration::from_millis(45)).await;
         }
 
         let mut already_acked: HashSet<u32> = HashSet::new();
         let mut window_size: usize = INIT_WINDOW_CHUNKS;
-        let mut pace_ms: u64 = 2;
+        let mut pace_ms: u64 = 18;
         let mut win_start: usize = 0;
         let mut final_receiver_notice: Option<String> = None;
         let mut final_disk_confirmed = false;
@@ -4069,6 +4704,14 @@ impl CloudRoomState {
             let is_final_win = win_end == chunks.len();
 
             if !*self.connected.read() {
+                emit_prog_ex(
+                    high_water_bytes.load(Ordering::Relaxed),
+                    high_water_pct_x100.load(Ordering::Relaxed) as f32 / 100.0,
+                    0,
+                    "stalled",
+                    Some("内置加密应急通道"),
+                    Some("信令连接短暂波动，正在自动重连并续传剩余数据…"),
+                );
                 for _ in 0..24 {
                     if *self.connected.read() || *ctrl_rx.borrow() == TransferControl::Stopped {
                         break;
@@ -4116,7 +4759,11 @@ impl CloudRoomState {
                     slice,
                 )?;
                 if let Some((c, t, _)) = self.current_session_tuple() {
-                    spawn_publish(c, t, pkt);
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        c.publish(&t, QoS::AtMostOnce, false, pkt),
+                    )
+                    .await;
                 }
                 if total_chunks > 1 {
                     tokio::time::sleep(Duration::from_millis(pace_ms)).await;
@@ -4137,11 +4784,16 @@ impl CloudRoomState {
             };
             let sync_pkt = encrypt_envelope(&cipher_key, &sync_env)?;
             if let Some((c, t, _)) = self.current_session_tuple() {
-                if is_final_win {
-                    spawn_publish_qos1(c, t, sync_pkt.clone());
+                let qos = if is_final_win {
+                    QoS::AtLeastOnce
                 } else {
-                    spawn_publish(c, t, sync_pkt.clone());
-                }
+                    QoS::AtMostOnce
+                };
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    c.publish(&t, qos, false, sync_pkt.clone()),
+                )
+                .await;
             }
 
             // ALWAYS wait for explicit Receiver ACK — NEVER bypass!
@@ -4178,7 +4830,7 @@ impl CloudRoomState {
 
                 tokio::select! {
                     _ = ctrl_rx.changed() => continue,
-                    msg = tokio::time::timeout(Duration::from_millis(2500), ack_rx.recv()) => {
+                    msg = tokio::time::timeout(Duration::from_millis(6000), ack_rx.recv()) => {
                         match msg {
                             Ok(Some(sig)) => {
                                 if let Some(ref exp_tid) = target_id {
@@ -4189,21 +4841,22 @@ impl CloudRoomState {
                                 if let Some(ref err_s) = sig.error {
                                     self.active_controls.write().remove(&transfer_id);
                                     self.ack_waiters.write().remove(&transfer_id);
-                                    emit_prog(0, 0.0, 0, "error");
+                                    emit_prog_ex(0, 0.0, 0, "error", None, Some(err_s.as_str()));
                                     return Err(err_s.clone());
                                 }
                                 if sig.received_bytes > 0 && total_bytes > 0 {
                                     let elapsed = started.elapsed().as_secs_f64().max(0.05);
                                     let ack_pct = ((sig.received_bytes as f64 / total_bytes as f64) * 99.5).min(99.5) as f32;
-                                    emit_prog(
+                                    emit_prog_ex(
                                         sig.received_bytes.min(total_bytes),
                                         ack_pct,
                                         (sig.received_bytes as f64 / elapsed) as u64,
                                         "transferring",
+                                        Some("内置加密应急通道"),
+                                        Some("内置 AES-256 加密信令保底传输中（双方进度实时同步）"),
                                     );
                                 }
                                 if sig.complete {
-                                    // On FINAL window, strictly require receiver confirmed full bytes saved!
                                     if is_final_win && !(sig.saved_ok || sig.received_bytes == total_bytes) {
                                         continue;
                                     }
@@ -4222,7 +4875,7 @@ impl CloudRoomState {
                                 stall_rounds = 0;
                                 had_loss_in_window = true;
                                 window_size = (window_size / 2).max(MIN_WINDOW_CHUNKS);
-                                pace_ms = (pace_ms + 8).min(50);
+                                pace_ms = (pace_ms + 12).min(80);
                                 for miss_idx in sig.missing_chunks {
                                     if let Some(slice) = chunks.get(miss_idx as usize) {
                                         if let Ok(rpkt) = encrypt_binary_chunk(
@@ -4233,39 +4886,58 @@ impl CloudRoomState {
                                             slice,
                                         ) {
                                             if let Some((c, t, _)) = self.current_session_tuple() {
-                                                spawn_publish(c, t, rpkt);
+                                                let _ = tokio::time::timeout(
+                                                    Duration::from_secs(5),
+                                                    c.publish(&t, QoS::AtMostOnce, false, rpkt),
+                                                )
+                                                .await;
                                             }
                                             tokio::time::sleep(Duration::from_millis(pace_ms)).await;
                                         }
                                     }
                                 }
                                 if let Some((c, t, _)) = self.current_session_tuple() {
-                                    spawn_publish(c, t, sync_pkt.clone());
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        c.publish(&t, QoS::AtLeastOnce, false, sync_pkt.clone()),
+                                    )
+                                    .await;
                                 }
                             }
                             _ => {
                                 stall_rounds += 1;
                                 had_loss_in_window = true;
                                 window_size = (window_size / 2).max(MIN_WINDOW_CHUNKS);
-                                pace_ms = (pace_ms + 8).min(50);
+                                pace_ms = (pace_ms + 12).min(80);
                                 if stall_rounds >= 2 {
-                                    emit_prog(
+                                    emit_prog_ex(
                                         high_water_bytes.load(Ordering::Relaxed),
                                         high_water_pct_x100.load(Ordering::Relaxed) as f32 / 100.0,
                                         0,
                                         "stalled",
+                                        Some("内置加密应急通道"),
+                                        Some("等待对方确认加密分片回执（正在自动补发，请稍候）…"),
                                     );
                                 }
                                 if let Some((c, t, _)) = self.current_session_tuple() {
                                     if is_final_win {
-                                        // Do NOT re-send ChunkStart on final window timeout if chunks were already sent
-                                        // — send ONLY QoS-1 WindowSync(is_final: true) so receiver heals from `completed_streams`
-                                        // OR reports exact missing chunks! (v0.35.0 99.5% stall fix)
-                                        spawn_publish_qos1(c, t, sync_pkt.clone());
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            c.publish(&t, QoS::AtLeastOnce, false, sync_pkt.clone()),
+                                        )
+                                        .await;
                                     } else {
-                                        spawn_publish(c.clone(), t.clone(), start_pkt.clone());
-                                        tokio::time::sleep(Duration::from_millis(60)).await;
-                                        spawn_publish(c, t, sync_pkt.clone());
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            c.publish(&t, QoS::AtLeastOnce, false, start_pkt.clone()),
+                                        )
+                                        .await;
+                                        tokio::time::sleep(Duration::from_millis(80)).await;
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            c.publish(&t, QoS::AtLeastOnce, false, sync_pkt.clone()),
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -4625,6 +5297,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                                 batch_id: batch_id.or_else(|| stream_arc.batch_id.clone()),
                                 batch_index: stream_arc.batch_index,
                                 batch_total: stream_arc.batch_total,
+                                channel_label: None,
+                                status_detail: Some("对方已暂停传输".to_string()),
                             },
                         );
                     }
@@ -4659,6 +5333,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                                 batch_id: batch_id.or_else(|| stream_arc.batch_id.clone()),
                                 batch_index: stream_arc.batch_index,
                                 batch_total: stream_arc.batch_total,
+                                channel_label: None,
+                                status_detail: None,
                             },
                         );
                     }
@@ -4695,6 +5371,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                             receiver_udp_candidates: Vec::new(),
                             udp_p2p_active: false,
                             udp_p2p_failed: false,
+                            receiver_relays: Vec::new(),
                             final_sha256: None,
                             done: false,
                             error: Some("对方已停止传输".to_string()),
@@ -4724,6 +5401,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                                 batch_id: effective_bid.clone(),
                                 batch_index: stream_arc.batch_index,
                                 batch_total: stream_arc.batch_total,
+                                channel_label: None,
+                                status_detail: None,
                             },
                         );
                     } else {
@@ -4745,6 +5424,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                                 batch_id: effective_bid.clone(),
                                 batch_index: None,
                                 batch_total: None,
+                                channel_label: None,
+                                status_detail: None,
                             },
                         );
                     }
@@ -4804,6 +5485,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                     receiver_udp_candidates: Vec::new(),
                     udp_p2p_active: false,
                     udp_p2p_failed: false,
+                    receiver_relays: Vec::new(),
                     final_sha256: None,
                     done: false,
                     error: Some("对方已停止传输".to_string()),
@@ -4828,6 +5510,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                         batch_id: stream_arc.batch_id.clone(),
                         batch_index: stream_arc.batch_index,
                         batch_total: stream_arc.batch_total,
+                        channel_label: None,
+                        status_detail: None,
                     },
                 );
             } else {
@@ -4850,6 +5534,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                         batch_id: None,
                         batch_index: None,
                         batch_total: None,
+                        channel_label: None,
+                        status_detail: None,
                     },
                 );
             }
@@ -4930,6 +5616,7 @@ fn dispatch_decrypted_envelope_nonblocking(
             receiver_udp_candidates,
             udp_p2p_active,
             udp_p2p_failed,
+            receiver_relays,
             final_sha256,
             done,
             error,
@@ -4952,6 +5639,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                     receiver_udp_candidates,
                     udp_p2p_active,
                     udp_p2p_failed,
+                    receiver_relays,
                     final_sha256,
                     done,
                     error,
@@ -4982,6 +5670,7 @@ fn dispatch_decrypted_envelope_nonblocking(
             pull_token,
             file_key_b64,
             sender_udp_candidates,
+            sender_relays: _,
         } => {
             if sender_id == my_id {
                 return;
@@ -5016,9 +5705,10 @@ fn dispatch_decrypted_envelope_nonblocking(
                         receiver_udp_candidates: Vec::new(),
                         udp_p2p_active: false,
                         udp_p2p_failed: false,
+                        receiver_relays: Vec::new(),
                         final_sha256: None,
                         done: false,
-                        error: Some("对方未勾选本设备，已拒绝接收".to_string()),
+                        error: Some("对方尚未勾选信任本设备，已拒绝接收（请在对方设备列表中勾选确认）".to_string()),
                         notice: None,
                     };
                     if let Ok(pkt) = encrypt_envelope(&k, &rej) {
@@ -5046,6 +5736,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                         receiver_udp_candidates: Vec::new(),
                         udp_p2p_active: false,
                         udp_p2p_failed: false,
+                        receiver_relays: Vec::new(),
                         final_sha256: Some(done_sha),
                         done: true,
                         error: None,
@@ -5084,6 +5775,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                             receiver_udp_candidates: Vec::new(),
                             udp_p2p_active: false,
                             udp_p2p_failed: false,
+                            receiver_relays: Vec::new(),
                             final_sha256: None,
                             done: false,
                             error: Some(fat_err),
@@ -5149,6 +5841,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                                 batch_id: os.batch_id.clone(),
                                 batch_index: os.batch_index,
                                 batch_total: os.batch_total,
+                                channel_label: None,
+                                status_detail: None,
                             },
                         );
                     }
@@ -5244,6 +5938,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                         receiver_udp_candidates: Vec::new(),
                         udp_p2p_active: stream_arc.udp_p2p_active.load(Ordering::Relaxed),
                         udp_p2p_failed: false,
+                        receiver_relays: Vec::new(),
                         final_sha256: None,
                         done: false,
                         error: None,
@@ -5256,7 +5951,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                     stream_arc.emit_synced_progress(&st, &c, &t, &k, &responder_id, true, None);
                 }
 
-                // TIER 1B (Fast 650ms Reverse LAN Pull) -> TIER 2 (Concurrent STUN + Bidirectional-ACK UDP Hole Punching)!
+                // TIER 1B (Fast 650ms Reverse LAN Pull) -> TIER 2 (Concurrent STUN + Bidirectional-ACK UDP Hole Punching)
+                // -> TIER 3B (Concurrent Dual-End Millisecond Relay Pool Probe)!
                 if is_brand_new {
                     let pull_st = st.clone();
                     let pull_c = c.clone();
@@ -5265,16 +5961,24 @@ fn dispatch_decrypted_envelope_nonblocking(
                     let pull_resp_id = responder_id.clone();
                     let pull_stream = stream_arc.clone();
 
-                    // Kick off STUN UDP candidate discovery CONCURRENTLY with the 650ms Reverse LAN Pull race (saves ~700ms!)
+                    // Kick off STUN UDP candidate discovery + 7-platform global relay probe CONCURRENTLY with 650ms LAN race!
                     let stun_task = if !filtered_sender_udp.is_empty() {
                         Some(tauri::async_runtime::spawn(async move {
-                            match udp_p2p::bind_and_discover_udp_candidates().await {
+                            match udp_p2p::bind_and_discover_udp_candidates_opts(!rx_lan_only).await
+                            {
                                 Some((sock, cands)) => (
                                     Some(sock),
                                     filter_udp_candidates_for_privacy(cands, rx_lan_only),
                                 ),
                                 None => (None, Vec::new()),
                             }
+                        }))
+                    } else {
+                        None
+                    };
+                    let rx_relay_probe_task = if !rx_lan_only {
+                        Some(tauri::async_runtime::spawn(async move {
+                            probe_details_to_scores(&probe_global_relay_pool(false).await)
                         }))
                     } else {
                         None
@@ -5345,6 +6049,9 @@ fn dispatch_decrypted_envelope_nonblocking(
                                     if let Some((chosen_base_url, resp)) = chosen {
                                         if let Some(st_h) = stun_task {
                                             st_h.abort();
+                                        }
+                                        if let Some(rp_h) = rx_relay_probe_task {
+                                            rp_h.abort();
                                         }
                                         // Direct Gigabit LAN Pull succeeded! Immediately tell Sender to stop cloud uploading!
                                         pull_stream.lan_pull_active.store(true, Ordering::SeqCst);
@@ -5519,6 +6226,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                                                         batch_id: pull_stream.batch_id.clone(),
                                                         batch_index: pull_stream.batch_index,
                                                         batch_total: pull_stream.batch_total,
+                                                        channel_label: Some("局域网直连".to_string()),
+                                                        status_detail: Some(err_msg.clone()),
                                                     },
                                                 );
                                             }
@@ -5558,6 +6267,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                                                 receiver_udp_candidates: Vec::new(),
                                                 udp_p2p_active: false,
                                                 udp_p2p_failed: false,
+                                                receiver_relays: Vec::new(),
                                                 final_sha256: None,
                                                 done: false,
                                                 error: Some(err_msg),
@@ -5610,11 +6320,21 @@ fn dispatch_decrypted_envelope_nonblocking(
                             }
                         }
 
-                        // Await concurrent STUN UDP discovery (typically already finished during the 650ms LAN race!)
-                        let (rx_udp_sock, rx_udp_cands) = match stun_task {
-                            Some(h) => h.await.unwrap_or((None, Vec::new())),
-                            None => (None, Vec::new()),
-                        };
+                        // Await concurrent STUN UDP discovery + receiver relay millisecond probe!
+                        let ((rx_udp_sock, rx_udp_cands), rx_relays) = tokio::join!(
+                            async {
+                                match stun_task {
+                                    Some(h) => h.await.unwrap_or((None, Vec::new())),
+                                    None => (None, Vec::new()),
+                                }
+                            },
+                            async {
+                                match rx_relay_probe_task {
+                                    Some(h) => h.await.unwrap_or_default(),
+                                    None => Vec::new(),
+                                }
+                            }
+                        );
 
                         let rx_pub_ip = udp_p2p::first_public_ip(&rx_udp_cands);
                         let sender_pub_ip = udp_p2p::first_public_ip(&filtered_sender_udp);
@@ -5623,15 +6343,40 @@ fn dispatch_decrypted_envelope_nonblocking(
                         log_info(
                             "transfer",
                             format!(
-                                "Receiver LAN Pull unreachable -> starting Tier 2 UDP punch (rx_cands={}, rx_pub={:?}, sender_pub={:?}, same_nat_hairpin={})",
+                                "Receiver LAN Pull unreachable -> starting Tier 2 UDP punch (rx_cands={}, rx_relays={}, rx_pub={:?}, sender_pub={:?}, same_nat_hairpin={})",
                                 rx_udp_cands.len(),
+                                rx_relays.len(),
                                 rx_pub_ip,
                                 sender_pub_ip,
                                 same_nat_hairpin
                             ),
                         );
 
-                        // Immediately tell Sender `lan_pull_failed: true` + `rx_udp_cands` so BOTH peers punch at the EXACT same instant!
+                        if !pull_stream.is_auto_sync {
+                            let _ = pull_st.app_handle.emit(
+                                "p2p://progress",
+                                TransferProgressPayload {
+                                    transfer_id: pull_stream.transfer_id.clone(),
+                                    file_name: pull_stream.file_name.clone(),
+                                    direction: "incoming".to_string(),
+                                    transferred_bytes: 0,
+                                    total_bytes: pull_stream.total_bytes,
+                                    percent: 0.0,
+                                    speed_bps: 0,
+                                    status: "transferring".to_string(),
+                                    batch_id: pull_stream.batch_id.clone(),
+                                    batch_index: pull_stream.batch_index,
+                                    batch_total: pull_stream.batch_total,
+                                    channel_label: Some("UDP 打洞直连".to_string()),
+                                    status_detail: Some(
+                                        "正在与发送方同步发起 UDP 穿透握手（尝试绕过中转直连加速）…"
+                                            .to_string(),
+                                    ),
+                                },
+                            );
+                        }
+
+                        // Immediately tell Sender `lan_pull_failed: true` + `rx_udp_cands` + `rx_relays`!
                         let fail_env = RoomEnvelope::RelayStreamProgress {
                             transfer_id: pull_stream.transfer_id.clone(),
                             target_sender_id: pull_stream.sender_id.clone(),
@@ -5647,6 +6392,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                             receiver_udp_candidates: rx_udp_cands,
                             udp_p2p_active: false,
                             udp_p2p_failed: false,
+                            receiver_relays: rx_relays,
                             final_sha256: None,
                             done: false,
                             error: None,
@@ -5783,6 +6529,11 @@ fn dispatch_decrypted_envelope_nonblocking(
                                                         batch_id: prog_stream.batch_id.clone(),
                                                         batch_index: prog_stream.batch_index,
                                                         batch_total: prog_stream.batch_total,
+                                                        channel_label: Some("UDP 打洞直连".to_string()),
+                                                        status_detail: Some(
+                                                            "点对点加密直连接收中（0 字节经过第三方中转）"
+                                                                .to_string(),
+                                                        ),
                                                     },
                                                 );
                                             }
@@ -5884,6 +6635,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                                         receiver_udp_candidates: Vec::new(),
                                         udp_p2p_active: false,
                                         udp_p2p_failed: true,
+                                        receiver_relays: Vec::new(),
                                         final_sha256: None,
                                         done: false,
                                         error: None,
@@ -5945,6 +6697,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                         receiver_udp_candidates: Vec::new(),
                         udp_p2p_active: false,
                         udp_p2p_failed: false,
+                        receiver_relays: Vec::new(),
                         final_sha256: Some(done_sha),
                         done: true,
                         error: None,
@@ -5985,6 +6738,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                     receiver_udp_candidates: Vec::new(),
                     udp_p2p_active: false,
                     udp_p2p_failed: false,
+                    receiver_relays: Vec::new(),
                     final_sha256: None,
                     done: false,
                     error: None,
@@ -6253,6 +7007,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                                     batch_id: stream_arc.batch_id.clone(),
                                     batch_index: stream_arc.batch_index,
                                     batch_total: stream_arc.batch_total,
+                                    channel_label: Some("全球加密中转".to_string()),
+                                    status_detail: Some(err_msg.clone()),
                                 },
                             );
                         }
@@ -6271,6 +7027,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                             receiver_udp_candidates: Vec::new(),
                             udp_p2p_active: false,
                             udp_p2p_failed: false,
+                            receiver_relays: Vec::new(),
                             final_sha256: None,
                             done: false,
                             error: Some(err_msg),
@@ -6306,6 +7063,7 @@ fn dispatch_decrypted_envelope_nonblocking(
                             receiver_udp_candidates: Vec::new(),
                             udp_p2p_active: false,
                             udp_p2p_failed: false,
+                            receiver_relays: Vec::new(),
                             final_sha256: None,
                             done: false,
                             error: Some(format!("合并文件线程异常: {}", e)),
@@ -6376,6 +7134,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                     batch_id: None,
                     batch_index: None,
                     batch_total: None,
+                    channel_label: Some("跨网加密中转".to_string()),
+                    status_detail: None,
                 },
             );
         }
@@ -6633,6 +7393,8 @@ fn dispatch_decrypted_envelope_nonblocking(
                             batch_id: None,
                             batch_index: None,
                             batch_total: None,
+                            channel_label: Some("跨网加密中转".to_string()),
+                            status_detail: None,
                         },
                     );
                 }
@@ -6866,6 +7628,8 @@ async fn try_finalize_assembly_if_complete(
                         batch_id: asm.batch_id.clone(),
                         batch_index: asm.batch_index,
                         batch_total: asm.batch_total,
+                        channel_label: Some("内置加密应急通道".to_string()),
+                        status_detail: Some("接收端写入磁盘失败".to_string()),
                     },
                 );
             }
@@ -6986,6 +7750,8 @@ async fn try_finalize_assembly_if_complete(
                 batch_id: asm.batch_id,
                 batch_index: asm.batch_index,
                 batch_total: asm.batch_total,
+                channel_label: Some("内置加密应急通道".to_string()),
+                status_detail: None,
             },
         );
     }
@@ -6998,6 +7764,7 @@ async fn handle_binary_chunk(
     cipher_key: &[u8; 32],
     plain: &[u8],
     assemblies: &mut HashMap<String, IncomingAssembly>,
+    orphan_chunks: &mut HashMap<String, Vec<(u32, Vec<u8>, Instant)>>,
 ) {
     if plain.len() < 36 {
         return;
@@ -7017,6 +7784,7 @@ async fn handle_binary_chunk(
     state.touch_peer_online(&sender_uuid);
     if state.cancelled_ids.read().contains(&transfer_uuid) {
         assemblies.remove(&transfer_uuid);
+        orphan_chunks.remove(&transfer_uuid);
         return;
     }
     if state.completed_streams.read().contains_key(&transfer_uuid) {
@@ -7060,12 +7828,20 @@ async fn handle_binary_chunk(
                         batch_id: asm.batch_id.clone(),
                         batch_index: asm.batch_index,
                         batch_total: asm.batch_total,
+                        channel_label: Some("内置加密应急通道".to_string()),
+                        status_detail: Some("正在通过内置 AES-256 加密信令接收…".to_string()),
                     },
                 );
             }
         }
         if asm.end_signaled && asm.received_chunks.len() == asm.total_chunks as usize {
             ready_to_finalize = true;
+        }
+    } else {
+        // v0.38.0 Bug #2 FIX: Buffer early out-of-order BinChunks (e.g. 0.piece arriving ahead of ChunkStart!)
+        let entry = orphan_chunks.entry(transfer_uuid.clone()).or_default();
+        if entry.len() < 64 && !entry.iter().any(|(i, _, _)| *i == chunk_index) {
+            entry.push((chunk_index, data.to_vec(), Instant::now()));
         }
     }
 
@@ -7090,6 +7866,7 @@ async fn handle_legacy_chunk_envelope(
     cipher_key: &[u8; 32],
     env: RoomEnvelope,
     assemblies: &mut HashMap<String, IncomingAssembly>,
+    orphan_chunks: &mut HashMap<String, Vec<(u32, Vec<u8>, Instant)>>,
 ) {
     let my_id = state.p2p_state.profile.read().device_id.clone();
     match env {
@@ -7118,14 +7895,13 @@ async fn handle_legacy_chunk_envelope(
                     return;
                 }
             }
-            // If Sender seamlessly switched from Stream/UDP to the 96KB E2EE MQTT fast lane using the same transfer_id,
-            // retire the pending stream entry so there is ZERO conflict!
             if let Some(old_stream) = state.stream_receives.write().remove(&transfer_id) {
                 old_stream.finalized.store(true, Ordering::SeqCst);
                 let pdir = resume_cache_dir(state).join(format!("pipe_{}", old_stream.resume_key));
                 let _ = std::fs::remove_dir_all(&pdir);
             }
             if !state.p2p_state.is_sender_allowed(&sender_id, &sender_name) {
+                orphan_chunks.remove(&transfer_id);
                 let rej = RoomEnvelope::ChunkStatus {
                     transfer_id,
                     target_sender_id: sender_id,
@@ -7135,7 +7911,7 @@ async fn handle_legacy_chunk_envelope(
                     missing_chunks: Vec::new(),
                     have_chunks: Vec::new(),
                     received_bytes: 0,
-                    error: Some("对方未勾选本设备，已拒绝接收".to_string()),
+                    error: Some("对方尚未勾选信任本设备，已拒绝接收（请在对方设备列表中勾选确认）".to_string()),
                     notice: None,
                 };
                 if let Ok(pkt) = encrypt_envelope(cipher_key, &rej) {
@@ -7146,6 +7922,7 @@ async fn handle_legacy_chunk_envelope(
             if let Some((done_bytes, _, done_notice, _)) =
                 state.completed_streams.read().get(&transfer_id).cloned()
             {
+                orphan_chunks.remove(&transfer_id);
                 let ack = RoomEnvelope::ChunkStatus {
                     transfer_id,
                     target_sender_id: sender_id,
@@ -7170,47 +7947,67 @@ async fn handle_legacy_chunk_envelope(
                 return;
             }
             if !assemblies.contains_key(&transfer_id) {
-                assemblies.insert(
-                    transfer_id.clone(),
-                    IncomingAssembly {
-                        sender_id,
-                        sender_name,
-                        kind,
-                        file_name: file_name.clone(),
-                        total_bytes,
-                        total_chunks,
-                        expected_sha256: sha256,
-                        is_auto_sync,
-                        batch_id: batch_id.clone(),
-                        batch_index,
-                        batch_total,
-                        target_dir,
-                        rel_path,
-                        end_signaled: false,
-                        received_chunks: HashMap::new(),
-                        received_bytes: 0,
-                        started_at: Instant::now(),
-                        last_status_push: Instant::now()
-                            .checked_sub(Duration::from_secs(1))
-                            .unwrap_or_else(Instant::now),
-                    },
-                );
+                let mut asm = IncomingAssembly {
+                    sender_id,
+                    sender_name,
+                    kind: kind.clone(),
+                    file_name: file_name.clone(),
+                    total_bytes,
+                    total_chunks,
+                    expected_sha256: sha256,
+                    is_auto_sync,
+                    batch_id: batch_id.clone(),
+                    batch_index,
+                    batch_total,
+                    target_dir,
+                    rel_path,
+                    end_signaled: false,
+                    received_chunks: HashMap::new(),
+                    received_bytes: 0,
+                    started_at: Instant::now(),
+                    last_status_push: Instant::now()
+                        .checked_sub(Duration::from_secs(1))
+                        .unwrap_or_else(Instant::now),
+                };
+                if let Some(early) = orphan_chunks.remove(&transfer_id) {
+                    for (cidx, cbytes, _) in early {
+                        if !asm.received_chunks.contains_key(&cidx) {
+                            asm.received_bytes += cbytes.len() as u64;
+                            if kind == "file" {
+                                persist_resume_piece_to_disk(state, &transfer_id, cidx, &cbytes);
+                            }
+                            asm.received_chunks.insert(cidx, cbytes);
+                        }
+                    }
+                }
+                assemblies.insert(transfer_id.clone(), asm);
             }
             if !is_auto_sync {
+                let init_rec = assemblies
+                    .get(&transfer_id)
+                    .map(|a| a.received_bytes)
+                    .unwrap_or(0);
+                let init_pct = if total_bytes > 0 {
+                    ((init_rec as f64 / total_bytes as f64) * 99.5).min(99.5) as f32
+                } else {
+                    0.0
+                };
                 let _ = state.app_handle.emit(
                     "p2p://progress",
                     TransferProgressPayload {
                         transfer_id,
                         file_name,
                         direction: "incoming".to_string(),
-                        transferred_bytes: 0,
+                        transferred_bytes: init_rec,
                         total_bytes,
-                        percent: 0.0,
+                        percent: init_pct,
                         speed_bps: 0,
                         status: "transferring".to_string(),
                         batch_id,
                         batch_index,
                         batch_total,
+                        channel_label: Some("内置加密应急通道".to_string()),
+                        status_detail: Some("正在通过内置 AES-256 加密信令接收…".to_string()),
                     },
                 );
             }
@@ -7360,6 +8157,7 @@ async fn handle_legacy_chunk_envelope(
             .await;
         }
         RoomEnvelope::ChunkCancel { transfer_id, .. } => {
+            orphan_chunks.remove(&transfer_id);
             if let Some(asm) = assemblies.remove(&transfer_id) {
                 cleanup_resume_pieces_on_disk(state, &transfer_id);
                 let _ = state.app_handle.emit(
@@ -7376,12 +8174,100 @@ async fn handle_legacy_chunk_envelope(
                         batch_id: asm.batch_id,
                         batch_index: asm.batch_index,
                         batch_total: asm.batch_total,
+                        channel_label: Some("内置加密应急通道".to_string()),
+                        status_detail: None,
                     },
                 );
             }
         }
         _ => {}
     }
+}
+
+/// Live Network, NAT Type, 10-Server STUN Pool & 7-Platform Global Relay Pool Diagnostic Command (v0.38.0)
+#[tauri::command]
+pub async fn diagnose_network_and_relays(
+    cloud: tauri::State<'_, Arc<CloudRoomState>>,
+) -> Result<NetworkDiagnosticReport, String> {
+    let cfg = cloud.settings_state.get();
+    let lan_only = cfg.lan_only_mode;
+    let byo_provider = CustomRelayConfig::from_settings(&cfg)
+        .map(|c| c.provider_display_name().to_string());
+    let mqtt_connected = cloud.is_connected();
+    let mqtt_endpoint = cloud.relay_endpoint.read().clone();
+
+    let (stun, relays) = tokio::join!(
+        udp_p2p::probe_stun_and_nat_type(!lan_only),
+        async {
+            if lan_only {
+                Vec::new()
+            } else {
+                probe_global_relay_pool(true).await
+            }
+        }
+    );
+
+    let ok_relays = relays.iter().filter(|r| r.ok).count();
+    let ok_stuns = stun.servers.iter().filter(|s| s.ok).count();
+
+    let summary_zh = if lan_only {
+        format!(
+            "当前已开启「仅限局域网直连」：STUN 可达 {}/{}，已按隐私设置跳过公网中转池探测。",
+            ok_stuns,
+            stun.servers.len()
+        )
+    } else if stun.udp_punch_ready && ok_relays > 0 {
+        format!(
+            "跨网状态极佳：本机支持 UDP 打洞直连（{} 个 STUN 响应），且 {} 个全球加密中转节点随时待命兜底。",
+            ok_stuns, ok_relays
+        )
+    } else if ok_relays > 0 {
+        if stun.vpn_proxy_detected {
+            format!(
+                "检测到代理/VPN 网卡（{}），UDP 打洞可能受限，但已有 {} 个全球加密中转节点毫秒连通，传输将自动热切最优节点。",
+                stun.vpn_interface_hint.as_deref().unwrap_or("VPN"),
+                ok_relays
+            )
+        } else {
+            format!(
+                "本机为对称型/受限 NAT，但已有 {} 个全球加密中转节点毫秒连通，跨网传输将自动走 4 路并发加密中转池。",
+                ok_relays
+            )
+        }
+    } else {
+        "告警：本机暂时无法连通任何全球公共中转节点，请检查外网连接或 VPN 代理设置（50MB 以内仍可走内置加密信令应急通道）。".to_string()
+    };
+
+    let summary_en = if lan_only {
+        format!(
+            "LAN-Only privacy mode active: {}/{} STUN reachable; public relay pool skipped.",
+            ok_stuns,
+            stun.servers.len()
+        )
+    } else if stun.udp_punch_ready && ok_relays > 0 {
+        format!(
+            "Optimal cross-network readiness: UDP hole punching supported ({} STUN ok) + {} global encrypted relays ready.",
+            ok_stuns, ok_relays
+        )
+    } else if ok_relays > 0 {
+        format!(
+            "UDP hole punching restricted ({}); {} global encrypted relay node(s) online for automatic failover.",
+            stun.nat_type, ok_relays
+        )
+    } else {
+        "Warning: No global public relays reachable from this device — check network/VPN (built-in E2EE MQTT handles <=50MB).".to_string()
+    };
+
+    Ok(NetworkDiagnosticReport {
+        stun,
+        relays,
+        mqtt_connected,
+        mqtt_endpoint,
+        lan_only_mode: lan_only,
+        byo_provider,
+        summary_zh,
+        summary_en,
+    })
 }
 
 #[tauri::command]
@@ -7552,19 +8438,48 @@ mod tests {
     }
 
     #[test]
-    fn test_adaptive_host_ranking_and_proto_ver_gate() {
+    fn test_adaptive_host_ranking_and_dual_end_intersection() {
         let stats = RelayHostStats::new();
-        // Pre-v0.28 peer (allow_post_download_hosts=false) MUST NOT receive temp.sh (#0)
-        let legacy_order = stats.ranked_hosts(0, None, false);
-        assert!(!legacy_order.contains(&0));
-        assert_eq!(legacy_order.len(), 2);
-
-        // v0.28+ peer (allow_post_download_hosts=true) gets temp.sh (#0) first; penalizing #1 drops it to tail
-        stats.record_success(0, 300);
+        stats.record_success(0, 120);
         stats.record_failure(1, false);
-        let v2_order = stats.ranked_hosts(0, None, true);
-        assert_eq!(v2_order[0], 0);
-        assert_eq!(*v2_order.last().unwrap(), 1);
+        let order = stats.ranked_hosts(0, None, Some(&[0, 2, 1]));
+        assert_eq!(order[0], 0);
+        assert!(
+            order.iter().position(|&h| h == 2).unwrap()
+                < order.iter().position(|&h| h == 1).unwrap()
+        );
+
+        let s_ok = vec![
+            RelayProbeScore {
+                host_idx: 5,
+                latency_ms: 60,
+            },
+            RelayProbeScore {
+                host_idx: 0,
+                latency_ms: 80,
+            },
+            RelayProbeScore {
+                host_idx: 1,
+                latency_ms: 150,
+            },
+        ];
+        let r_ok = vec![
+            RelayProbeScore {
+                host_idx: 1,
+                latency_ms: 90,
+            },
+            RelayProbeScore {
+                host_idx: 0,
+                latency_ms: 210,
+            },
+        ];
+        let inter = intersect_relay_probes(&s_ok, &r_ok, 4);
+        assert_eq!(inter.len(), 2);
+        assert_eq!(inter[0], (1, 240));
+        assert_eq!(inter[1], (0, 290));
+
+        let legacy = intersect_relay_probes(&s_ok, &[], 3);
+        assert_eq!(legacy[0], (5, 60));
     }
 
     #[test]
@@ -7577,7 +8492,13 @@ mod tests {
             alternate_same_cluster_endpoint("wss://broker.emqx.io:8084/mqtt").as_deref(),
             Some("mqtts://broker.emqx.io:8883")
         );
-        assert_eq!(compute_pipeline_piece_size(4_000_000), 512 * 1024);
-        assert_eq!(compute_pipeline_piece_size(20_000_000), 1024 * 1024);
+        assert_eq!(
+            alternate_same_cluster_endpoint("mqtts://test.mosquitto.org:8883").as_deref(),
+            Some("wss://test.mosquitto.org:8081")
+        );
+        assert_eq!(compute_pipeline_piece_size(2_000_000), 256 * 1024);
+        assert_eq!(compute_pipeline_piece_size(12_000_000), 512 * 1024);
+        assert_eq!(compute_pipeline_piece_size(80_000_000), 1024 * 1024);
+        assert_eq!(compute_pipeline_piece_size(300_000_000), 2 * 1024 * 1024);
     }
 }

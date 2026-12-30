@@ -32,7 +32,13 @@ export interface AppSettings {
   auto_apply_clipboard?: boolean;
   auto_sync_clipboard?: boolean;
   lan_only_mode?: boolean;
-  custom_relay_provider?: "none" | "cloudflare_r2" | "aliyun_oss" | "s3_custom";
+  custom_relay_provider?:
+    | "none"
+    | "cloudflare_r2"
+    | "aliyun_oss"
+    | "aws_s3"
+    | "backblaze_b2"
+    | "s3_custom";
   custom_s3_endpoint?: string;
   custom_s3_bucket?: string;
   custom_s3_region?: string;
@@ -242,6 +248,50 @@ export interface TransferProgressPayload {
   batch_id?: string | null;
   batch_index?: number | null;
   batch_total?: number | null;
+  channel_label?: string | null;
+  status_detail?: string | null;
+}
+
+export interface StunServerProbeResult {
+  host_port: string;
+  label: string;
+  region: "cn" | "global" | "dynamic" | string;
+  ok: boolean;
+  latency_ms?: number | null;
+  mapped_addr?: string | null;
+  error?: string | null;
+}
+
+export interface StunDiagnosticReport {
+  nat_type: "cone" | "symmetric" | "restricted" | "blocked" | string;
+  nat_label_zh: string;
+  nat_label_en: string;
+  udp_punch_ready: boolean;
+  public_ip?: string | null;
+  vpn_proxy_detected: boolean;
+  vpn_interface_hint?: string | null;
+  used_dynamic_fallback: boolean;
+  servers: StunServerProbeResult[];
+}
+
+export interface RelayHostProbeDetail {
+  host_idx: number;
+  name: string;
+  region: string;
+  ok: boolean;
+  latency_ms?: number | null;
+  error?: string | null;
+}
+
+export interface NetworkDiagnosticReport {
+  stun: StunDiagnosticReport;
+  relays: RelayHostProbeDetail[];
+  mqtt_connected: boolean;
+  mqtt_endpoint: string;
+  lan_only_mode: boolean;
+  byo_provider?: string | null;
+  summary_zh: string;
+  summary_en: string;
 }
 
 export type DrawTool =

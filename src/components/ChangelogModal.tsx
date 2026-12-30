@@ -35,7 +35,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.37.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.38.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>跨网四级智能传输引擎大重构（「毫秒探针 + 实时热切换 + 精准归因提示」架构）</strong>：① <strong>彻底打通 STUN + UDP 打洞直连</strong>：修复 <code>v0.37.0</code> 发送端 <code>1100ms</code> 过早超时跳过 UDP 打洞的致命竞态（升级至 3800ms 智能等待，局域网仍 15ms 秒退、跨网等齐对端候选即刻双向开打），扩展内置 <strong>10 个国内外实测存活 STUN 服务器池</strong>（国内：芒果TV / 小米 / Bilibili / 斗鱼；国际：Cloudflare / FreeSWITCH / Twilio / Google ×2 / Internetcalls）并内置<strong>在线动态平替拉取机制</strong>（全不通时自动从全球 <code>always-online-stun</code> CDN 拉取最新节点，不让用户干等）；② <strong>全球 7 平台多区域加密中转池 + 双端毫秒并发探针 + 传输中断点热切换</strong>：实测验证并内置 7 个跨洲临时密文中转平台（<code>envs.sh</code>、<code>tmpfile.link</code>、<code>paste.c-net.org</code>、<code>transfer.whalebone.io</code>、<code>ntfy.sh</code>、<code>tmpfiles.org</code>、<code>litterbox.catbox.moe</code>），发送与接收双方并发毫秒探针后自动求交集 <code>发送方可达 ∩ 接收方可达</code> 并按双端总延迟择优（完美应对国内/海外地域差异与不对称 VPN），单分片一旦遭遇 429/超时/下载失败立即热切换至下一个健康节点续传；同时针对 <code>&lt;= 4MB</code> 文件改用 256KB 分片让进度条秒启；③ <strong>根治内置 MQTT 应急通道 <code>0.piece</code> 丢片与拥塞死锁</strong>：接收端新增早到分片 <code>orphan_chunks</code> 缓冲区杜绝 <code>0.piece</code> 早于 <code>ChunkStart</code> 到达被静默丢弃，发送端改为严格顺序背压发送 + 24KB EMQX 友好分片 + 6s 自适应回执，并新增 <strong>Mosquitto TLS (8883)</strong> 备用节点与 <strong>AWS S3 / Backblaze B2</strong> 自有云预设。
+                  </li>
+                  <li>
+                    <strong>实时传输通道徽章、防假死进度播报 &amp; 设置窗「网络穿透与全球中转节点实测」</strong>：传输进度条新增实时生效通道徽章（局域网直连 / UDP 打洞直连 / 加密中转节点 / 自有云 / 内置应急通道）及阶段播报（清晰告知当前在探测、打洞、热切换或等对端应答及原因，绝不误以为死机）；异常时给出<strong>三方精准归因</strong>（明确区分本机网络/VPN 异常、对方设备网络异常、地域/VPN 节点错位或平台波动）；设置窗新增一键「立即实测」面板，可视化展示本机 NAT 类型、VPN 虚拟网卡检测及 10 个 STUN + 7 个中转平台实时毫秒延迟；全套架构原理解析同步写入《使用说明》。
+                  </li>
+                  <li>
+                    <strong>核心安全加固升级（首次陌生设备白名单信任 + 局域网口令鉴权）</strong>：① 陌生新设备首次上线默认<strong>未勾选（未信任）</strong>，并在接收端内核严格拒收未信任设备的任何文件与剪贴板推送，需用户手动勾选一次确认后才开启互传（此前已勾选的自己设备永久保持勾选不受打扰），设置窗新增弱口令安全提示；② 同局域网直传端口（<code>53319</code>）新增基于配对口令派生的 <code>X-Cinee-Auth</code> 鉴权令牌校验，防止公共 Wi-Fi 下陌生人未持口令乱推文件或篡改剪贴板。
+                  </li>
+                  <li>
+                    <strong>界面细节精修（进度条无缝流动、恢复激活框彩色流动边、修复深色主题数字框白块）</strong>：① 修复进度条渐变在 <code>37.5% → 50%</code> 处紫跳青硬接缝，重构为 100% 对称回文波浪实现丝滑无接缝缓慢流动；② 恢复双方已激活设备框、实时共享剪贴板及输入框的彩色流动渐变边框（保持双层 <code>padding-box / border-box</code> 零裁切底边，最小化至托盘时自动暂停保持 0% 待机 GPU 占用）；③ 修复「软件设置 → 收发记录最多显示条数」在深色模式下原生数字微调箭头呈现刺眼白色方块的问题，升级为与主题完全融合的自定义 <code>− / +</code> 步进控件。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.37.0</h4>
                 <ul>
                   <li>
                     <strong>跨网传输 &amp; UDP 打洞核心算法深度攻坚修复</strong>：① 彻底定位并修复 Windows 上 STUN 因已停服节点返回 ICMP Port Unreachable 触发 <code>WSAECONNRESET (10054)</code> 导致打洞 100% 中断的致命根因——在 Windows 底层通过 <code>WSAIoctl(SIO_UDP_CONNRESET = FALSE)</code> 禁用 UDP 连接重置异常、替换全部存活低延迟 STUN 节点（含 <code>stun.chat.bilibili.com:3478</code> / <code>stun.nextcloud.com:443</code> / <code>stun.cloudflare.com:3478</code> / <code>stun.l.google.com:19302</code>），升级 4MB UDP 套接字收发缓冲、双向 <code>PUNCH_ACK</code> 确认（消除单向死锁）、批量非阻塞收包与 512KB 顺序流式写盘（消除 Windows 15.6ms 休眠限速）；② 接收端并发执行 650ms 局域网反向拉取竞速与 STUN 探测并自动识别同公网 IP NAT 回环场景；③ 彻底淘汰已失效的 <code>temp.sh</code> / <code>tmpfiles</code> / <code>litterbox</code> 20 秒无效重试，未配置自有 R2/OSS 时 50MB 以内自动零等待切入全新升级的 <strong>96KB 分片 / 12–32 滑动窗口 / 2ms 节拍端到端加密高速通道</strong>。
@@ -725,7 +743,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.37.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.38.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>4-Tier Smart Cross-Network Engine Overhaul (Millisecond Probe · Live Failover · 3-Way Attribution)</strong>: (1) <strong>Unlocked True STUN + UDP Hole Punching</strong>: Fixed the <code>1100 ms</code> sender timeout race that prematurely skipped UDP punching in v0.37.0 (raised to 3800 ms with instant 15 ms LAN early-exit), expanded to a verified <strong>10-server China + Global STUN pool</strong> (HiTV, Xiaomi, Bilibili, Douyu, Cloudflare, FreeSWITCH, Twilio, Google ×2, Internetcalls) with <strong>dynamic online STUN fallback discovery</strong> from global CDN if all 10 fail; (2) <strong>7-Platform Multi-Region Global Encrypted Relay Pool with Dual-End Millisecond Probe &amp; Live Per-Piece Failover</strong>: Live-verified 7 cross-region encrypted blob hosts (<code>envs.sh</code>, <code>tmpfile.link</code>, <code>paste.c-net.org</code>, <code>transfer.whalebone.io</code>, <code>ntfy.sh</code>, <code>tmpfiles.org</code>, <code>litterbox.catbox.moe</code>), intersecting <code>Sender_OK ∩ Receiver_OK</code> ranked by combined RTT (handling China/overseas &amp; asymmetric VPNs cleanly) with instant per-piece hot-failover on 429/timeouts and faster 256 KB pieces for &lt;=4 MB files; (3) <strong>Fixed Built-In E2EE MQTT Emergency Lane</strong>: Added an <code>orphan_chunks</code> early-arrival buffer (eliminating <code>0.piece</code> race drops), strictly sequential awaited publishing with 24 KB broker-friendly chunks &amp; 6 s adaptive ACK, plus <strong>Mosquitto TLS (8883)</strong> and <strong>AWS S3 / Backblaze B2</strong> BYO presets.
+                  </li>
+                  <li>
+                    <strong>Live Channel Badges, Phase Narration &amp; Settings Live Network Diagnostic Panel</strong>: Active progress banners show the live transport badge (LAN Direct / UDP Hole Punch / Encrypted Relay / BYO Cloud / Emergency Lane) and clear real-time narration explaining every wait or node switch so the app never looks frozen; failures surface 3-way attribution (Local/VPN vs. Peer vs. Regional/VPN Mismatch); Settings adds a one-click <em>Run Probe</em> panel showing NAT type, VPN adapter hints, and real-time ms latency chips for all 10 STUN + 7 relay nodes, fully documented in the User Guide.
+                  </li>
+                  <li>
+                    <strong>Core Security Hardening (First-Contact Opt-In Consent &amp; LAN Passphrase Auth)</strong>: Brand-new unseen devices now default to <strong>unchecked (untrusted)</strong> and are rejected at the receiver kernel until explicitly trusted with one click (existing trusted devices stay remembered); added weak passphrase warnings in Settings; added passphrase-derived <code>X-Cinee-Auth</code> header verification to LAN HTTP transfers on port <code>53319</code> to block unauthorized public Wi-Fi pushes.
+                  </li>
+                  <li>
+                    <strong>UI Polish (Seamless Progress Wave, Restored Flowing Borders &amp; Dark Stepper Control)</strong>: Replaced the abrupt purple-to-cyan seam on progress bars with a 100% symmetric palindrome flowing wave; restored smooth flowing colorful borders on mutually active peer cards, Live Shared Clipboard, and composer boxes (zero bottom-edge clipping, 0% GPU when hidden to tray); replaced the harsh white native number spin-button in Settings with a theme-matched <code>− / +</code> stepper.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.37.0</h4>
                 <ul>
                   <li>
                     <strong>Cross-Network Transfer &amp; UDP Hole Punching Core Fix</strong>: (1) Fixed Windows STUN failing 100% due to dead STUN ICMP Port Unreachable triggering <code>WSAECONNRESET (10054)</code> by disabling <code>SIO_UDP_CONNRESET</code> via <code>WSAIoctl</code>, switching to verified low-latency STUN servers (<code>bilibili</code> / <code>nextcloud</code> / <code>cloudflare</code> / <code>google</code>), tuning 4 MB UDP socket buffers, adding deadlock-free bidirectional <code>PUNCH_ACK</code> proof, non-blocking batch draining, and 512 KB sequential disk writes; (2) Concurrent 650 ms Reverse LAN Pull race + STUN discovery with same-public-IP NAT hairpinning detection; (3) Retired dead <code>temp.sh</code> / <code>tmpfiles</code> / <code>litterbox</code> 20s retry loops in favor of an instant upgraded <strong>96 KB / 12–32 window / 2 ms-pacing strict-ACK E2EE fast lane</strong> (up to 50 MB) when UDP cannot traverse hairpin/symmetric NAT and no BYO R2/OSS is configured.

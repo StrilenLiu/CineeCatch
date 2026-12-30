@@ -312,6 +312,12 @@ pub struct TransferProgressPayload {
     pub batch_index: Option<u32>,
     #[serde(default)]
     pub batch_total: Option<u32>,
+    /// v0.38.0: Live transport channel badge (e.g. "局域网直连", "UDP 打洞直连", "加密中转 · envs.sh", "内置加密应急通道")
+    #[serde(default)]
+    pub channel_label: Option<String>,
+    /// v0.38.0: Real-time phase narration telling the user what it's doing/waiting for & why (prevents "frozen" anxiety!)
+    #[serde(default)]
+    pub status_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,8 +420,10 @@ pub struct P2pState {
     pub last_clipboard_fingerprint: RwLock<String>,
     pub last_clipboard_seq: RwLock<Option<u32>>,
     pub suppress_auto_sync_until: RwLock<Instant>,
-    /// Only peers checked by the user in AirSync participate in real-time shared clipboard!
+    /// Only peers checked by the user in AirSync participate in real-time shared clipboard & incoming reception!
     pub selected_sync_peers: RwLock<HashSet<String>>,
+    /// Becomes true once persisted trusted peers are loaded or frontend syncs peer list (enables first-contact allowlist!)
+    pub sync_peers_initialized: std::sync::atomic::AtomicBool,
     /// Peers explicitly UNCHECKED by this device (broadcast in Presence/UDP so unchecked peers cannot see us!)
     pub blocked_peers: RwLock<HashSet<String>>,
     pub active_controls: RwLock<HashMap<String, watch::Sender<TransferControl>>>,
@@ -899,6 +907,7 @@ impl P2pState {
         };
 
         let loaded_history = crate::storage::load_transfer_history_disk(&app_handle);
+        let (persisted_trusted, has_trusted_store) = load_trusted_peers_disk(&app_handle);
 
         Arc::new(Self {
             profile: RwLock::new(profile),
@@ -908,7 +917,8 @@ impl P2pState {
             last_clipboard_fingerprint: RwLock::new(init_fp),
             last_clipboard_seq: RwLock::new(init_seq),
             suppress_auto_sync_until: RwLock::new(Instant::now()),
-            selected_sync_peers: RwLock::new(HashSet::new()),
+            selected_sync_peers: RwLock::new(persisted_trusted),
+            sync_peers_initialized: std::sync::atomic::AtomicBool::new(has_trusted_store),
             blocked_peers: RwLock::new(HashSet::new()),
             active_controls: RwLock::new(HashMap::new()),
             active_lan_remotes: RwLock::new(HashMap::new()),
@@ -1009,14 +1019,19 @@ impl P2pState {
         peer_blocked.contains(&my_key)
     }
 
-    /// Strict ironclad receiver-side privacy guard (Item #3):
-    /// Rejects incoming files or clipboard pushes from ANY device that this device has unchecked!
+    /// Compute deterministic LAN passphrase auth token (Option B Security #2):
+    /// Prevents strangers on shared public Wi-Fi from pushing files/clipboard to port 53319 without knowing the passphrase!
+    pub fn expected_lan_auth_token(&self) -> String {
+        let pass = self.settings_state.get().saved_room_passphrase;
+        compute_lan_auth_token(&pass)
+    }
+
+    /// Strict ironclad receiver-side privacy guard (v0.38.0 Option B Security #1 — First-Contact Allowlist!):
+    /// 1. Always rejects any explicitly unchecked/blocked device.
+    /// 2. Rejects any brand-new unknown device that has NOT been explicitly trusted/checked by the user!
     pub fn is_sender_allowed(&self, sender_id: &str, sender_name: &str) -> bool {
-        let blocked = self.blocked_peers.read();
-        if blocked.is_empty() {
-            return true;
-        }
         let sid = sender_id.trim();
+        let blocked = self.blocked_peers.read();
         if !sid.is_empty() && blocked.contains(sid) {
             return false;
         }
@@ -1025,6 +1040,22 @@ impl P2pState {
             && blocked.iter().any(|k| k.starts_with(&name_prefix))
         {
             return false;
+        }
+        drop(blocked);
+
+        // Mobile Web Portal (opened deliberately on LAN with optional PIN) uses empty/portal sender_id
+        if sid.is_empty() || sid == "mobile-web-portal" {
+            return true;
+        }
+
+        // First-contact opt-in allowlist: once trusted peer state is initialized (from disk or UI),
+        // unknown new devices MUST be explicitly checked once before they can push files or overwrite clipboard!
+        if self
+            .sync_peers_initialized
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let selected = self.selected_sync_peers.read();
+            return selected.contains(sid);
         }
         true
     }
@@ -1427,12 +1458,98 @@ async fn handle_lan_pull_done(
     StatusCode::OK
 }
 
+/// Deterministic LAN passphrase auth token (32 hex chars of SHA-256)
+pub fn compute_lan_auth_token(passphrase: &str) -> String {
+    let trimmed = passphrase.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut h = Sha256::new();
+    h.update(b"CineeCatch-LAN-AUTH-v1|");
+    h.update(trimmed.as_bytes());
+    hex::encode(h.finalize())[..32].to_string()
+}
+
+fn trusted_peers_store_path(app_handle: &AppHandle) -> PathBuf {
+    let dir = app_handle
+        .path()
+        .app_config_dir()
+        .or_else(|_| app_handle.path().app_data_dir())
+        .unwrap_or_else(|_| std::env::temp_dir().join("cineecatch_cfg"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("trusted_peers_v1.json")
+}
+
+fn load_trusted_peers_disk(app_handle: &AppHandle) -> (HashSet<String>, bool) {
+    let path = trusted_peers_store_path(app_handle);
+    if !path.exists() {
+        return (HashSet::new(), false);
+    }
+    let set = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default();
+    (set, true)
+}
+
+fn save_trusted_peers_disk(app_handle: &AppHandle, ids: Vec<String>) {
+    let path = trusted_peers_store_path(app_handle);
+    if let Ok(json) = serde_json::to_string_pretty(&ids) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+/// Verify LAN passphrase token (`x-cinee-auth`) to stop public Wi-Fi strangers from pushing to port 53319.
+/// - If `x-cinee-auth` is present and wrong -> ALWAYS 403 Forbidden.
+/// - If `x-cinee-auth` is absent -> rejected for any non-trusted stranger; gracefully tolerated ONLY for
+///   an already explicitly user-checked legacy peer (pre-v0.38 during rolling upgrade) or LAN web portal.
+fn verify_lan_passphrase_auth(
+    state: &P2pState,
+    headers: &HeaderMap,
+    sender_id: &str,
+) -> Result<(), (StatusCode, String)> {
+    let expected = state.expected_lan_auth_token();
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let provided = headers
+        .get("x-cinee-auth")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    if !provided.is_empty() {
+        if provided == expected {
+            return Ok(());
+        }
+        return Err((
+            StatusCode::FORBIDDEN,
+            "配对口令不匹配，已拒绝局域网传输（公共 Wi-Fi 安全保护）".to_string(),
+        ));
+    }
+    let sid = sender_id.trim();
+    if sid.is_empty() || sid == "mobile-web-portal" {
+        return Ok(());
+    }
+    if state.selected_sync_peers.read().contains(sid) {
+        return Ok(());
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        "局域网口令校验未通过（缺少配对口令凭证或未信任该设备）".to_string(),
+    ))
+}
+
 /// Bidirectional LAN remote cancel endpoint (v0.32.0):
 /// Allows either peer to immediately stop an active LAN transfer & clear progress bars on both ends.
 async fn handle_remote_cancel(
     State(state): State<Arc<P2pState>>,
     AxumPath(transfer_id): AxumPath<String>,
+    headers: HeaderMap,
 ) -> StatusCode {
+    if verify_lan_passphrase_auth(&state, &headers, "").is_err() {
+        return StatusCode::FORBIDDEN;
+    }
     state.set_control(&transfer_id, TransferControl::Stopped);
     state.remove_lan_pull(&transfer_id);
     state.active_lan_remotes.write().remove(&transfer_id);
@@ -1451,6 +1568,8 @@ async fn handle_remote_cancel(
             batch_id: None,
             batch_index: None,
             batch_total: None,
+            channel_label: Some("局域网直连".to_string()),
+            status_detail: None,
         },
     );
     StatusCode::OK
@@ -1460,8 +1579,12 @@ async fn handle_remote_cancel(
 async fn handle_remote_control(
     State(state): State<Arc<P2pState>>,
     AxumPath(transfer_id): AxumPath<String>,
+    headers: HeaderMap,
     Json(req): Json<RemoteControlRequest>,
 ) -> StatusCode {
+    if verify_lan_passphrase_auth(&state, &headers, "").is_err() {
+        return StatusCode::FORBIDDEN;
+    }
     match req.action.as_str() {
         "pause" => {
             state.set_control(&transfer_id, TransferControl::Paused);
@@ -1485,6 +1608,8 @@ async fn handle_remote_control(
                         batch_id: req.batch_id,
                         batch_index: None,
                         batch_total: None,
+                        channel_label: Some("局域网直连".to_string()),
+                        status_detail: Some("对方已暂停传输".to_string()),
                     },
                 );
             }
@@ -1512,6 +1637,8 @@ async fn handle_remote_control(
                         batch_id: req.batch_id,
                         batch_index: None,
                         batch_total: None,
+                        channel_label: Some("局域网直连".to_string()),
+                        status_detail: None,
                     },
                 );
             }
@@ -1535,6 +1662,8 @@ async fn handle_remote_control(
                     batch_id: req.batch_id.clone(),
                     batch_index: None,
                     batch_total: None,
+                    channel_label: Some("局域网直连".to_string()),
+                    status_detail: None,
                 },
             );
             if let Some(bid) = req.batch_id {
@@ -1556,11 +1685,16 @@ fn spawn_notify_lan_remote_control(
         let tid = transfer_id.to_string();
         let act = action.to_string();
         let bid = batch_id.or(stored_bid);
+        let auth_tok = p2p.expected_lan_auth_token();
         tauri::async_runtime::spawn(async move {
             let url = format!("http://{}:{}/api/v1/control/{}", ip, port, tid);
-            let _ = shared_lan_http_client()
+            let mut req = shared_lan_http_client()
                 .post(&url)
-                .timeout(Duration::from_millis(1200))
+                .timeout(Duration::from_millis(1200));
+            if !auth_tok.is_empty() {
+                req = req.header("x-cinee-auth", auth_tok);
+            }
+            let _ = req
                 .json(&RemoteControlRequest {
                     action: act,
                     batch_id: bid,
@@ -1708,11 +1842,12 @@ async fn handle_clipboard_push(
         (prof.pin_code.clone(), prof.auto_apply_clipboard)
     };
     verify_pin_or_query(&headers, None, &expected_pin)?;
+    verify_lan_passphrase_auth(&state, &headers, &payload.sender_id)?;
 
     if !state.is_sender_allowed(&payload.sender_id, &payload.sender_name) {
         return Err((
             StatusCode::FORBIDDEN,
-            "对方未勾选本设备，已拒绝接收".to_string(),
+            "对方尚未勾选信任本设备，已拒绝接收（请在对方设备列表中勾选确认）".to_string(),
         ));
     }
 
@@ -3122,10 +3257,12 @@ async fn handle_file_upload(
         .and_then(|s| urlencoding::decode(s).ok().map(|d| d.into_owned()))
         .unwrap_or_else(|| "LAN Peer".to_string());
 
+    verify_lan_passphrase_auth(&state, &headers, &sender_id_hdr)?;
+
     if !state.is_sender_allowed(&sender_id_hdr, &sender_name) {
         return Err((
             StatusCode::FORBIDDEN,
-            "对方未勾选本设备，已拒绝接收".to_string(),
+            "对方尚未勾选信任本设备，已拒绝接收（请在对方设备列表中勾选确认）".to_string(),
         ));
     }
 
@@ -3283,6 +3420,8 @@ async fn handle_file_upload(
                     batch_id: batch_id.clone(),
                     batch_index,
                     batch_total,
+                    channel_label: Some("局域网直连".to_string()),
+                    status_detail: None,
                 },
             );
             return Err((StatusCode::GONE, "Cancelled".to_string()));
@@ -3308,6 +3447,8 @@ async fn handle_file_upload(
                         batch_id: batch_id.clone(),
                         batch_index,
                         batch_total,
+                        channel_label: Some("局域网直连".to_string()),
+                        status_detail: None,
                     },
                 );
             }
@@ -3359,6 +3500,8 @@ async fn handle_file_upload(
                                     batch_id: batch_id.clone(),
                                     batch_index,
                                     batch_total,
+                                    channel_label: Some("局域网直连".to_string()),
+                                    status_detail: None,
                                 },
                             );
                             last_emit = Instant::now();
@@ -3384,6 +3527,8 @@ async fn handle_file_upload(
                                 batch_id: batch_id.clone(),
                                 batch_index,
                                 batch_total,
+                                channel_label: Some("局域网直连".to_string()),
+                                status_detail: None,
                             },
                         );
                         return Err((StatusCode::BAD_REQUEST, format!("Stream interrupted: {}", e)));
@@ -3419,6 +3564,8 @@ async fn handle_file_upload(
                 batch_id: batch_id.clone(),
                 batch_index,
                 batch_total,
+                channel_label: Some("局域网直连".to_string()),
+                status_detail: None,
             },
         );
         return Err((
@@ -3446,6 +3593,8 @@ async fn handle_file_upload(
                     batch_id: batch_id.clone(),
                     batch_index,
                     batch_total,
+                    channel_label: Some("局域网直连".to_string()),
+                    status_detail: Some("文件 SHA-256 校验失败".to_string()),
                 },
             );
             return Err((
@@ -3546,6 +3695,8 @@ async fn handle_file_upload(
                 batch_id: batch_id.clone(),
                 batch_index,
                 batch_total,
+                channel_label: Some("局域网直连".to_string()),
+                status_detail: None,
             },
         );
 
@@ -4106,6 +4257,10 @@ async fn send_clipboard_to_peer_inner(
     if !pin_to_use.is_empty() {
         req = req.header("x-cineecatch-pin", pin_to_use);
     }
+    let auth_tok = state.expected_lan_auth_token();
+    if !auth_tok.is_empty() {
+        req = req.header("x-cinee-auth", auth_tok);
+    }
 
     let resp = req
         .send()
@@ -4342,6 +4497,8 @@ pub async fn send_file_to_peer_with_target(
                                     batch_id: feed_batch_id.clone(),
                                     batch_index,
                                     batch_total,
+                                    channel_label: Some("局域网直连".to_string()),
+                                    status_detail: None,
                                 },
                             );
                         }
@@ -4385,6 +4542,8 @@ pub async fn send_file_to_peer_with_target(
                         batch_id: feed_batch_id.clone(),
                         batch_index,
                         batch_total,
+                        channel_label: Some("局域网直连".to_string()),
+                        status_detail: None,
                     },
                 );
                 last_emit = Instant::now();
@@ -4451,6 +4610,8 @@ pub async fn send_file_to_peer_with_target(
                                             batch_id: poll_bid.clone(),
                                             batch_index,
                                             batch_total,
+                                            channel_label: Some("局域网直连".to_string()),
+                                            status_detail: None,
                                         },
                                     );
                                     if done {
@@ -4468,6 +4629,7 @@ pub async fn send_file_to_peer_with_target(
     let body_stream = tokio_stream::wrappers::ReceiverStream::new(chunk_rx);
     let url = format!("http://{}:{}/api/v1/file", ip, port);
     let client = shared_lan_http_client();
+    let auth_tok = p2p.expected_lan_auth_token();
 
     let mut req = client
         .post(&url)
@@ -4481,6 +4643,10 @@ pub async fn send_file_to_peer_with_target(
         .header("x-auto-clipboard", if is_auto_sync { "1" } else { "0" })
         .header("content-length", total_bytes.to_string())
         .body(reqwest::Body::wrap_stream(body_stream));
+
+    if !auth_tok.is_empty() {
+        req = req.header("x-cinee-auth", &auth_tok);
+    }
 
     if let Some(tid) = expected_target_id.filter(|s| !s.trim().is_empty()) {
         req = req.header("x-target-id", tid);
@@ -4521,10 +4687,15 @@ pub async fn send_file_to_peer_with_target(
                     // Synchronously notify receiver over LAN HTTP so receiver clears its progress bar immediately!
                     let control_url = format!("http://{}:{}/api/v1/control/{}", ip, port, transfer_id);
                     let bid_for_stop = batch_id.clone();
+                    let stop_auth = auth_tok.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = shared_lan_http_client()
+                        let mut r = shared_lan_http_client()
                             .post(&control_url)
-                            .timeout(Duration::from_millis(1200))
+                            .timeout(Duration::from_millis(1200));
+                        if !stop_auth.is_empty() {
+                            r = r.header("x-cinee-auth", stop_auth);
+                        }
+                        let _ = r
                             .json(&RemoteControlRequest {
                                 action: "stop".to_string(),
                                 batch_id: bid_for_stop,
@@ -4546,6 +4717,8 @@ pub async fn send_file_to_peer_with_target(
                             batch_id: batch_id.clone(),
                             batch_index,
                             batch_total,
+                            channel_label: Some("局域网直连".to_string()),
+                            status_detail: None,
                         },
                     );
                     return Err("传输已停止".to_string());
@@ -4581,6 +4754,8 @@ pub async fn send_file_to_peer_with_target(
                 batch_id: batch_id.clone(),
                 batch_index,
                 batch_total,
+                channel_label: Some("局域网直连".to_string()),
+                status_detail: None,
             },
         );
         return Err("对方已停止传输".to_string());
@@ -4631,6 +4806,8 @@ pub async fn send_file_to_peer_with_target(
                 batch_id: batch_id.clone(),
                 batch_index,
                 batch_total,
+                channel_label: Some("局域网直连".to_string()),
+                status_detail: None,
             },
         );
 
@@ -4765,13 +4942,22 @@ pub fn p2p_set_sync_peers(
     peer_ids: Vec<String>,
     blocked_keys: Option<Vec<String>>,
 ) {
-    {
+    let persisted_list: Vec<String> = {
         let mut guard = p2p.selected_sync_peers.write();
         guard.clear();
         for id in peer_ids {
-            guard.insert(id);
+            if !id.trim().is_empty() {
+                guard.insert(id);
+            }
         }
-    }
+        guard.iter().cloned().collect()
+    };
+    p2p.sync_peers_initialized
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let app_for_save = p2p.app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        save_trusted_peers_disk(&app_for_save, persisted_list);
+    });
     if let Some(bkeys) = blocked_keys {
         let next_set: HashSet<String> = bkeys.into_iter().collect();
         let changed = {

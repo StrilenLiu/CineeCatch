@@ -361,10 +361,11 @@ function computeCheckedIds(deviceIds: string[]): string[] {
     if (Object.prototype.hasOwnProperty.call(prefs, id)) {
       if (prefs[id]) checked.push(id);
     } else {
-      // Brand new device never configured before: default checked once & remember
-      prefs[id] = true;
+      // v0.38.0 Security #1 (First-Contact Opt-In Consent):
+      // Brand-new unknown devices default to UNCHECKED until the user clicks once to trust!
+      // Existing previously trusted devices (prefs[id] === true) stay checked seamlessly.
+      prefs[id] = false;
       mutated = true;
-      checked.push(id);
     }
   }
   if (mutated) {
@@ -2718,11 +2719,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       )
                     ) : peerWantsMe ? (
                       <span className="peer-consent-badge invite">
-                        {lang === "zh" ? "对方已勾选 · 点此同意" : "Peer checked you · Accept"}
+                        {lang === "zh" ? "对方已勾选 · 点此同意信任" : "Peer checked you · Click to trust"}
                       </span>
                     ) : waitingForPeer ? (
                       <span className="peer-consent-badge waiting">
                         {lang === "zh" ? "等待对方勾选" : "Waiting for peer"}
+                      </span>
+                    ) : !isSelected ? (
+                      <span className="peer-consent-badge new-peer">
+                        {lang === "zh" ? "未信任 · 点此勾选开启互传" : "Untrusted · Click to trust"}
                       </span>
                     ) : null}
                   </div>
@@ -2953,6 +2958,21 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               {prog.direction === "outgoing" && activeOutgoingTarget && (
                 <span className="prog-target-tag">→ {activeOutgoingTarget}</span>
               )}
+              {prog.channel_label && (
+                <span
+                  className={`prog-channel-pill ${
+                    prog.channel_label.includes("局域网")
+                      ? "ch-lan"
+                      : prog.channel_label.includes("UDP")
+                      ? "ch-udp"
+                      : prog.channel_label.includes("应急")
+                      ? "ch-emergency"
+                      : "ch-relay"
+                  }`}
+                >
+                  {prog.channel_label}
+                </span>
+              )}
               {prog.direction === "outgoing" && transferQueue.length > 0 && (
                 <span className="queue-inline-badge">
                   <Clock size={11} />{" "}
@@ -2982,6 +3002,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               </span>
             </div>
           </div>
+
+          {prog.status_detail && (
+            <div className="prog-detail-line">{prog.status_detail}</div>
+          )}
 
           <div className="prog-track">
             <div

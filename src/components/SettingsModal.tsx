@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
+  Activity,
+  AlertTriangle,
   ArrowLeftRight,
   Bot,
   CheckCircle2,
@@ -20,6 +22,7 @@ import {
   Keyboard,
   Link2Off,
   Loader2,
+  Minus,
   Monitor,
   Palette,
   Plus,
@@ -45,6 +48,7 @@ import type {
   LocalDeviceProfile,
   LogEntry,
   MonitorInfo,
+  NetworkDiagnosticReport,
   OcrCapabilities,
   PlatformInfo,
   QrPortalInfo,
@@ -58,6 +62,7 @@ import {
   cloudLeaveRoom,
   cloudTestCustomRelay,
   copyTextToClipboard,
+  diagnoseNetworkAndRelays,
   exportAppLogsText,
   getAppLogs,
   getCacheStats,
@@ -127,13 +132,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [showPassphrase, setShowPassphrase] = useState(false);
   const [joiningRoom, setJoiningRoom] = useState(false);
 
-  // BYO Cross-Network Fallback (Cloudflare R2 / Aliyun OSS / Custom S3) state (v0.36.0 Item #1)
+  // BYO Cross-Network Fallback (Cloudflare R2 / Aliyun OSS / AWS S3 / Backblaze B2) state
   const [showS3Secret, setShowS3Secret] = useState(false);
   const [testingS3, setTestingS3] = useState(false);
   const [s3TestMsg, setS3TestMsg] = useState<{
     ok: boolean;
     text: string;
   } | null>(null);
+
+  // Live Network, NAT Type, 10-Server STUN & 7-Platform Global Relay Pool Diagnostics (v0.38.0)
+  const [diagnosingNet, setDiagnosingNet] = useState(false);
+  const [netDiag, setNetDiag] = useState<NetworkDiagnosticReport | null>(null);
+
+  const handleRunNetDiag = async () => {
+    if (diagnosingNet) return;
+    setDiagnosingNet(true);
+    try {
+      const rep = await diagnoseNetworkAndRelays();
+      setNetDiag(rep);
+    } catch (err) {
+      onToast(String(err), "error");
+    } finally {
+      setDiagnosingNet(false);
+    }
+  };
 
   // OCR Engine & AI Vision config (Moved from OcrView per Item #10)
   const [ocrCaps, setOcrCaps] = useState<OcrCapabilities | null>(null);
@@ -591,7 +613,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.37.0)
+            (v0.38.0)
           </h3>
         </div>
 
@@ -687,6 +709,162 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </div>
 
+              {/* v0.38.0 Option B Security #1: Weak Passphrase Guard Hint */}
+              {roomInput.trim().length > 0 &&
+                (roomInput.trim().length < 8 ||
+                  /^\d+$/.test(roomInput.trim())) && (
+                  <div className="weak-pass-hint">
+                    <AlertTriangle size={13} style={{ flexShrink: 0 }} />
+                    <span>
+                      {isZh
+                        ? "安全提示：当前口令偏短或为纯数字，建议改为 8 位以上字母+数字组合（或沿用系统默认随机口令）；陌生新设备首次接入默认未勾选，需手动点击同意后才允许互传。"
+                        : "Security tip: Passphrase is short or digits-only. Use 8+ alphanumeric characters; brand-new unknown devices default to untrusted until manually checked."}
+                    </span>
+                  </div>
+                )}
+
+              {/* v0.38.0: Live Network, NAT Type, 10-Server CN+Global STUN & 7-Platform Global Relay Pool Diagnostics */}
+              <div className="net-diag-card">
+                <div className="net-diag-head">
+                  <span className="net-diag-title">
+                    <Activity size={14} className="accent-icon" />
+                    {isZh
+                      ? "网络穿透与全球中转节点实测（毫秒探针）"
+                      : "NAT Traversal & Global Relay Live Probe"}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-outline btn-pill"
+                    disabled={diagnosingNet}
+                    onClick={handleRunNetDiag}
+                  >
+                    {diagnosingNet ? (
+                      <Loader2 size={13} className="spin" />
+                    ) : (
+                      <Activity size={13} />
+                    )}{" "}
+                    {diagnosingNet
+                      ? isZh
+                        ? "并发测速中…"
+                        : "Probing…"
+                      : isZh
+                      ? "立即实测"
+                      : "Run Probe"}
+                  </button>
+                </div>
+
+                {netDiag && (
+                  <div className="net-diag-body">
+                    <div
+                      className={`net-diag-summary ${
+                        netDiag.stun.udp_punch_ready
+                          ? "ok"
+                          : netDiag.relays.some((r) => r.ok)
+                          ? "warn"
+                          : "err"
+                      }`}
+                    >
+                      {isZh ? netDiag.summary_zh : netDiag.summary_en}
+                    </div>
+
+                    <div className="net-diag-meta-row">
+                      <span>
+                        <strong>{isZh ? "NAT 类型：" : "NAT Type: "}</strong>
+                        {isZh
+                          ? netDiag.stun.nat_label_zh
+                          : netDiag.stun.nat_label_en}
+                      </span>
+                      {netDiag.stun.public_ip && (
+                        <code>IP: {netDiag.stun.public_ip}</code>
+                      )}
+                      {netDiag.stun.vpn_proxy_detected && (
+                        <span className="net-diag-vpn-tag">
+                          VPN / Proxy: {netDiag.stun.vpn_interface_hint}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="net-diag-subhead">
+                      {isZh
+                        ? `STUN 穿透节点（${
+                            netDiag.stun.servers.filter((s) => s.ok).length
+                          }/${netDiag.stun.servers.length} 可达${
+                            netDiag.stun.used_dynamic_fallback
+                              ? " · 已触发在线平替"
+                              : ""
+                          }）`
+                        : `STUN Pool (${
+                            netDiag.stun.servers.filter((s) => s.ok).length
+                          }/${netDiag.stun.servers.length} OK)`}
+                    </div>
+                    <div className="net-diag-chip-grid">
+                      {netDiag.stun.servers.map((s) => {
+                        const cls = !s.ok
+                          ? "chip-bad"
+                          : (s.latency_ms ?? 999) <= 150
+                          ? "chip-good"
+                          : "chip-mid";
+                        return (
+                          <span
+                            key={s.host_port}
+                            className={`net-diag-chip ${cls}`}
+                            title={`${s.host_port} (${s.region.toUpperCase()})${
+                              s.mapped_addr ? ` → ${s.mapped_addr}` : ""
+                            }${s.error ? ` | ${s.error}` : ""}`}
+                          >
+                            <i className="net-dot" />
+                            <span className="chip-name">{s.label}</span>
+                            <span className="chip-ms">
+                              {s.ok ? `${s.latency_ms}ms` : isZh ? "超时" : "ERR"}
+                            </span>
+                          </span>
+                        );
+                      })}
+                    </div>
+
+                    {!netDiag.lan_only_mode && (
+                      <>
+                        <div className="net-diag-subhead">
+                          {isZh
+                            ? `全球多平台加密中转池（${
+                                netDiag.relays.filter((r) => r.ok).length
+                              }/${netDiag.relays.length} 可达 · 波动时自动热切换）`
+                            : `Global Encrypted Relay Pool (${
+                                netDiag.relays.filter((r) => r.ok).length
+                              }/${netDiag.relays.length} OK)`}
+                        </div>
+                        <div className="net-diag-chip-grid">
+                          {netDiag.relays.map((r) => {
+                            const cls = !r.ok
+                              ? "chip-bad"
+                              : (r.latency_ms ?? 999) <= 500
+                              ? "chip-good"
+                              : "chip-mid";
+                            return (
+                              <span
+                                key={r.name}
+                                className={`net-diag-chip ${cls}`}
+                                title={`${r.name} [${r.region}]${
+                                  r.error ? ` | ${r.error}` : ""
+                                }`}
+                              >
+                                <i className="net-dot" />
+                                <span className="chip-name">{r.name}</span>
+                                <span className="chip-ms">
+                                  {r.ok
+                                    ? `${r.latency_ms}ms`
+                                    : r.error || (isZh ? "不可达" : "ERR")}
+                                </span>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+
               {/* v0.33.0 Item #4: LAN-Only Privacy Switch — Compact Mode hides (禁用公网中转) and puts it as FIRST LINE of hover tooltip! */}
               {(() => {
                 const lanOnlyFullLabel = isZh
@@ -767,7 +945,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ? "跨网兜底账号（可选：Cloudflare R2 / 阿里云 OSS）\n仅在局域网直连和免费 UDP 打洞均未穿透当前对称 NAT 时启用。\n• Cloudflare R2（国外推荐）：每月 10GB 免费存储 + 0 出口流量费。\n• 阿里云 OSS（国内推荐）：满速按量计费，使用 OSS V4 签名。\n• 仅发送方配置即可（接收方免填账号），密文分片送达确认后自动删除不留残留。"
                     : "Optional BYO Cloud Fallback (Cloudflare R2 / Aliyun OSS)\nUsed only when LAN direct and free UDP hole punching cannot traverse symmetric NAT.\n• Cloudflare R2: 10 GB free storage + $0 egress.\n• Aliyun OSS: Full domestic China bandwidth with OSS V4 signing.\n• Sender-only config (receiver needs zero keys); encrypted pieces auto-delete upon receipt.";
                   const selectProvider = (
-                    next: "none" | "cloudflare_r2" | "aliyun_oss" | "s3_custom"
+                    next:
+                      | "none"
+                      | "cloudflare_r2"
+                      | "aliyun_oss"
+                      | "aws_s3"
+                      | "backblaze_b2"
+                      | "s3_custom"
                   ) => {
                     setS3TestMsg(null);
                     setForm((prev) => ({
@@ -778,6 +962,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           ? prev.custom_s3_region || "auto"
                           : next === "aliyun_oss" && prev.custom_s3_region === "auto"
                           ? ""
+                          : next === "aws_s3" && prev.custom_s3_region === "auto"
+                          ? "us-east-1"
+                          : next === "backblaze_b2" && prev.custom_s3_region === "auto"
+                          ? "us-west-004"
                           : prev.custom_s3_region,
                     }));
                   };
@@ -799,8 +987,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <Cloud size={14} className="accent-icon" />
                           {compactText(
                             isZh
-                              ? "跨网兜底存储账号（可选：Cloudflare R2 / 阿里云 OSS）"
-                              : "Cross-Network Fallback Storage (Optional: R2 / Aliyun OSS)"
+                              ? "跨网兜底存储账号（可选：Cloudflare R2 / 阿里云 OSS / AWS S3 / B2）"
+                              : "Cross-Network Fallback Storage (Optional: R2 / OSS / AWS S3 / B2)"
                           )}
                         </span>
                       </div>
@@ -823,6 +1011,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               label: isZh
                                 ? "阿里云 OSS (国内高速)"
                                 : "Aliyun OSS",
+                            },
+                            {
+                              id: "aws_s3",
+                              label: "AWS S3",
+                            },
+                            {
+                              id: "backblaze_b2",
+                              label: "Backblaze B2",
                             },
                             {
                               id: "s3_custom",
@@ -862,6 +1058,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                     ? "https://oss-cn-hangzhou.aliyuncs.com"
                                     : provider === "cloudflare_r2"
                                     ? "https://<AccountID>.r2.cloudflarestorage.com"
+                                    : provider === "aws_s3"
+                                    ? "https://s3.us-east-1.amazonaws.com"
+                                    : provider === "backblaze_b2"
+                                    ? "https://s3.us-west-004.backblazeb2.com"
                                     : "https://s3.example.com"
                                 }
                                 value={form.custom_s3_endpoint || ""}
@@ -1513,8 +1713,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   ? "EMQX TLS (8883 · 默认)"
                   : "EMQX TLS (8883 · Default)";
                 const relayEmqxWss = "EMQX WebSocket TLS (8084)";
+                const relayMosquittoTls = isZh
+                  ? "Mosquitto TLS (8883 · 欧洲备用)"
+                  : "Mosquitto TLS (8883 · EU Backup)";
                 const relayHiveWss = "HiveMQ Global WSS (8884)";
-                const relayTip = `${relayEmqxTls}\n${relayEmqxWss}\n${relayHiveWss}`;
+                const relayTip = `${relayEmqxTls}\n${relayEmqxWss}\n${relayMosquittoTls}\n${relayHiveWss}`;
                 return (
                   <label title={relayTip}>
                     <span>{t.settings.relayLabel}</span>
@@ -1531,6 +1734,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </option>
                       <option value="wss://broker.emqx.io:8084/mqtt">
                         {compactText(relayEmqxWss)}
+                      </option>
+                      <option value="mqtts://test.mosquitto.org:8883">
+                        {compactText(relayMosquittoTls)}
                       </option>
                       <option value="wss://broker.hivemq.com:8884/mqtt">
                         {compactText(relayHiveWss)}
@@ -1681,38 +1887,62 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </span>
             </div>
 
-            {/* v0.37.0 Item #2: Configurable max displayed Transfer History count (Default: 20 Desktop / 10 Mobile) */}
-            <label
-              style={{ marginTop: 10, display: "block" }}
+            {/* v0.38.0 Screenshot #1 Fix: Custom theme-matched stepper (zero ugly white native spin-button glare!) */}
+            <div
+              className="settings-num-row"
               title={
                 isZh
                   ? "隔空快传列表最多显示的收发记录条数（桌面默认 20 条，手机默认 10 条；完整历史保存在本地历史收发记录文件中，可随时查看与导出）"
                   : "Maximum number of transfer history items shown in AirSync (Default: 20 Desktop / 10 Mobile; full history is always persisted to disk)"
               }
             >
-              <span>
+              <span style={{ fontSize: 12.5 }}>
                 {isZh
                   ? "收发记录最多显示条数"
                   : "Max Displayed History Items"}
               </span>
-              <input
-                type="number"
-                min={5}
-                max={500}
-                step={5}
-                value={
-                  form.max_history_display ?? (platform.is_mobile ? 10 : 20)
-                }
-                onChange={(e) => {
-                  const defVal = platform.is_mobile ? 10 : 20;
-                  const n = Math.max(
-                    5,
-                    Math.min(500, Number(e.target.value) || defVal)
-                  );
-                  setForm({ ...form, max_history_display: n });
-                }}
-              />
-            </label>
+              {(() => {
+                const curVal =
+                  form.max_history_display ?? (platform.is_mobile ? 10 : 20);
+                const applyVal = (next: number) =>
+                  setForm({
+                    ...form,
+                    max_history_display: Math.max(5, Math.min(500, next)),
+                  });
+                return (
+                  <div className="num-stepper-group">
+                    <button
+                      type="button"
+                      className="num-stepper-btn"
+                      aria-label="decrease"
+                      onClick={() => applyVal(curVal - 5)}
+                    >
+                      <Minus size={13} />
+                    </button>
+                    <input
+                      type="number"
+                      className="themed-num-input"
+                      min={5}
+                      max={500}
+                      step={5}
+                      value={curVal}
+                      onChange={(e) => {
+                        const defVal = platform.is_mobile ? 10 : 20;
+                        applyVal(Number(e.target.value) || defVal);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="num-stepper-btn"
+                      aria-label="increase"
+                      onClick={() => applyVal(curVal + 5)}
+                    >
+                      <Plus size={13} />
+                    </button>
+                  </div>
+                );
+              })()}
+            </div>
           </div>
 
           {/* Section 4.5: OCR Recognition Engine Settings (v0.33.0 Item #8: ZH removes (OCR) into hover tooltip) */}
