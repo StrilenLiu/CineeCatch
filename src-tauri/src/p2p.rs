@@ -306,6 +306,42 @@ pub struct TransferProgressPayload {
     pub speed_bps: u64,
     /// "transferring" | "paused" | "stalled" | "completed" | "cancelled" | "error"
     pub status: String,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub batch_index: Option<u32>,
+    #[serde(default)]
+    pub batch_total: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RemoteControlRequest {
+    action: String, // "pause" | "resume" | "stop"
+    #[serde(default)]
+    batch_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsQuickRoot {
+    pub label: String,
+    pub path: String,
+    pub kind: String, // "desktop" | "documents" | "downloads" | "pictures" | "home" | "drive"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsBrowserEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsDirListing {
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub entries: Vec<FsBrowserEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -383,6 +419,8 @@ pub struct P2pState {
     /// Peers explicitly UNCHECKED by this device (broadcast in Presence/UDP so unchecked peers cannot see us!)
     pub blocked_peers: RwLock<HashSet<String>>,
     pub active_controls: RwLock<HashMap<String, watch::Sender<TransferControl>>>,
+    /// Active LAN remote endpoint per transfer_id -> (ip, port, batch_id) for instant bidirectional Pause/Resume/Stop sync!
+    pub active_lan_remotes: RwLock<HashMap<String, (String, u16, Option<String>)>>,
     /// Real-time incoming LAN transfer progress map: transfer_id -> (written_bytes, total_bytes, speed_bps, done)
     /// Polled by LAN sender so sender & receiver progress bars stay strictly 1:1 synchronized!
     pub incoming_progress: RwLock<HashMap<String, (u64, u64, u64, bool)>>,
@@ -832,6 +870,8 @@ impl P2pState {
         let (init_fp, init_live) = (String::new(), LiveClipboardState::default());
 
         let save_dir_str = resolved_save_dir.to_string_lossy().to_string();
+        // Auto-purge any legacy `.cineecatch_resume` folder left in user's target directory from older versions (v0.37.0 Item #12)
+        crate::storage::purge_legacy_resume_in_save_dir(&save_dir_str);
         settings_state.sync_p2p_fields(
             &dev_name,
             &saved.pin_code,
@@ -871,6 +911,7 @@ impl P2pState {
             selected_sync_peers: RwLock::new(HashSet::new()),
             blocked_peers: RwLock::new(HashSet::new()),
             active_controls: RwLock::new(HashMap::new()),
+            active_lan_remotes: RwLock::new(HashMap::new()),
             incoming_progress: RwLock::new(HashMap::new()),
             lan_pulls: RwLock::new(HashMap::new()),
             settings_state,
@@ -1221,6 +1262,7 @@ async fn start_http_server(state: Arc<P2pState>) {
         .route("/api/v1/lan-pull/:id", get(handle_lan_pull))
         .route("/api/v1/lan-pull-done/:id", post(handle_lan_pull_done))
         .route("/api/v1/cancel/:id", post(handle_remote_cancel))
+        .route("/api/v1/control/:id", post(handle_remote_control))
         .route("/api/v1/transfer-progress/:id", get(handle_transfer_progress))
         .route(
             "/api/v1/clipboard",
@@ -1393,6 +1435,7 @@ async fn handle_remote_cancel(
 ) -> StatusCode {
     state.set_control(&transfer_id, TransferControl::Stopped);
     state.remove_lan_pull(&transfer_id);
+    state.active_lan_remotes.write().remove(&transfer_id);
     state.incoming_progress.write().remove(&transfer_id);
     let _ = state.app_handle.emit(
         "p2p://progress",
@@ -1405,9 +1448,127 @@ async fn handle_remote_cancel(
             percent: 0.0,
             speed_bps: 0,
             status: "cancelled".to_string(),
+            batch_id: None,
+            batch_index: None,
+            batch_total: None,
         },
     );
     StatusCode::OK
+}
+
+/// Bidirectional LAN remote Pause / Resume / Stop sync endpoint (v0.37.0 Item #9)
+async fn handle_remote_control(
+    State(state): State<Arc<P2pState>>,
+    AxumPath(transfer_id): AxumPath<String>,
+    Json(req): Json<RemoteControlRequest>,
+) -> StatusCode {
+    match req.action.as_str() {
+        "pause" => {
+            state.set_control(&transfer_id, TransferControl::Paused);
+            if let Some((w, tot, _, _)) = state.incoming_progress.read().get(&transfer_id).copied() {
+                let pct = if tot > 0 {
+                    (w as f32 / tot as f32 * 99.0).min(99.0)
+                } else {
+                    0.0
+                };
+                let _ = state.app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id,
+                        file_name: String::new(),
+                        direction: "incoming".to_string(),
+                        transferred_bytes: w,
+                        total_bytes: tot,
+                        percent: pct,
+                        speed_bps: 0,
+                        status: "paused".to_string(),
+                        batch_id: req.batch_id,
+                        batch_index: None,
+                        batch_total: None,
+                    },
+                );
+            }
+        }
+        "resume" => {
+            state.set_control(&transfer_id, TransferControl::Running);
+            if let Some((w, tot, spd, _)) = state.incoming_progress.read().get(&transfer_id).copied()
+            {
+                let pct = if tot > 0 {
+                    (w as f32 / tot as f32 * 99.0).min(99.0)
+                } else {
+                    0.0
+                };
+                let _ = state.app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id,
+                        file_name: String::new(),
+                        direction: "incoming".to_string(),
+                        transferred_bytes: w,
+                        total_bytes: tot,
+                        percent: pct,
+                        speed_bps: spd,
+                        status: "transferring".to_string(),
+                        batch_id: req.batch_id,
+                        batch_index: None,
+                        batch_total: None,
+                    },
+                );
+            }
+        }
+        _ => {
+            state.set_control(&transfer_id, TransferControl::Stopped);
+            state.remove_lan_pull(&transfer_id);
+            state.active_lan_remotes.write().remove(&transfer_id);
+            state.incoming_progress.write().remove(&transfer_id);
+            let _ = state.app_handle.emit(
+                "p2p://progress",
+                TransferProgressPayload {
+                    transfer_id,
+                    file_name: String::new(),
+                    direction: "incoming".to_string(),
+                    transferred_bytes: 0,
+                    total_bytes: 0,
+                    percent: 0.0,
+                    speed_bps: 0,
+                    status: "cancelled".to_string(),
+                    batch_id: req.batch_id.clone(),
+                    batch_index: None,
+                    batch_total: None,
+                },
+            );
+            if let Some(bid) = req.batch_id {
+                let _ = state.app_handle.emit("p2p://batch-cancelled", bid);
+            }
+        }
+    }
+    StatusCode::OK
+}
+
+fn spawn_notify_lan_remote_control(
+    p2p: &Arc<P2pState>,
+    transfer_id: &str,
+    action: &str,
+    batch_id: Option<String>,
+) {
+    let remote = p2p.active_lan_remotes.read().get(transfer_id).cloned();
+    if let Some((ip, port, stored_bid)) = remote {
+        let tid = transfer_id.to_string();
+        let act = action.to_string();
+        let bid = batch_id.or(stored_bid);
+        tauri::async_runtime::spawn(async move {
+            let url = format!("http://{}:{}/api/v1/control/{}", ip, port, tid);
+            let _ = shared_lan_http_client()
+                .post(&url)
+                .timeout(Duration::from_millis(1200))
+                .json(&RemoteControlRequest {
+                    action: act,
+                    batch_id: bid,
+                })
+                .send()
+                .await;
+        });
+    }
 }
 
 async fn handle_info(State(state): State<Arc<P2pState>>) -> Json<InfoResponse> {
@@ -2919,6 +3080,7 @@ fn unique_dest_path(dir: &std::path::Path, filename: &str) -> PathBuf {
 
 async fn handle_file_upload(
     State(state): State<Arc<P2pState>>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
@@ -2990,6 +3152,21 @@ async fn handle_file_upload(
         .and_then(|v| v.to_str().ok())
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string());
+
+    let batch_index = headers
+        .get("x-batch-index")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u32>().ok());
+
+    let batch_total = headers
+        .get("x-batch-total")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u32>().ok());
+
+    let sender_port_hdr = headers
+        .get("x-sender-port")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u16>().ok());
 
     let is_auto_clip_file = headers
         .get("x-auto-clipboard")
@@ -3068,6 +3245,12 @@ async fn handle_file_upload(
         .map(|s| s.to_string())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut ctrl_rx = state.register_control(&transfer_id);
+    if let Some(sp) = sender_port_hdr {
+        state.active_lan_remotes.write().insert(
+            transfer_id.clone(),
+            (remote_addr.ip().to_string(), sp, batch_id.clone()),
+        );
+    }
     state
         .incoming_progress
         .write()
@@ -3079,10 +3262,12 @@ async fn handle_file_upload(
     let mut last_emit = Instant::now();
 
     loop {
-        if *ctrl_rx.borrow() == TransferControl::Stopped {
+        let ctrl_now = *ctrl_rx.borrow();
+        if ctrl_now == TransferControl::Stopped {
             drop(out_file);
             let _ = tokio::fs::remove_file(&part_path).await;
             state.remove_control(&transfer_id);
+            state.active_lan_remotes.write().remove(&transfer_id);
             state.incoming_progress.write().remove(&transfer_id);
             let _ = state.app_handle.emit(
                 "p2p://progress",
@@ -3095,9 +3280,41 @@ async fn handle_file_upload(
                     percent: 0.0,
                     speed_bps: 0,
                     status: "cancelled".to_string(),
+                    batch_id: batch_id.clone(),
+                    batch_index,
+                    batch_total,
                 },
             );
             return Err((StatusCode::GONE, "Cancelled".to_string()));
+        }
+        if ctrl_now == TransferControl::Paused {
+            if !is_auto_clip_file {
+                let pct = if total_bytes > 0 {
+                    (written as f32 / total_bytes as f32 * 99.0).min(99.0)
+                } else {
+                    0.0
+                };
+                let _ = state.app_handle.emit(
+                    "p2p://progress",
+                    TransferProgressPayload {
+                        transfer_id: transfer_id.clone(),
+                        file_name: safe_name.clone(),
+                        direction: "incoming".to_string(),
+                        transferred_bytes: written,
+                        total_bytes,
+                        percent: pct,
+                        speed_bps: 0,
+                        status: "paused".to_string(),
+                        batch_id: batch_id.clone(),
+                        batch_index,
+                        batch_total,
+                    },
+                );
+            }
+            if ctrl_rx.changed().await.is_err() {
+                break;
+            }
+            continue;
         }
 
         tokio::select! {
@@ -3110,6 +3327,7 @@ async fn handle_file_upload(
                         hasher.update(&chunk);
                         out_file.write_all(&chunk).await.map_err(|e| {
                             state.remove_control(&transfer_id);
+                            state.active_lan_remotes.write().remove(&transfer_id);
                             (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
                         })?;
                         written += chunk.len() as u64;
@@ -3138,6 +3356,9 @@ async fn handle_file_upload(
                                     percent,
                                     speed_bps: speed_now,
                                     status: "transferring".to_string(),
+                                    batch_id: batch_id.clone(),
+                                    batch_index,
+                                    batch_total,
                                 },
                             );
                             last_emit = Instant::now();
@@ -3145,6 +3366,7 @@ async fn handle_file_upload(
                     }
                     Some(Err(e)) => {
                         state.remove_control(&transfer_id);
+                        state.active_lan_remotes.write().remove(&transfer_id);
                         state.incoming_progress.write().remove(&transfer_id);
                         drop(out_file);
                         let _ = tokio::fs::remove_file(&part_path).await;
@@ -3159,6 +3381,9 @@ async fn handle_file_upload(
                                 percent: 0.0,
                                 speed_bps: 0,
                                 status: "cancelled".to_string(),
+                                batch_id: batch_id.clone(),
+                                batch_index,
+                                batch_total,
                             },
                         );
                         return Err((StatusCode::BAD_REQUEST, format!("Stream interrupted: {}", e)));
@@ -3170,6 +3395,7 @@ async fn handle_file_upload(
     }
 
     state.remove_control(&transfer_id);
+    state.active_lan_remotes.write().remove(&transfer_id);
     out_file
         .flush()
         .await
@@ -3190,6 +3416,9 @@ async fn handle_file_upload(
                 percent: 0.0,
                 speed_bps: 0,
                 status: "cancelled".to_string(),
+                batch_id: batch_id.clone(),
+                batch_index,
+                batch_total,
             },
         );
         return Err((
@@ -3214,6 +3443,9 @@ async fn handle_file_upload(
                     percent: 0.0,
                     speed_bps: 0,
                     status: "error".to_string(),
+                    batch_id: batch_id.clone(),
+                    batch_index,
+                    batch_total,
                 },
             );
             return Err((
@@ -3311,6 +3543,9 @@ async fn handle_file_upload(
                 percent: 100.0,
                 speed_bps: final_speed,
                 status: "completed".to_string(),
+                batch_id: batch_id.clone(),
+                batch_index,
+                batch_total,
             },
         );
 
@@ -3975,6 +4210,8 @@ pub async fn send_file_to_peer_inner(
         pin_code,
         is_auto_sync,
         batch_id,
+        None,
+        None,
         target_dir,
     )
     .await
@@ -3992,6 +4229,8 @@ pub async fn send_file_to_peer_with_target(
     pin_code: Option<String>,
     is_auto_sync: bool,
     batch_id: Option<String>,
+    batch_index: Option<u32>,
+    batch_total: Option<u32>,
     target_dir: Option<String>,
 ) -> Result<(), String> {
     let path = normalize_local_file_path(file_path);
@@ -4027,22 +4266,28 @@ pub async fn send_file_to_peer_with_target(
     .await
     .map_err(|e| format!("SHA-256 计算失败: {}", e))??;
 
-    let (sender_id, sender_name, local_pin) = {
+    let (sender_id, sender_name, local_pin, my_http_port) = {
         let prof = p2p.profile.read();
         (
             prof.device_id.clone(),
             prof.device_name.clone(),
             prof.pin_code.clone(),
+            prof.http_port,
         )
     };
     let pin_to_use = pin_code.filter(|p| !p.is_empty()).unwrap_or(local_pin);
 
     let transfer_id = uuid::Uuid::new_v4().to_string();
     let mut ctrl_rx = p2p.register_control(&transfer_id);
+    p2p.active_lan_remotes.write().insert(
+        transfer_id.clone(),
+        (ip.to_string(), port, batch_id.clone()),
+    );
     let mut stream_ctrl_rx = ctrl_rx.clone();
 
     let progress_id = transfer_id.clone();
     let progress_name = file_name.clone();
+    let feed_batch_id = batch_id.clone();
     let app_handle = p2p.app_handle.clone();
     let receiver_synced = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let receiver_legacy_404 = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4094,6 +4339,9 @@ pub async fn send_file_to_peer_with_target(
                                     percent: pct,
                                     speed_bps: 0,
                                     status: "paused".to_string(),
+                                    batch_id: feed_batch_id.clone(),
+                                    batch_index,
+                                    batch_total,
                                 },
                             );
                         }
@@ -4134,6 +4382,9 @@ pub async fn send_file_to_peer_with_target(
                         percent,
                         speed_bps,
                         status: "transferring".to_string(),
+                        batch_id: feed_batch_id.clone(),
+                        batch_index,
+                        batch_total,
                     },
                 );
                 last_emit = Instant::now();
@@ -4148,8 +4399,10 @@ pub async fn send_file_to_peer_with_target(
         let poll_app = p2p.app_handle.clone();
         let poll_tid = transfer_id.clone();
         let poll_fname = file_name.clone();
+        let poll_bid = batch_id.clone();
         let poll_synced = receiver_synced.clone();
         let poll_legacy = receiver_legacy_404.clone();
+        let poll_ctrl = ctrl_rx.clone();
         tauri::async_runtime::spawn(async move {
             let Ok(poll_client) = reqwest::Client::builder()
                 .no_proxy()
@@ -4163,6 +4416,9 @@ pub async fn send_file_to_peer_with_target(
                 tokio::select! {
                     _ = poll_stop_rx.changed() => break,
                     _ = tokio::time::sleep(Duration::from_millis(80)) => {
+                        if *poll_ctrl.borrow() == TransferControl::Paused {
+                            continue;
+                        }
                         if let Ok(r) = poll_client.get(&poll_url).send().await {
                             if r.status() == reqwest::StatusCode::NOT_FOUND {
                                 not_found_count += 1;
@@ -4192,6 +4448,9 @@ pub async fn send_file_to_peer_with_target(
                                             percent: pct,
                                             speed_bps: spd,
                                             status: if done { "completed".to_string() } else { "transferring".to_string() },
+                                            batch_id: poll_bid.clone(),
+                                            batch_index,
+                                            batch_total,
                                         },
                                     );
                                     if done {
@@ -4214,6 +4473,7 @@ pub async fn send_file_to_peer_with_target(
         .post(&url)
         .header("x-sender-id", &sender_id)
         .header("x-sender-name", urlencoding::encode(&sender_name).as_ref())
+        .header("x-sender-port", my_http_port.to_string())
         .header("x-transfer-id", &transfer_id)
         .header("x-file-name", urlencoding::encode(&file_name).as_ref())
         .header("x-file-size", total_bytes.to_string())
@@ -4231,6 +4491,12 @@ pub async fn send_file_to_peer_with_target(
 
     if let Some(ref bid) = batch_id {
         req = req.header("x-batch-id", bid);
+    }
+    if let Some(bi) = batch_index {
+        req = req.header("x-batch-index", bi.to_string());
+    }
+    if let Some(bt) = batch_total {
+        req = req.header("x-batch-total", bt.to_string());
     }
     if let Some(ref td) = target_dir {
         if !td.trim().is_empty() {
@@ -4251,12 +4517,18 @@ pub async fn send_file_to_peer_with_target(
                 if *ctrl_rx.borrow() == TransferControl::Stopped {
                     let _ = poll_stop_tx.send(true);
                     p2p.remove_control(&transfer_id);
+                    p2p.active_lan_remotes.write().remove(&transfer_id);
                     // Synchronously notify receiver over LAN HTTP so receiver clears its progress bar immediately!
-                    let cancel_url = format!("http://{}:{}/api/v1/cancel/{}", ip, port, transfer_id);
+                    let control_url = format!("http://{}:{}/api/v1/control/{}", ip, port, transfer_id);
+                    let bid_for_stop = batch_id.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = shared_lan_http_client()
-                            .post(&cancel_url)
+                            .post(&control_url)
                             .timeout(Duration::from_millis(1200))
+                            .json(&RemoteControlRequest {
+                                action: "stop".to_string(),
+                                batch_id: bid_for_stop,
+                            })
                             .send()
                             .await;
                     });
@@ -4271,6 +4543,9 @@ pub async fn send_file_to_peer_with_target(
                             percent: 0.0,
                             speed_bps: 0,
                             status: "cancelled".to_string(),
+                            batch_id: batch_id.clone(),
+                            batch_index,
+                            batch_total,
                         },
                     );
                     return Err("传输已停止".to_string());
@@ -4280,6 +4555,7 @@ pub async fn send_file_to_peer_with_target(
                 break r.map_err(|e| {
                     let _ = poll_stop_tx.send(true);
                     p2p.remove_control(&transfer_id);
+                    p2p.active_lan_remotes.write().remove(&transfer_id);
                     format!("文件传输失败: {}", e)
                 })?;
             }
@@ -4288,6 +4564,7 @@ pub async fn send_file_to_peer_with_target(
 
     let _ = poll_stop_tx.send(true);
     p2p.remove_control(&transfer_id);
+    p2p.active_lan_remotes.write().remove(&transfer_id);
 
     if resp.status() == reqwest::StatusCode::GONE {
         let _ = p2p.app_handle.emit(
@@ -4301,6 +4578,9 @@ pub async fn send_file_to_peer_with_target(
                 percent: 0.0,
                 speed_bps: 0,
                 status: "cancelled".to_string(),
+                batch_id: batch_id.clone(),
+                batch_index,
+                batch_total,
             },
         );
         return Err("对方已停止传输".to_string());
@@ -4348,6 +4628,9 @@ pub async fn send_file_to_peer_with_target(
                 percent: 100.0,
                 speed_bps: (total_bytes as f64 / elapsed) as u64,
                 status: "completed".to_string(),
+                batch_id: batch_id.clone(),
+                batch_index,
+                batch_total,
             },
         );
 
@@ -4383,7 +4666,7 @@ pub fn p2p_get_status(
         } else if cfg!(any(target_os = "android", target_os = "ios")) {
             10
         } else {
-            50
+            20
         }
     };
     let history: Vec<TransferRecord> = p2p.history.read().iter().take(max_disp).cloned().collect();
@@ -5369,6 +5652,8 @@ pub async fn p2p_send_file(
     rel_path: Option<String>,
     pin_code: Option<String>,
     batch_id: Option<String>,
+    batch_index: Option<u32>,
+    batch_total: Option<u32>,
     target_dir: Option<String>,
 ) -> Result<(), String> {
     send_file_to_peer_with_target(
@@ -5382,6 +5667,8 @@ pub async fn p2p_send_file(
         pin_code,
         false,
         batch_id,
+        batch_index,
+        batch_total,
         target_dir,
     )
     .await
@@ -5478,9 +5765,11 @@ pub fn pause_active_transfer(
     p2p: tauri::State<'_, Arc<P2pState>>,
     cloud: tauri::State<'_, Arc<crate::cloud_room::CloudRoomState>>,
     transfer_id: String,
+    batch_id: Option<String>,
 ) -> bool {
     let a = p2p.set_control(&transfer_id, TransferControl::Paused);
-    let b = cloud.set_control(&transfer_id, TransferControl::Paused);
+    spawn_notify_lan_remote_control(p2p.inner(), &transfer_id, "pause", batch_id.clone());
+    let b = cloud.set_control_synced(&transfer_id, TransferControl::Paused, batch_id);
     a || b
 }
 
@@ -5489,9 +5778,11 @@ pub fn resume_active_transfer(
     p2p: tauri::State<'_, Arc<P2pState>>,
     cloud: tauri::State<'_, Arc<crate::cloud_room::CloudRoomState>>,
     transfer_id: String,
+    batch_id: Option<String>,
 ) -> bool {
     let a = p2p.set_control(&transfer_id, TransferControl::Running);
-    let b = cloud.set_control(&transfer_id, TransferControl::Running);
+    spawn_notify_lan_remote_control(p2p.inner(), &transfer_id, "resume", batch_id.clone());
+    let b = cloud.set_control_synced(&transfer_id, TransferControl::Running, batch_id);
     a || b
 }
 
@@ -5500,9 +5791,14 @@ pub fn cancel_active_transfer(
     p2p: tauri::State<'_, Arc<P2pState>>,
     cloud: tauri::State<'_, Arc<crate::cloud_room::CloudRoomState>>,
     transfer_id: String,
+    batch_id: Option<String>,
 ) -> bool {
     let a = p2p.set_control(&transfer_id, TransferControl::Stopped);
-    let b = cloud.trigger_cancel(&transfer_id);
+    spawn_notify_lan_remote_control(p2p.inner(), &transfer_id, "stop", batch_id.clone());
+    let b = cloud.trigger_cancel_with_batch(&transfer_id, batch_id.clone());
+    if let Some(bid) = batch_id {
+        let _ = p2p.app_handle.emit("p2p://batch-cancelled", bid);
+    }
     a || b
 }
 
@@ -5906,23 +6202,75 @@ fn open_ios_files_app_folder(
     use objc2::{class, msg_send};
     use std::ffi::{CStr, CString};
 
-    // Resolve exact canonical Apple Files URL (`shareddocuments://...`):
-    // 1. If `dir_path` belongs to a stored Security-Scoped Bookmark (`save_dir` or `icloud_downloads`),
-    //    resolve THAT exact matching bookmark's NSURL (NEVER mixing default save_dir with iCloud Downloads!).
-    // 2. Otherwise (e.g. app-local `Documents/CineeCatch`), build canonical `NSURL fileURLWithPath:` preserving
-    //    `/private/var/...` so Apple's Files App opens the exact folder instead of bouncing to last-opened iCloud Downloads!
+    // v0.37.0 Items #7 & #17:
+    // Apple's iOS Files App (`shareddocuments://`) silently bounces to "我的 iPhone" root if:
+    //   1) `/private` prefix is stripped (which `URLByStandardizingPath` did!), OR
+    //   2) a trailing `/` is appended (which `isDirectory: Bool::YES` did!), OR
+    //   3) path points inside a non-browsable sandbox folder (`shared_inbox`, `tmp`, `Caches`, `Application Support`).
+    // Solution:
+    //   - Always normalize to exact `/private/var/...` (NO trailing `/`).
+    //   - If path is inside a non-browsable staging/cache folder (e.g. outgoing WeChat share), fall back to app's `Documents/CineeCatch`.
+    //   - Percent-encode each segment while preserving `/` and `~` (for `com~apple~CloudDocs`) -> `shareddocuments:///private/var/...` (3 slashes!).
+    fn encode_ios_shareddocuments_path(raw_path: &str) -> String {
+        let mut p = raw_path.trim().trim_end_matches('/').to_string();
+        if p.starts_with("/var/") {
+            p = format!("/private{}", p);
+        }
+        let encoded_segs: Vec<String> = p
+            .split('/')
+            .map(|seg| {
+                if seg.is_empty() {
+                    String::new()
+                } else {
+                    // Preserve `~` (e.g. com~apple~CloudDocs), `-`, `_`, `.` unencoded; UTF-8 percent-encode spaces & CJK
+                    let mut out = String::with_capacity(seg.len());
+                    for &b in seg.as_bytes() {
+                        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                            out.push(b as char);
+                        } else {
+                            out.push_str(&format!("%{:02X}", b));
+                        }
+                    }
+                    out
+                }
+            })
+            .collect();
+        format!("shareddocuments://{}", encoded_segs.join("/"))
+    }
+
     let app_handle = window.app_handle().clone();
     let dir_owned = dir_path.to_string();
 
     window
         .run_on_main_thread(move || unsafe {
-            let norm_target = dir_owned.strip_prefix("/private").unwrap_or(&dir_owned);
+            let dir_lc = dir_owned.to_ascii_lowercase();
+            let is_non_browsable_staging = dir_lc.contains("/shared_inbox")
+                || dir_lc.contains("/cineecatch_staged")
+                || dir_lc.contains("/library/caches")
+                || dir_lc.contains("/application support/")
+                || (dir_lc.contains("/tmp") && !dir_lc.contains("/documents"));
+
+            let effective_dir = if is_non_browsable_staging || dir_owned.trim().is_empty() {
+                resolve_default_save_dir(&app_handle)
+                    .to_string_lossy()
+                    .to_string()
+            } else {
+                dir_owned.clone()
+            };
+
+            let norm_target = effective_dir
+                .trim_end_matches('/')
+                .strip_prefix("/private")
+                .unwrap_or(effective_dir.trim_end_matches('/'));
             let bookmarks = load_ios_bookmarks(&app_handle);
-            let mut canonical_file_url_str: Option<String> = None;
+            let mut resolved_fs_path: Option<String> = None;
 
             for key in ["save_dir", "icloud_downloads"] {
                 if let Some((bm_path, b64)) = bookmarks.get(key) {
-                    let norm_bm = bm_path.strip_prefix("/private").unwrap_or(bm_path);
+                    let norm_bm = bm_path
+                        .trim_end_matches('/')
+                        .strip_prefix("/private")
+                        .unwrap_or(bm_path.trim_end_matches('/'));
                     if !norm_bm.is_empty()
                         && (norm_target == norm_bm
                             || norm_target.starts_with(&format!("{}/", norm_bm)))
@@ -5936,7 +6284,7 @@ fn open_ios_files_app_folder(
                             if !ns_data.is_null() {
                                 let mut is_stale = Bool::NO;
                                 let mut err: *mut AnyObject = std::ptr::null_mut();
-                                let mut bm_url: *mut AnyObject = msg_send![
+                                let bm_url: *mut AnyObject = msg_send![
                                     class!(NSURL),
                                     URLByResolvingBookmarkData: ns_data,
                                     options: 0usize,
@@ -5945,29 +6293,30 @@ fn open_ios_files_app_folder(
                                     error: &mut err as *mut *mut AnyObject
                                 ];
                                 if !bm_url.is_null() {
-                                    // Append relative subfolder if file was inside a subfolder of the bookmarked dir
-                                    if norm_target.len() > norm_bm.len() {
-                                        let rel = norm_target[norm_bm.len()..].trim_start_matches('/');
-                                        if let Ok(rel_c) = CString::new(rel) {
-                                            let ns_rel: *mut AnyObject = msg_send![
-                                                class!(NSString),
-                                                stringWithUTF8String: rel_c.as_ptr()
-                                            ];
-                                            bm_url = msg_send![
-                                                bm_url,
-                                                URLByAppendingPathComponent: ns_rel,
-                                                isDirectory: Bool::YES
-                                            ];
+                                    let started: Bool =
+                                        msg_send![bm_url, startAccessingSecurityScopedResource];
+                                    let path_ns: *mut AnyObject = msg_send![bm_url, path];
+                                    if !path_ns.is_null() {
+                                        let ptr: *const std::ffi::c_char =
+                                            msg_send![path_ns, UTF8String];
+                                        if !ptr.is_null() {
+                                            let base_p = CStr::from_ptr(ptr)
+                                                .to_string_lossy()
+                                                .trim_end_matches('/')
+                                                .to_string();
+                                            let full_p = if norm_target.len() > norm_bm.len() {
+                                                let rel = norm_target[norm_bm.len()..]
+                                                    .trim_start_matches('/');
+                                                format!("{}/{}", base_p, rel)
+                                            } else {
+                                                base_p
+                                            };
+                                            resolved_fs_path = Some(full_p);
                                         }
                                     }
-                                    let abs_ns: *mut AnyObject = msg_send![bm_url, absoluteString];
-                                    if !abs_ns.is_null() {
-                                        let ptr: *const std::ffi::c_char =
-                                            msg_send![abs_ns, UTF8String];
-                                        if !ptr.is_null() {
-                                            canonical_file_url_str =
-                                                Some(CStr::from_ptr(ptr).to_string_lossy().to_string());
-                                        }
+                                    if started.as_bool() {
+                                        let _: () =
+                                            msg_send![bm_url, stopAccessingSecurityScopedResource];
                                     }
                                 }
                             }
@@ -5977,40 +6326,12 @@ fn open_ios_files_app_folder(
                 }
             }
 
-            let file_url_str = canonical_file_url_str.unwrap_or_else(|| {
-                if let Ok(cpath) = CString::new(dir_owned.as_str()) {
-                    let ns_path: *mut AnyObject =
-                        msg_send![class!(NSString), stringWithUTF8String: cpath.as_ptr()];
-                    let ns_file_url: *mut AnyObject = msg_send![
-                        class!(NSURL),
-                        fileURLWithPath: ns_path,
-                        isDirectory: Bool::YES
-                    ];
-                    if !ns_file_url.is_null() {
-                        let std_url: *mut AnyObject =
-                            msg_send![ns_file_url, URLByStandardizingPath];
-                        let use_url = if !std_url.is_null() { std_url } else { ns_file_url };
-                        let abs_ns: *mut AnyObject = msg_send![use_url, absoluteString];
-                        if !abs_ns.is_null() {
-                            let ptr: *const std::ffi::c_char = msg_send![abs_ns, UTF8String];
-                            if !ptr.is_null() {
-                                return CStr::from_ptr(ptr).to_string_lossy().to_string();
-                            }
-                        }
-                    }
-                }
-                let encoded: Vec<String> = dir_owned
-                    .split('/')
-                    .map(|seg| urlencoding::encode(seg).into_owned())
-                    .collect();
-                format!("file://{}", encoded.join("/"))
-            });
-
-            let files_url = if let Some(rest) = file_url_str.strip_prefix("file://") {
-                format!("shareddocuments://{}", rest)
-            } else {
-                file_url_str
-            };
+            let final_fs_path = resolved_fs_path.unwrap_or(effective_dir);
+            let files_url = encode_ios_shareddocuments_path(&final_fs_path);
+            crate::logger::log_info(
+                "ios_files",
+                format!("Opening iOS Files App folder: {} -> {}", final_fs_path, files_url),
+            );
 
             let Ok(cstr) = CString::new(files_url) else { return };
             let ns_str: *mut AnyObject =
@@ -6032,6 +6353,185 @@ fn open_ios_files_app_folder(
         })
         .map_err(|e| format!("无法拉起 iOS 文件 App: {}", e))?;
     Ok(())
+}
+
+/// Native unified File + Folder multi-picker (v0.37.0 Item #5):
+/// - macOS: native `NSOpenPanel` with BOTH `canChooseFiles = YES` and `canChooseDirectories = YES`
+///   and `allowsMultipleSelection = YES` in one Finder browser!
+/// - Windows/Linux: returns `Err("USE_CUSTOM_BROWSER")` so UI directly opens the built-in Unified File & Folder Browser!
+#[tauri::command]
+pub async fn pick_files_and_folders_native(
+    window: tauri::WebviewWindow,
+) -> Result<Vec<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::runtime::{AnyObject, Bool};
+        use objc2::{class, msg_send};
+        use std::ffi::CStr;
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        window
+            .run_on_main_thread(move || unsafe {
+                let mut picked = Vec::new();
+                let panel: *mut AnyObject = msg_send![class!(NSOpenPanel), openPanel];
+                if !panel.is_null() {
+                    let _: () = msg_send![panel, setCanChooseFiles: Bool::YES];
+                    let _: () = msg_send![panel, setCanChooseDirectories: Bool::YES];
+                    let _: () = msg_send![panel, setAllowsMultipleSelection: Bool::YES];
+                    let _: () = msg_send![panel, setResolvesAliases: Bool::YES];
+                    let resp: isize = msg_send![panel, runModal];
+                    if resp == 1 {
+                        let urls: *mut AnyObject = msg_send![panel, URLs];
+                        if !urls.is_null() {
+                            let count: usize = msg_send![urls, count];
+                            for i in 0..count {
+                                let url: *mut AnyObject = msg_send![urls, objectAtIndex: i];
+                                if !url.is_null() {
+                                    let p_ns: *mut AnyObject = msg_send![url, path];
+                                    if !p_ns.is_null() {
+                                        let cptr: *const std::ffi::c_char =
+                                            msg_send![p_ns, UTF8String];
+                                        if !cptr.is_null() {
+                                            let s = CStr::from_ptr(cptr)
+                                                .to_string_lossy()
+                                                .to_string();
+                                            if !s.is_empty() {
+                                                picked.push(s);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(picked);
+            })
+            .map_err(|e| format!("无法打开 macOS 文件与文件夹浏览器: {}", e))?;
+
+        rx.await.map_err(|_| "CANCELLED".to_string())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        Err("USE_CUSTOM_BROWSER".to_string())
+    }
+}
+
+/// Quick-access sidebar roots for the built-in Unified File & Folder Browser (Windows & Linux) (v0.37.0 Item #5)
+#[tauri::command]
+pub fn get_fs_quick_roots() -> Vec<FsQuickRoot> {
+    let mut roots = Vec::new();
+    let mut push_if_exists = |label: &str, opt: Option<PathBuf>, kind: &str| {
+        if let Some(p) = opt {
+            if p.exists() && p.is_dir() {
+                let s = clean_display_path(&p);
+                if !roots.iter().any(|r: &FsQuickRoot| r.path == s) {
+                    roots.push(FsQuickRoot {
+                        label: label.to_string(),
+                        path: s,
+                        kind: kind.to_string(),
+                    });
+                }
+            }
+        }
+    };
+
+    push_if_exists("Desktop", dirs::desktop_dir(), "desktop");
+    push_if_exists("Documents", dirs::document_dir(), "documents");
+    push_if_exists("Downloads", dirs::download_dir(), "downloads");
+    push_if_exists("Pictures", dirs::picture_dir(), "pictures");
+    push_if_exists("Home", dirs::home_dir(), "home");
+
+    #[cfg(target_os = "windows")]
+    {
+        for letter in b'A'..=b'Z' {
+            let drv = format!("{}:\\", letter as char);
+            let p = PathBuf::from(&drv);
+            if p.exists() {
+                roots.push(FsQuickRoot {
+                    label: format!("{}:", letter as char),
+                    path: drv,
+                    kind: "drive".to_string(),
+                });
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    {
+        push_if_exists("/", Some(PathBuf::from("/")), "drive");
+        if Path::new("/media").exists() {
+            push_if_exists("/media", Some(PathBuf::from("/media")), "drive");
+        }
+        if Path::new("/Volumes").exists() {
+            push_if_exists("/Volumes", Some(PathBuf::from("/Volumes")), "drive");
+        }
+    }
+
+    roots
+}
+
+/// Fast directory listing for the built-in Unified File & Folder Browser (Windows & Linux) (v0.37.0 Item #5)
+#[tauri::command]
+pub fn list_fs_entries(dir_path: String) -> Result<FsDirListing, String> {
+    let target = if dir_path.trim().is_empty() {
+        dirs::desktop_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+    } else {
+        PathBuf::from(dir_path.trim())
+    };
+    if !target.exists() || !target.is_dir() {
+        return Err(format!("目录不存在或无法访问: {}", target.display()));
+    }
+    let current_path = clean_display_path(&target);
+    let parent_path = target.parent().map(clean_display_path);
+
+    let read_dir =
+        std::fs::read_dir(&target).map_err(|e| format!("无法读取目录 {}: {}", current_path, e))?;
+
+    let mut entries = Vec::new();
+    for entry in read_dir.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        let size_bytes = if is_dir { 0 } else { meta.len() };
+        let modified = meta
+            .modified()
+            .ok()
+            .map(|st| {
+                let dt: chrono::DateTime<Local> = st.into();
+                dt.format("%Y-%m-%d %H:%M").to_string()
+            })
+            .unwrap_or_default();
+        entries.push(FsBrowserEntry {
+            name,
+            path: clean_display_path(&p),
+            is_dir,
+            size_bytes,
+            modified,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    Ok(FsDirListing {
+        current_path,
+        parent_path,
+        entries,
+    })
 }
 
 #[tauri::command]

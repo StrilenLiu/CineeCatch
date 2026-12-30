@@ -14,6 +14,7 @@ import {
   FolderOpen,
   FolderPlus,
   Globe,
+  HardDrive,
   Image as ImageIcon,
   KeyRound,
   Keyboard,
@@ -36,6 +37,7 @@ import {
 } from "lucide-react";
 import type {
   AiOcrConfig,
+  AppCacheStats,
   AppSettings,
   BoardBackground,
   CloudRoomStatus,
@@ -49,6 +51,7 @@ import type {
   ThemeMode,
 } from "../types";
 import {
+  clearAppCache,
   clearAppLogs,
   cloudGetStatus,
   cloudJoinRoom,
@@ -57,6 +60,7 @@ import {
   copyTextToClipboard,
   exportAppLogsText,
   getAppLogs,
+  getCacheStats,
   getOcrCapabilities,
   iosGetIcloudDownloadsBookmark,
   iosPickFolderWithBookmark,
@@ -165,6 +169,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [showLogsModal, setShowLogsModal] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
 
+  // Cache stats & clear (v0.37.0 Item #13)
+  const [cacheStats, setCacheStats] = useState<AppCacheStats | null>(null);
+  const [loadingCache, setLoadingCache] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
+
+  const formatCacheBytes = (b: number) => {
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  };
+
+  const refreshCacheStats = async () => {
+    setLoadingCache(true);
+    try {
+      const st = await getCacheStats();
+      setCacheStats(st);
+    } catch {
+      // ignore
+    } finally {
+      setLoadingCache(false);
+    }
+  };
+
+  const handleClearCache = async () => {
+    setClearingCache(true);
+    try {
+      const before = cacheStats?.total_bytes ?? 0;
+      const after = await clearAppCache();
+      setCacheStats(after);
+      onToast(
+        form.language === "zh"
+          ? `已清理临时缓存（释放 ${formatCacheBytes(Math.max(0, before - after.total_bytes))}）`
+          : `Cleared temporary cache (freed ${formatCacheBytes(Math.max(0, before - after.total_bytes))})`,
+        "success"
+      );
+    } catch (err) {
+      onToast(String(err), "error");
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
   const handleOpenLogsModal = async () => {
     try {
       const items = await getAppLogs();
@@ -268,6 +315,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       })
       .catch(() => {});
     loadNetworkState();
+    void refreshCacheStats();
     if (platform.supports_screen_capture) {
       listMonitors()
         .then((ms) => setMonitors(ms))
@@ -543,7 +591,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.36.0)
+            (v0.37.0)
           </h3>
         </div>
 
@@ -976,23 +1024,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 })()}
             </div>
 
-            {/* 1B: Local Device & LAN IP + QR Portal */}
+            {/* 1B: Local Device & LAN IP (Split into 2 vertical lines, buttons right-aligned — v0.37.0 Item #3) */}
             <div className="settings-connect-card" style={{ marginTop: 8 }}>
               <div className="settings-lan-bar">
-                <div className="device-identity">
-                  <Radio size={14} className="accent-icon" />
-                  <span className="compact-node-info">
-                    {t.sync.localLabel}:{" "}
-                    <strong>{profile?.device_name || "--"}</strong> ·{" "}
-                    {t.sync.lanIpLabel}:{" "}
-                    <code>
-                      {profile
-                        ? `${profile.local_ip}:${profile.http_port}`
-                        : "--"}
-                    </code>
-                  </span>
+                <div className="settings-lan-stack">
+                  <div className="settings-lan-line">
+                    <Radio size={14} className="accent-icon" />
+                    <span>
+                      {t.sync.localLabel}:{" "}
+                      <strong>{profile?.device_name || "--"}</strong>
+                    </span>
+                  </div>
+                  <div className="settings-lan-line">
+                    <span style={{ paddingLeft: 20 }}>
+                      {t.sync.lanIpLabel}:{" "}
+                      <code>
+                        {profile
+                          ? `${profile.local_ip}:${profile.http_port}`
+                          : "--"}
+                      </code>
+                    </span>
+                  </div>
                 </div>
-                <div className="action-btn-group">
+                <div className="action-btn-group" style={{ flexShrink: 0 }}>
                   {!platform.is_mobile && (
                     <button
                       className="btn btn-sm btn-outline"
@@ -1589,13 +1643,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </label>
             </div>
 
-            {/* v0.36.0 Item #6: Configurable max displayed Transfer History count (Default: 50 Desktop / 10 Mobile) */}
+            {/* v0.37.0 Item #8: Hide Offline Peers Toggle (Default: ON) */}
+            <div
+              className="toggle-switch-row"
+              title={
+                isZh
+                  ? "开启后，隔空快传设备列表中自动隐藏已离线设备，仅显示当前在线设备（默认开启）"
+                  : "Hide offline devices in the AirSync Connected Devices list (Default: ON)"
+              }
+              style={{
+                marginTop: 10,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                padding: "7px 10px",
+                borderRadius: 9,
+                background: "var(--bg-sunken)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <span style={{ fontSize: 12.5 }}>
+                {isZh ? "隐藏离线设备" : "Hide Offline Devices"}
+              </span>
+              <span
+                className={`ios-toggle ${
+                  form.hide_offline_peers !== false ? "on" : ""
+                }`}
+                onClick={() =>
+                  setForm({
+                    ...form,
+                    hide_offline_peers: form.hide_offline_peers === false,
+                  })
+                }
+              >
+                <span className="ios-toggle-knob" />
+              </span>
+            </div>
+
+            {/* v0.37.0 Item #2: Configurable max displayed Transfer History count (Default: 20 Desktop / 10 Mobile) */}
             <label
               style={{ marginTop: 10, display: "block" }}
               title={
                 isZh
-                  ? "隔空快传列表最多显示的收发记录条数（桌面默认 50 条，手机默认 10 条；完整历史保存在本地历史收发记录文件中，可随时查看与导出）"
-                  : "Maximum number of transfer history items shown in AirSync (Default: 50 Desktop / 10 Mobile; full history is always persisted to disk)"
+                  ? "隔空快传列表最多显示的收发记录条数（桌面默认 20 条，手机默认 10 条；完整历史保存在本地历史收发记录文件中，可随时查看与导出）"
+                  : "Maximum number of transfer history items shown in AirSync (Default: 20 Desktop / 10 Mobile; full history is always persisted to disk)"
               }
             >
               <span>
@@ -1609,12 +1701,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 max={500}
                 step={5}
                 value={
-                  form.max_history_display ?? (platform.is_mobile ? 10 : 50)
+                  form.max_history_display ?? (platform.is_mobile ? 10 : 20)
                 }
                 onChange={(e) => {
+                  const defVal = platform.is_mobile ? 10 : 20;
                   const n = Math.max(
                     5,
-                    Math.min(500, Number(e.target.value) || (platform.is_mobile ? 10 : 50))
+                    Math.min(500, Number(e.target.value) || defVal)
                   );
                   setForm({ ...form, max_history_display: n });
                 }}
@@ -1802,7 +1895,72 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </div>
 
-          {/* Section 5: Diagnostic Logs (View & Export Logs, v0.33.0 Item #2: hide desc in compact mode into hover tooltip) */}
+          {/* Section 5: Cache Management (Desktop & Mobile — v0.37.0 Item #13) */}
+          <div
+            className="settings-section"
+            title={
+              isZh
+                ? "统计并清理断片传输缓存、共享中转暂存文件与旧版残留分片（不会删除您的历史收发记录、白板画作与软件配置）"
+                : "Calculate and clear temporary transfer piece caches & staged share files (preserves transfer history, whiteboard autosave, and settings)"
+            }
+          >
+            <h4>
+              <HardDrive size={15} />{" "}
+              {isZh ? "缓存统计与清理" : "Cache Management"}
+            </h4>
+            <div className="cache-stats-box">
+              <div className="cache-stats-meta">
+                <strong>
+                  {loadingCache
+                    ? isZh
+                      ? "正在计算缓存..."
+                      : "Calculating cache..."
+                    : isZh
+                    ? `当前临时缓存：${formatCacheBytes(
+                        cacheStats?.total_bytes ?? 0
+                      )}（${cacheStats?.file_count ?? 0} 个文件）`
+                    : `Temporary Cache: ${formatCacheBytes(
+                        cacheStats?.total_bytes ?? 0
+                      )} (${cacheStats?.file_count ?? 0} file(s))`}
+                </strong>
+                {!isCompact && (
+                  <span>
+                    {isZh
+                      ? "包含分片续传缓存与待推送暂存文件；清理不会影响收发记录与白板涂鸦"
+                      : "Includes resume pieces & staged upload cache; never deletes history or whiteboard"}
+                  </span>
+                )}
+              </div>
+              <div className="action-btn-group">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline"
+                  disabled={loadingCache}
+                  onClick={refreshCacheStats}
+                >
+                  <RefreshCw size={13} />{" "}
+                  {isZh ? "重新计算" : "Recalculate"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-secondary"
+                  disabled={clearingCache || (cacheStats?.file_count ?? 0) === 0}
+                  onClick={handleClearCache}
+                >
+                  <Trash2 size={13} />{" "}
+                  {clearingCache
+                    ? isZh
+                      ? "清理中..."
+                      : "Clearing..."
+                    : isZh
+                    ? "清理缓存"
+                    : "Clear Cache"}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Section 6: Diagnostic Logs (View & Export Logs, v0.33.0 Item #2: hide desc in compact mode into hover tooltip) */}
           <div className="settings-section" title={t.settings.logsDesc}>
             <h4 title={t.settings.logsDesc}>
               <ScrollText size={15} /> {t.settings.logsSection}
@@ -1976,13 +2134,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     key={`${entry.timestamp}-${idx}`}
                     className={`log-line log-${entry.level.toLowerCase()}`}
                   >
-                    <span className="log-ts">{entry.timestamp}</span>
-                    <span
-                      className={`log-level-badge ${entry.level.toLowerCase()}`}
-                    >
-                      {entry.level}
-                    </span>
-                    <span className="log-mod">[{entry.module}]</span>
+                    <div className="log-meta-row">
+                      <span className="log-ts">{entry.timestamp}</span>
+                      <span
+                        className={`log-level-badge ${entry.level.toLowerCase()}`}
+                      >
+                        {entry.level}
+                      </span>
+                      <span className="log-mod">[{entry.module}]</span>
+                    </div>
                     <span className="log-msg">{entry.message}</span>
                   </div>
                 ))

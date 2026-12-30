@@ -53,6 +53,7 @@ import type {
 } from "../types";
 import {
   cancelActiveTransfer,
+  cleanupStagedFiles,
   cloudGetStatus,
   cloudReconnectRoom,
   cloudRemoveKnownPeer,
@@ -83,8 +84,8 @@ import {
   p2pShareToPortal,
   pauseActiveTransfer,
   pickDirectoryDialog,
+  pickFilesAndFoldersNative,
   pickFilesForTransfer,
-  pickFoldersForTransfer,
   pickPhotosNative,
   pushCurrentClipboardAll,
   resumeActiveTransfer,
@@ -95,11 +96,13 @@ import {
   subscribeTauriEvent,
 } from "../services/tauriBridge";
 import { getText } from "../i18n";
+import { UnifiedFileBrowserModal } from "./UnifiedFileBrowserModal";
 
 interface AirSyncViewProps {
   lang: LangCode;
   uiMode?: "standard" | "compact";
   isVisible?: boolean;
+  hideOfflinePeers?: boolean;
   maxHistoryDisplay?: number;
   platform: PlatformInfo;
   stagedImage: string | null;
@@ -378,6 +381,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   lang,
   uiMode = "standard",
   isVisible = true,
+  hideOfflinePeers = true,
   maxHistoryDisplay,
   platform,
   stagedImage,
@@ -407,7 +411,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     deviceId: string;
     deviceName: string;
   } | null>(null);
-  const [pickMenuOpen, setPickMenuOpen] = useState(false);
+  const [showUnifiedBrowser, setShowUnifiedBrowser] = useState(false);
   const relPathMapRef = useRef<Map<string, string>>(new Map());
   const peerGridRef = useRef<HTMLDivElement | null>(null);
   const [peerGridLayout, setPeerGridLayout] = useState<{
@@ -426,7 +430,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       ? Math.max(5, Math.min(500, maxHistoryDisplay))
       : platform.is_mobile
       ? 10
-      : 50;
+      : 20;
   const effectiveMaxHistoryRef = useRef(effectiveMaxHistory);
   effectiveMaxHistoryRef.current = effectiveMaxHistory;
   const [liveClip, setLiveClip] = useState<LiveClipboardState>({
@@ -482,8 +486,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     currentFileIdx: number;
   } | null>(null);
   const activeOutgoingTransferIdRef = useRef<string | null>(null);
+  const activeOutgoingBatchIdRef = useRef<string | null>(null);
   const preemptingFlagRef = useRef(false);
   const cancelledTransferIdsRef = useRef<Set<string>>(new Set());
+  const cancelledBatchIdsRef = useRef<Set<string>>(new Set());
 
   // Multi-task queue drag-reorder + preempt state & right-click menu (v0.32.0 Item #4)
   const [queueCtxMenu, setQueueCtxMenu] = useState<{
@@ -788,6 +794,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     let unlistenCloud: (() => void) | null = null;
     let unlistenTransfer: (() => void) | null = null;
     let unlistenProgress: (() => void) | null = null;
+    let unlistenBatchCancelled: (() => void) | null = null;
     let unlistenLiveClip: (() => void) | null = null;
 
     subscribeTauriEvent<PeerDevice[]>("p2p://peers-updated", (list) => {
@@ -826,7 +833,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           let changed = false;
           const next = { ...prev };
           for (const [id, p] of Object.entries(next)) {
+            const hasMoreInBatch =
+              p.batch_total != null &&
+              p.batch_total > 1 &&
+              (p.batch_index ?? 0) + 1 < p.batch_total;
             if (
+              !hasMoreInBatch &&
               p.direction === rec.direction &&
               (p.status === "completed" || p.percent >= 100)
             ) {
@@ -839,12 +851,42 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       }, 900);
     }).then((fn) => (unlistenTransfer = fn));
 
+    // Bidirectional whole-batch cancellation sync (v0.37.0 Item #9)
+    subscribeTauriEvent<string>("p2p://batch-cancelled", (bid) => {
+      if (!bid) return;
+      cancelledBatchIdsRef.current.add(bid);
+      setActiveTransfers((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const [id, p] of Object.entries(next)) {
+          if (p.batch_id === bid) {
+            cancelledTransferIdsRef.current.add(id);
+            resumeFloorByFileRef.current.delete(id);
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      if (
+        activeOutgoingBatchIdRef.current === bid &&
+        activeOutgoingTransferIdRef.current
+      ) {
+        const tid = activeOutgoingTransferIdRef.current;
+        activeOutgoingTransferIdRef.current = null;
+        cancelActiveTransfer(tid, bid).catch(() => {});
+      }
+    }).then((fn) => (unlistenBatchCancelled = fn));
+
     subscribeTauriEvent<TransferProgressPayload>("p2p://progress", (prog) => {
       const tid = prog.transfer_id;
       if (prog.status === "cancelled") {
-        // Strict immediate bidirectional cancel cleanup (v0.32.0 Item #5):
+        // Strict immediate bidirectional cancel cleanup (v0.37.0 Items #5 & #9):
         // Never allow late zombie progress packets for a cancelled transfer to resurrect its bar!
         cancelledTransferIdsRef.current.add(tid);
+        if (prog.batch_id) {
+          cancelledBatchIdsRef.current.add(prog.batch_id);
+        }
         if (cancelledTransferIdsRef.current.size > 160) {
           const first = cancelledTransferIdsRef.current.values().next().value;
           if (first) cancelledTransferIdsRef.current.delete(first);
@@ -854,15 +896,29 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           activeOutgoingTransferIdRef.current = null;
         }
         setActiveTransfers((prev) => {
-          if (!prev[tid]) return prev;
           const next = { ...prev };
-          delete next[tid];
-          return next;
+          let changed = false;
+          if (next[tid]) {
+            delete next[tid];
+            changed = true;
+          }
+          if (prog.batch_id) {
+            for (const [id, p] of Object.entries(next)) {
+              if (p.batch_id === prog.batch_id) {
+                delete next[id];
+                changed = true;
+              }
+            }
+          }
+          return changed ? next : prev;
         });
         return;
       }
 
-      if (cancelledTransferIdsRef.current.has(tid)) {
+      if (
+        cancelledTransferIdsRef.current.has(tid) ||
+        (prog.batch_id && cancelledBatchIdsRef.current.has(prog.batch_id))
+      ) {
         return;
       }
 
@@ -895,7 +951,21 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         if (prog.direction === "incoming") {
           setIncomingInterrupted(null);
         }
-        setActiveTransfers((prev) => ({ ...prev, [tid]: prog }));
+        const hasMoreInBatch =
+          prog.batch_total != null &&
+          prog.batch_total > 1 &&
+          (prog.batch_index ?? 0) + 1 < prog.batch_total;
+        setActiveTransfers((prev) => ({
+          ...prev,
+          [tid]: {
+            ...prog,
+            file_name: prog.file_name || prev[tid]?.file_name || "",
+          },
+        }));
+        // v0.37.0 Item #6: Seamless multi-file progress bar!
+        // When file k of N finishes and more files follow in the same batch, DO NOT unmount/disappear the bar!
+        // Keep it mounted cleanly until file k+1 replaces it seamlessly (safety timeout 15s only if stalled).
+        const clearDelayMs = hasMoreInBatch ? 15000 : 900;
         setTimeout(() => {
           setActiveTransfers((prev) => {
             if (!prev[tid]) return prev;
@@ -903,7 +973,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             delete next[tid];
             return next;
           });
-        }, 900);
+        }, clearDelayMs);
       } else {
         if (prog.direction === "outgoing") {
           activeOutgoingTransferIdRef.current = tid;
@@ -912,35 +982,47 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         }
         setActiveTransfers((prev) => {
           const existing = prev[tid];
-          // Anti-duplicate retry guard (v0.32.0 Item #5): when a fresh incoming transfer starts
-          // for the same filename (retry after interruption), immediately evict any stale older incoming bar!
           const cleaned: Record<string, TransferProgressPayload> = { ...prev };
-          if (!existing && prog.direction === "incoming" && prog.file_name) {
+          // Seamless handoff (Item #6): when file k+1 starts in the same batch & direction,
+          // atomically replace the finished file k entry in the same render frame (ZERO disappear/reappear flicker!).
+          if (!existing) {
             for (const [oldId, oldP] of Object.entries(cleaned)) {
-              if (
-                oldId !== tid &&
+              if (oldId === tid) continue;
+              const sameBatchFinished =
+                oldP.direction === prog.direction &&
+                (oldP.status === "completed" || oldP.percent >= 100) &&
+                ((prog.batch_id && oldP.batch_id === prog.batch_id) ||
+                  (prog.direction === "outgoing" && oldP.direction === "outgoing"));
+              const staleSameFileRetry =
+                prog.direction === "incoming" &&
                 oldP.direction === "incoming" &&
-                oldP.file_name === prog.file_name
-              ) {
-                cancelledTransferIdsRef.current.add(oldId);
+                prog.file_name &&
+                oldP.file_name === prog.file_name;
+              if (sameBatchFinished || staleSameFileRetry) {
+                if (staleSameFileRetry) cancelledTransferIdsRef.current.add(oldId);
                 resumeFloorByFileRef.current.delete(oldId);
                 delete cleaned[oldId];
               }
             }
           }
           // Strict monotonic guard keyed by transfer_id so brand-new transfers always start strictly at 0.0%
-          // in 1:1 lockstep while breakpoint resumes on the same transfer_id never jump backward!
           const prevFloor = resumeFloorByFileRef.current.get(tid) || 0;
           const samePrev = existing ? existing.percent : 0;
           const nextPct =
             prog.status === "transferring"
               ? Math.max(prog.percent, prevFloor, samePrev)
+              : existing
+              ? Math.max(prog.percent, samePrev)
               : prog.percent;
           resumeFloorByFileRef.current.set(tid, nextPct);
           return {
             ...cleaned,
             [tid]: {
               ...prog,
+              file_name: prog.file_name || existing?.file_name || "",
+              batch_id: prog.batch_id ?? existing?.batch_id ?? null,
+              batch_index: prog.batch_index ?? existing?.batch_index ?? null,
+              batch_total: prog.batch_total ?? existing?.batch_total ?? null,
               percent: nextPct,
               transferred_bytes: existing
                 ? Math.max(existing.transferred_bytes, prog.transferred_bytes)
@@ -958,6 +1040,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       unlistenCloud?.();
       unlistenTransfer?.();
       unlistenProgress?.();
+      unlistenBatchCancelled?.();
       unlistenLiveClip?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1018,7 +1101,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           } else if (zone === "live-clipboard") {
             setDropHover({ kind: "live-clipboard" });
           } else if (zone === "send-files") {
-            setPickMenuOpen(false);
             setDropHover({ kind: "send-files" });
           } else {
             setDropHover(null);
@@ -1156,11 +1238,17 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       if (expanded.length === 0) return;
 
       setPendingSharedQueue((prev) => {
-        const merged = [...prev];
+        const next = [...prev];
         for (const f of expanded) {
-          if (!merged.includes(f)) merged.push(f);
+          const fname = baseName(f).toLowerCase();
+          const filtered = next.filter(
+            (ex) => baseName(ex).toLowerCase() !== fname
+          );
+          filtered.push(f);
+          next.length = 0;
+          next.push(...filtered);
         }
-        return merged;
+        return next;
       });
       refreshStatus().catch(() => {});
       onToast(
@@ -1267,10 +1355,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     );
   };
 
-  // Transfer Controls: Pause / Resume / Stop / Retry + Queue Management
+  // Transfer Controls: Pause / Resume / Stop / Retry + Queue Management (v0.37.0 Item #9 bidirectional sync)
   const handlePauseTransfer = async (transferId: string) => {
     try {
-      await pauseActiveTransfer(transferId);
+      const bid = activeTransfers[transferId]?.batch_id ?? null;
+      await pauseActiveTransfer(transferId, bid);
       setActiveTransfers((prev) => {
         const cur = prev[transferId];
         if (!cur) return prev;
@@ -1286,7 +1375,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   const handleResumeTransfer = async (transferId: string) => {
     try {
-      await resumeActiveTransfer(transferId);
+      const bid = activeTransfers[transferId]?.batch_id ?? null;
+      await resumeActiveTransfer(transferId, bid);
       setActiveTransfers((prev) => {
         const cur = prev[transferId];
         if (!cur) return prev;
@@ -1302,19 +1392,37 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   const handleStopTransfer = async (transferId: string) => {
     try {
-      const targetDir = activeTransfers[transferId]?.direction;
+      const curProg = activeTransfers[transferId];
+      const targetDir = curProg?.direction;
+      const bid =
+        curProg?.batch_id ??
+        (targetDir === "outgoing" ? activeOutgoingBatchIdRef.current : null);
       cancelledTransferIdsRef.current.add(transferId);
+      if (bid) {
+        cancelledBatchIdsRef.current.add(bid);
+      }
       resumeFloorByFileRef.current.delete(transferId);
       if (activeOutgoingTransferIdRef.current === transferId) {
         activeOutgoingTransferIdRef.current = null;
       }
       setActiveTransfers((prev) => {
-        if (!prev[transferId]) return prev;
         const next = { ...prev };
-        delete next[transferId];
-        return next;
+        let changed = false;
+        if (next[transferId]) {
+          delete next[transferId];
+          changed = true;
+        }
+        if (bid) {
+          for (const [id, p] of Object.entries(next)) {
+            if (p.batch_id === bid) {
+              delete next[id];
+              changed = true;
+            }
+          }
+        }
+        return changed ? next : prev;
       });
-      await cancelActiveTransfer(transferId);
+      await cancelActiveTransfer(transferId, bid);
       const queuedLeft =
         targetDir === "outgoing" ? transferQueueRef.current.length : 0;
       onToast(
@@ -1333,7 +1441,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   };
 
   const handleRetryStalledTransfer = async (transferId: string) => {
+    const bid = activeTransfers[transferId]?.batch_id ?? null;
     cancelledTransferIdsRef.current.add(transferId);
+    if (bid) cancelledBatchIdsRef.current.add(bid);
     resumeFloorByFileRef.current.delete(transferId);
     if (activeOutgoingTransferIdRef.current === transferId) {
       activeOutgoingTransferIdRef.current = null;
@@ -1344,7 +1454,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       delete next[transferId];
       return next;
     });
-    await cancelActiveTransfer(transferId).catch(() => {});
+    await cancelActiveTransfer(transferId, bid).catch(() => {});
     if (lastFileBatch) {
       executeSendFilePaths(
         lastFileBatch.filePaths,
@@ -1793,6 +1903,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
     setLastFileBatch({ filePaths: files, directTarget });
     setActiveOutgoingTarget(job.targetSummary);
+    activeOutgoingBatchIdRef.current = batchId;
     activeOutgoingRunRef.current = { job, currentFileIdx: 0 };
     preemptingFlagRef.current = false;
     setRetryJob(null);
@@ -1803,6 +1914,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       const targetDirToUse = job.targetDir;
 
       for (let i = 0; i < files.length; i++) {
+        if (batchId && cancelledBatchIdsRef.current.has(batchId)) {
+          throw new Error("传输已停止");
+        }
         currentIdx = i;
         if (activeOutgoingRunRef.current) {
           activeOutgoingRunRef.current.currentFileIdx = i;
@@ -1862,6 +1976,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 relPath,
                 pinCode: peerPinInput || undefined,
                 batchId,
+                batchIndex: i,
+                batchTotal: files.length,
                 targetDir: targetDirToUse,
               });
               lanSentKeys.add(pkey);
@@ -1901,6 +2017,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   targetId: cp.device_id,
                   targetLabel: cp.device_name,
                   batchId,
+                  batchIndex: i,
+                  batchTotal: files.length,
                   targetDir: targetDirToUse,
                 });
                 sentAny = true;
@@ -1968,8 +2086,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       }
     } finally {
       activeOutgoingRunRef.current = null;
+      activeOutgoingBatchIdRef.current = null;
       preemptingFlagRef.current = false;
       setBatchProgress(null);
+      // v0.37.0 Item #15: Automatically remove temporary staged copies inside shared_inbox / cineecatch_staged after transfer completes
+      // (safely ignores original user files outside cache directories!).
+      if (!preemptingFlagRef.current) {
+        cleanupStagedFiles(files).catch(() => {});
+      }
     }
   };
 
@@ -2140,27 +2264,29 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     setPendingSharedQueue((prev) => {
       const next = [...prev];
       for (const f of files) {
-        if (!next.includes(f)) next.push(f);
+        const fname = baseName(f).toLowerCase();
+        const filtered = next.filter(
+          (ex) => baseName(ex).toLowerCase() !== fname
+        );
+        filtered.push(f);
+        next.length = 0;
+        next.push(...filtered);
       }
       return next;
     });
   };
 
-  const handleDesktopPickAndSendFiles = async () => {
-    setPickMenuOpen(false);
-    const files = await pickFilesForTransfer();
-    if (files.length === 0) return;
-    stageFilesIntoCache(files);
-  };
-
-  const handleDesktopPickAndSendFolders = async () => {
-    setPickMenuOpen(false);
-    const folders = await pickFoldersForTransfer();
-    if (folders.length === 0) return;
-    const pairs = await expandPathsWithRel(folders);
+  // v0.37.0 Item #5: Unified Direct File & Folder Picker (NO dropdown menu!)
+  // - macOS: native NSOpenPanel supporting single/multi files AND single/multi folders simultaneously!
+  // - Windows / Linux: directly opens UnifiedFileBrowserModal supporting single/multi files AND folders simultaneously!
+  const handleUnifiedSelectionConfirmed = async (selectedPaths: string[]) => {
+    if (selectedPaths.length === 0) return;
+    const pairs = await expandPathsWithRel(selectedPaths);
     if (pairs.length === 0) {
       onToast(
-        lang === "zh" ? "所选文件夹内没有可传送的文件" : "No files found in selected folder(s)",
+        lang === "zh"
+          ? "所选项目中没有可传送的文件"
+          : "No transferable files found in selection",
         "info"
       );
       return;
@@ -2172,10 +2298,26 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     stageFilesIntoCache(paths);
     onToast(
       lang === "zh"
-        ? `已载入文件夹内共 ${paths.length} 个文件（保留目录结构）`
-        : `Staged ${paths.length} file(s) with folder structure`,
+        ? `已载入 ${paths.length} 个文件至待推送区`
+        : `Staged ${paths.length} file(s) ready to push`,
       "success"
     );
+  };
+
+  const handleDirectPickFilesAndFolders = async () => {
+    try {
+      const nativePicked = await pickFilesAndFoldersNative();
+      if (nativePicked === null) {
+        // Windows / Linux: directly open unified built-in file & folder browser
+        setShowUnifiedBrowser(true);
+        return;
+      }
+      if (nativePicked.length > 0) {
+        await handleUnifiedSelectionConfirmed(nativePicked);
+      }
+    } catch {
+      setShowUnifiedBrowser(true);
+    }
   };
 
   const handleMobileFilesChosen = async (
@@ -2290,11 +2432,31 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         });
       }
     }
-    return Array.from(map.values()).sort((a, b) => {
+    const all = Array.from(map.values());
+    const visible = hideOfflinePeers ? all.filter((m) => m.online) : all;
+    const isMutualOf = (m: (typeof all)[number]) => {
+      if (!m.online) return false;
+      const lanSel = m.lanPeer
+        ? selectedLanIds.includes(m.lanPeer.device_id)
+        : false;
+      const cloudSel = m.cloudPeer
+        ? selectedCloudIds.includes(m.cloudPeer.device_id)
+        : false;
+      const isSelected = lanSel || cloudSel;
+      const peerCheckedMe =
+        (m.lanPeer ? m.lanPeer.peer_checked_me !== false : false) ||
+        (m.cloudPeer ? m.cloudPeer.peer_checked_me !== false : false);
+      return isSelected && peerCheckedMe;
+    };
+    // v0.37.0 Item #10: Mutually checked active devices ALWAYS sort first, then other online peers, then offline!
+    return visible.sort((a, b) => {
+      const aMutual = isMutualOf(a);
+      const bMutual = isMutualOf(b);
+      if (aMutual !== bMutual) return aMutual ? -1 : 1;
       if (a.online !== b.online) return a.online ? -1 : 1;
       return a.device_name.localeCompare(b.device_name);
     });
-  }, [peers, cloudStatus.peers]);
+  }, [peers, cloudStatus.peers, hideOfflinePeers, selectedLanIds, selectedCloudIds]);
 
   const totalPeerCount = mergedPeers.length;
   const onlinePeerCount = mergedPeers.filter((m) => m.online).length;
@@ -2828,104 +2990,99 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             />
           </div>
 
-          {prog.direction === "outgoing" &&
-            batchProgress &&
-            batchProgress.totalFiles > 1 && (
+          {(() => {
+            // v0.37.0 Item #9: Render Overall Batch Progress Bar on BOTH Sender AND Receiver!
+            const effBatchTotal =
+              prog.batch_total && prog.batch_total > 1
+                ? prog.batch_total
+                : prog.direction === "outgoing" &&
+                  batchProgress &&
+                  batchProgress.totalFiles > 1
+                ? batchProgress.totalFiles
+                : 0;
+            const effBatchIndex =
+              prog.batch_index != null
+                ? prog.batch_index
+                : prog.direction === "outgoing" && batchProgress
+                ? batchProgress.currentIndex
+                : 0;
+            if (effBatchTotal <= 1) return null;
+            const overallPct = Math.min(
+              100,
+              ((effBatchIndex + Math.min(100, prog.percent) / 100) /
+                effBatchTotal) *
+                100
+            );
+            return (
               <div className="prog-batch-block">
                 <div className="prog-batch-info">
                   <span>
                     {lang === "zh" ? "总进度" : "Overall"}:{" "}
                     <strong>
-                      {batchProgress.currentIndex + 1} /{" "}
-                      {batchProgress.totalFiles}
+                      {Math.min(effBatchIndex + 1, effBatchTotal)} /{" "}
+                      {effBatchTotal}
                     </strong>
                   </span>
-                  <span>
-                    {Math.min(
-                      100,
-                      ((batchProgress.currentIndex +
-                        Math.min(100, prog.percent) / 100) /
-                        batchProgress.totalFiles) *
-                        100
-                    ).toFixed(1)}
-                    %
-                  </span>
+                  <span>{overallPct.toFixed(1)}%</span>
                 </div>
                 <div className="prog-track prog-track-batch">
                   <div
                     className="prog-fill prog-fill-batch prog-fill-flowing"
-                    style={{
-                      width: `${Math.min(
-                        100,
-                        ((batchProgress.currentIndex +
-                          Math.min(100, prog.percent) / 100) /
-                          batchProgress.totalFiles) *
-                          100
-                      )}%`,
-                    }}
+                    style={{ width: `${overallPct}%` }}
                   />
                 </div>
               </div>
-            )}
+            );
+          })()}
 
           <div className="prog-controls-centered">
-            {prog.direction === "outgoing" ? (
-              <>
-                {prog.status === "paused" ? (
-                  <button
-                    className="btn btn-sm btn-primary btn-pill"
-                    onClick={() => handleResumeTransfer(prog.transfer_id)}
-                  >
-                    <Play size={12} /> {t.sync.resumeBtn}
-                  </button>
-                ) : (
-                  <button
-                    className="btn btn-sm btn-outline btn-pill"
-                    onClick={() => handlePauseTransfer(prog.transfer_id)}
-                  >
-                    <Pause size={12} /> {t.sync.pauseBtn}
-                  </button>
-                )}
-                {lastFileBatch && (
-                  <button
-                    className="btn btn-sm btn-secondary btn-pill"
-                    onClick={() => handleRetryStalledTransfer(prog.transfer_id)}
-                  >
-                    <RotateCcw size={12} /> {t.sync.retryBtn}
-                  </button>
-                )}
-                <button
-                  className="btn btn-sm btn-danger-outline btn-pill"
-                  onClick={() => handleStopTransfer(prog.transfer_id)}
-                >
-                  <Square size={12} /> {t.sync.stopBtn}
-                </button>
-              </>
+            {prog.status === "paused" ? (
+              <button
+                className="btn btn-sm btn-primary btn-pill"
+                onClick={() => handleResumeTransfer(prog.transfer_id)}
+              >
+                <Play size={12} /> {t.sync.resumeBtn}
+              </button>
             ) : (
-              <>
+              <button
+                className="btn btn-sm btn-outline btn-pill"
+                onClick={() => handlePauseTransfer(prog.transfer_id)}
+              >
+                <Pause size={12} /> {t.sync.pauseBtn}
+              </button>
+            )}
+            {prog.direction === "outgoing" ? (
+              lastFileBatch && (
                 <button
                   className="btn btn-sm btn-secondary btn-pill"
-                  onClick={async () => {
-                    await refreshStatus();
-                    onToast(
-                      lang === "zh"
-                        ? "已刷新连接通道，等待断点续传"
-                        : "Link refreshed for resumable receive",
-                      "info"
-                    );
-                  }}
+                  onClick={() => handleRetryStalledTransfer(prog.transfer_id)}
                 >
-                  <RotateCcw size={12} />{" "}
-                  {lang === "zh" ? "刷新重连" : "Reconnect"}
+                  <RotateCcw size={12} /> {t.sync.retryBtn}
                 </button>
-                <button
-                  className="btn btn-sm btn-danger-outline btn-pill"
-                  onClick={() => handleStopTransfer(prog.transfer_id)}
-                >
-                  <Square size={12} /> {t.sync.stopBtn}
-                </button>
-              </>
+              )
+            ) : (
+              <button
+                className="btn btn-sm btn-secondary btn-pill"
+                onClick={async () => {
+                  await refreshStatus();
+                  onToast(
+                    lang === "zh"
+                      ? "已刷新连接通道，等待断点续传"
+                      : "Link refreshed for resumable receive",
+                    "info"
+                  );
+                }}
+              >
+                <RotateCcw size={12} />{" "}
+                {lang === "zh" ? "刷新重连" : "Reconnect"}
+              </button>
             )}
+            <button
+              className="btn btn-sm btn-danger-outline btn-pill"
+              onClick={() => handleStopTransfer(prog.transfer_id)}
+            >
+              <Square size={12} /> {t.sync.stopBtn}
+            </button>
           </div>
         </div>
         );
@@ -3417,56 +3574,25 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               </button>
             </div>
           ) : (
-            <div style={{ position: "relative", width: "100%" }}>
-              <button
-                data-drop-zone="send-files"
-                className={`btn btn-primary btn-block sync-wide-std-btn ${
-                  dropHover?.kind === "send-files" ? "drop-active" : ""
-                }`}
-                title={t.sync.sendFileSub}
-                onClick={() => setPickMenuOpen((v) => !v)}
-              >
-                <FileUp size={16} />
-                <span>
-                  {dropHover?.kind === "send-files"
-                    ? lang === "zh"
-                      ? "松开即可载入待推送区"
-                      : "Release to stage files"
-                    : lang === "zh"
-                    ? "选择文件 文件夹"
-                    : "Select Files / Folders"}
-                </span>
-              </button>
-              {pickMenuOpen && (
-                <div
-                  className="floating-context-menu"
-                  style={{
-                    position: "absolute",
-                    top: "calc(100% + 6px)",
-                    left: "50%",
-                    transform: "translateX(-50%)",
-                    minWidth: 210,
-                    zIndex: 40,
-                  }}
-                  onMouseLeave={() => setPickMenuOpen(false)}
-                >
-                  <button
-                    className="ctx-menu-item"
-                    onClick={handleDesktopPickAndSendFiles}
-                  >
-                    <FileUp size={14} />{" "}
-                    {lang === "zh" ? "选择文件（支持多选）" : "Select Files (Multi)"}
-                  </button>
-                  <button
-                    className="ctx-menu-item"
-                    onClick={handleDesktopPickAndSendFolders}
-                  >
-                    <FolderOpen size={14} />{" "}
-                    {lang === "zh" ? "选择文件夹（含全部子目录）" : "Select Folders (Recursive)"}
-                  </button>
-                </div>
-              )}
-            </div>
+            <button
+              data-drop-zone="send-files"
+              className={`btn btn-primary btn-block sync-wide-std-btn ${
+                dropHover?.kind === "send-files" ? "drop-active" : ""
+              }`}
+              title={t.sync.sendFileSub}
+              onClick={handleDirectPickFilesAndFolders}
+            >
+              <FileUp size={16} />
+              <span>
+                {dropHover?.kind === "send-files"
+                  ? lang === "zh"
+                    ? "松开即可载入待推送区"
+                    : "Release to stage files"
+                  : lang === "zh"
+                  ? "选择文件 文件夹"
+                  : "Select Files / Folders"}
+              </span>
+            </button>
           )}
         </div>
 
@@ -3526,11 +3652,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   <span
                     className="dir-tag-del"
                     style={{ marginLeft: 4 }}
-                    onClick={() =>
+                    onClick={() => {
+                      cleanupStagedFiles([fp]).catch(() => {});
                       setPendingSharedQueue((prev) =>
                         prev.filter((_, i) => i !== idx)
-                      )
-                    }
+                      );
+                    }}
                   >
                     ×
                   </span>
@@ -3559,7 +3686,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               </button>
               <button
                 className="btn btn-sm btn-outline btn-pill"
-                onClick={() => setPendingSharedQueue([])}
+                onClick={() => {
+                  const toClean = [...pendingSharedQueue];
+                  setPendingSharedQueue([]);
+                  cleanupStagedFiles(toClean).catch(() => {});
+                }}
               >
                 <Trash2 size={14} /> {lang === "zh" ? "移除文件" : "Remove Files"}
               </button>
@@ -4387,30 +4518,29 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               style={{ left: progCtxMenu.x, top: progCtxMenu.y }}
               onClick={(e) => e.stopPropagation()}
             >
-              {ctxProg.direction === "outgoing" &&
-                (ctxProg.status === "paused" ? (
-                  <button
-                    className="ctx-menu-item"
-                    onClick={() => {
-                      const tid = ctxProg.transfer_id;
-                      setProgCtxMenu(null);
-                      handleResumeTransfer(tid);
-                    }}
-                  >
-                    <Play size={14} /> {t.sync.resumeBtn}
-                  </button>
-                ) : (
-                  <button
-                    className="ctx-menu-item"
-                    onClick={() => {
-                      const tid = ctxProg.transfer_id;
-                      setProgCtxMenu(null);
-                      handlePauseTransfer(tid);
-                    }}
-                  >
-                    <Pause size={14} /> {t.sync.pauseBtn}
-                  </button>
-                ))}
+              {ctxProg.status === "paused" ? (
+                <button
+                  className="ctx-menu-item"
+                  onClick={() => {
+                    const tid = ctxProg.transfer_id;
+                    setProgCtxMenu(null);
+                    handleResumeTransfer(tid);
+                  }}
+                >
+                  <Play size={14} /> {t.sync.resumeBtn}
+                </button>
+              ) : (
+                <button
+                  className="ctx-menu-item"
+                  onClick={() => {
+                    const tid = ctxProg.transfer_id;
+                    setProgCtxMenu(null);
+                    handlePauseTransfer(tid);
+                  }}
+                >
+                  <Pause size={14} /> {t.sync.pauseBtn}
+                </button>
+              )}
               {ctxProg.direction === "outgoing" && lastFileBatch && (
                 <>
                   <button
@@ -4663,14 +4793,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </div>
         </div>
       )}
-      {/* Full Transfer History File Viewer & Exporter Modal (v0.36.0 Item #6) */}
+      {/* Full Transfer History Modal — Matching Main Transfer History Card Layout (NO Resend button! v0.37.0 Item #4) */}
       {showFullHistoryModal && (
         <div
           className="modal-backdrop"
           onClick={() => setShowFullHistoryModal(false)}
         >
           <div
-            className="glass-card logs-modal-card"
+            className="glass-card full-history-modal-card"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="card-header-bar settings-modal-header">
@@ -4725,7 +4855,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             {fullHistoryPath && (
               <div
                 style={{
-                  padding: "6px 14px 0",
+                  padding: "6px 14px 2px",
                   fontSize: 11.5,
                   color: "var(--text-muted)",
                   wordBreak: "break-all",
@@ -4735,7 +4865,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 <code>{fullHistoryPath}</code>
               </div>
             )}
-            <div className="logs-viewer-body">
+            <div className="full-history-list-body">
               {fullHistoryList.length === 0 ? (
                 <p className="muted-text" style={{ padding: 16 }}>
                   {lang === "zh"
@@ -4743,38 +4873,261 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     : "No persisted transfer history yet"}
                 </p>
               ) : (
-                fullHistoryList.map((r) => {
-                  const dirTag =
-                    r.direction === "incoming"
-                      ? lang === "zh"
-                        ? "接收"
-                        : "IN"
-                      : r.direction === "pc_shared"
-                      ? "QR"
-                      : lang === "zh"
-                      ? "发送"
-                      : "OUT";
-                  const paths =
-                    r.file_paths && r.file_paths.length > 0
-                      ? r.file_paths
-                      : r.file_path
-                      ? [r.file_path]
+                fullHistoryList.map((item) => {
+                  const allPaths =
+                    item.file_paths && item.file_paths.length > 0
+                      ? item.file_paths
+                      : item.file_path
+                      ? [item.file_path]
                       : [];
+                  const isMulti = allPaths.length > 1;
+                  const canDragImage =
+                    item.kind === "image" &&
+                    Boolean(item.image_base64) &&
+                    !platform.is_mobile;
+                  const canDragFiles =
+                    item.kind === "file" &&
+                    allPaths.length > 0 &&
+                    !platform.is_mobile;
+                  const dirTipLabel =
+                    item.direction === "incoming"
+                      ? lang === "zh"
+                        ? "接收来自"
+                        : "Received from"
+                      : item.direction === "pc_shared"
+                      ? lang === "zh"
+                        ? "扫码共享"
+                        : "QR Shared"
+                      : lang === "zh"
+                      ? "发送至"
+                      : "Sent to";
+                  const kindTipLabel =
+                    item.kind === "file"
+                      ? lang === "zh"
+                        ? `文件 (${allPaths.length || 1} 项)`
+                        : `File (${allPaths.length || 1})`
+                      : item.kind === "image"
+                      ? lang === "zh"
+                        ? "图像"
+                        : "Image"
+                      : lang === "zh"
+                      ? "文本"
+                      : "Text";
+                  const detailLines = [
+                    `${dirTipLabel}: ${item.peer_name}`,
+                    `${lang === "zh" ? "时间" : "Time"}: ${item.timestamp}`,
+                    `${lang === "zh" ? "类型 / 大小" : "Type / Size"}: ${kindTipLabel} · ${formatBytes(
+                      item.size_bytes
+                    )}`,
+                  ];
+                  if (item.kind === "file" && allPaths.length > 0) {
+                    const shown = allPaths.slice(0, 8);
+                    detailLines.push(
+                      `${lang === "zh" ? "路径" : "Path(s)"}:\n${shown.join("\n")}${
+                        allPaths.length > 8
+                          ? `\n... (+${allPaths.length - 8})`
+                          : ""
+                      }`
+                    );
+                  } else if (item.text_content) {
+                    const preview =
+                      item.text_content.length > 260
+                        ? `${item.text_content.slice(0, 260)}...`
+                        : item.text_content;
+                    detailLines.push(
+                      `${lang === "zh" ? "内容" : "Content"}: ${preview}`
+                    );
+                  }
+                  const rowTooltip = detailLines.join("\n");
+
                   return (
-                    <div key={r.id} className="log-line">
-                      <span className="log-ts">{r.timestamp}</span>
-                      <span
-                        className={`log-lvl ${
-                          r.direction === "incoming" ? "info" : "warn"
+                    <div
+                      key={item.id}
+                      title={!platform.is_mobile ? rowTooltip : undefined}
+                      className={`transfer-row ${
+                        canDragFiles ? "native-draggable-row" : ""
+                      }`}
+                      draggable={canDragImage}
+                      onPointerDown={(e) => {
+                        if (!canDragFiles || e.button !== 0) return;
+                        if ((e.target as HTMLElement).closest("button")) return;
+                        nativeDragStartRef.current = {
+                          x: e.clientX,
+                          y: e.clientY,
+                          paths: allPaths,
+                        };
+                      }}
+                      onPointerMove={(e) => {
+                        const st = nativeDragStartRef.current;
+                        if (!st) return;
+                        if ((e.buttons & 1) === 0) {
+                          nativeDragStartRef.current = null;
+                          return;
+                        }
+                        if (Math.hypot(e.clientX - st.x, e.clientY - st.y) >= 6) {
+                          const pathsToDrag = st.paths;
+                          nativeDragStartRef.current = null;
+                          startNativeFileDrag(pathsToDrag).catch((err) => {
+                            onToast(String(err), "error");
+                          });
+                        }
+                      }}
+                      onPointerUp={() => {
+                        nativeDragStartRef.current = null;
+                      }}
+                      onPointerCancel={() => {
+                        nativeDragStartRef.current = null;
+                      }}
+                      onDragStart={(e) => {
+                        if (canDragImage && item.image_base64) {
+                          const fname = `CineeCatch_${item.timestamp.replace(/:/g, "")}.png`;
+                          e.dataTransfer.setData(
+                            "DownloadURL",
+                            `image/png:${fname}:${item.image_base64}`
+                          );
+                          e.dataTransfer.effectAllowed = "copy";
+                        }
+                      }}
+                    >
+                      <div
+                        className={`dir-badge ${
+                          item.direction === "incoming" ? "incoming" : "outgoing"
                         }`}
                       >
-                        {dirTag}
-                      </span>
-                      <span className="log-mod">[{r.peer_name}]</span>
-                      <span className="log-msg">
-                        {r.summary} ({formatBytes(r.size_bytes)})
-                        {paths.length > 0 ? ` — ${paths.join(" | ")}` : ""}
-                      </span>
+                        {item.direction === "incoming" ? (
+                          <ArrowDownLeft size={14} />
+                        ) : (
+                          <ArrowUpRight size={14} />
+                        )}
+                      </div>
+                      <div className="transfer-body">
+                        <div className="transfer-head">
+                          <strong>
+                            {(() => {
+                              const localizedPeer =
+                                lang === "en"
+                                  ? item.peer_name
+                                      .replace(/\(跨网\)/g, "(Cloud)")
+                                      .replace(/跨网设备/g, "Cloud Peer")
+                                  : item.peer_name;
+                              return item.direction === "incoming"
+                                ? `${t.sync.from} ${localizedPeer}`
+                                : item.direction === "pc_shared"
+                                ? t.sync.sharedQr
+                                : `${t.sync.to} ${localizedPeer}`;
+                            })()}
+                          </strong>
+                          <span className="meta-tag">
+                            {item.timestamp} · {formatBytes(item.size_bytes)}
+                          </span>
+                        </div>
+                        {(item.kind === "text" || item.kind === "html") && (
+                          <p className="transfer-snippet">{item.text_content}</p>
+                        )}
+                        {item.kind === "image" && item.image_base64 && (
+                          <img
+                            src={item.image_base64}
+                            alt="Transferred"
+                            className="transfer-img-thumb"
+                          />
+                        )}
+                        {item.kind === "file" && (
+                          <p className="transfer-filepath">
+                            📄 {item.summary}
+                            {!isMulti && allPaths[0] && <code>{allPaths[0]}</code>}
+                            {isMulti && (
+                              <span className="batch-count-pill">
+                                {allPaths.length} files
+                              </span>
+                            )}
+                          </p>
+                        )}
+                      </div>
+                      <div className="transfer-actions">
+                        {(item.kind === "text" || item.kind === "html") &&
+                          item.text_content && (
+                            <button
+                              className="btn btn-sm btn-outline btn-pill"
+                              onClick={async () => {
+                                await copyTextToClipboard(item.text_content!);
+                                onToast(
+                                  lang === "zh"
+                                    ? "已复制到剪贴板"
+                                    : "Copied to clipboard",
+                                  "success"
+                                );
+                              }}
+                            >
+                              <ClipboardCheck size={14} /> {t.sync.copy}
+                            </button>
+                          )}
+                        {item.kind === "image" && item.image_base64 && (
+                          <>
+                            <button
+                              className="btn btn-sm btn-outline btn-pill"
+                              title={t.sync.copy}
+                              onClick={async () => {
+                                await copyImageToClipboard(item.image_base64!);
+                                onToast(
+                                  lang === "zh"
+                                    ? "图像已写入剪贴板"
+                                    : "Image copied",
+                                  "success"
+                                );
+                              }}
+                            >
+                              <ClipboardCheck size={14} />
+                            </button>
+                            <button
+                              className="btn btn-sm btn-outline btn-pill"
+                              title={t.capture.saveFile}
+                              onClick={() =>
+                                saveImageWithDialog(item.image_base64!)
+                              }
+                            >
+                              <Download size={14} />
+                            </button>
+                          </>
+                        )}
+                        {item.kind === "file" && allPaths.length > 0 && (
+                          <>
+                            <button
+                              className="btn btn-sm btn-outline btn-pill"
+                              onClick={(e) => {
+                                if (isMulti) {
+                                  openBatchMenuAt(e, "open", allPaths);
+                                } else {
+                                  openReceivedFile(allPaths[0]).catch((err) =>
+                                    onToast(String(err), "error")
+                                  );
+                                }
+                              }}
+                            >
+                              <ExternalLink size={13} /> {t.sync.openFile}
+                            </button>
+                            <button
+                              className="btn btn-sm btn-outline btn-pill"
+                              onClick={(e) => {
+                                const topFolders =
+                                  extractTopLevelFolderItems(allPaths);
+                                if (topFolders.length > 1) {
+                                  openBatchMenuAt(
+                                    e,
+                                    "folder",
+                                    topFolders.map((it) => it.openPath)
+                                  );
+                                } else if (topFolders.length === 1) {
+                                  openFileFolder(topFolders[0].openPath).catch(
+                                    (err) => onToast(String(err), "error")
+                                  );
+                                }
+                              }}
+                            >
+                              <FolderOpen size={14} /> {t.sync.openFolder}
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                   );
                 })
@@ -4783,6 +5136,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Unified File & Folder Browser Modal for Windows & Linux (v0.37.0 Item #5) */}
+      <UnifiedFileBrowserModal
+        open={showUnifiedBrowser}
+        lang={lang}
+        onClose={() => setShowUnifiedBrowser(false)}
+        onConfirm={handleUnifiedSelectionConfirmed}
+      />
     </div>
   );
 };

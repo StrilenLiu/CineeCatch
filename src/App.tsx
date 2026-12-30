@@ -129,10 +129,10 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.36.0" & expose data-lang for CSS layout centering (Item #15)
+  // Keep OS window title strictly "CineeCatch v0.37.0" & expose data-lang for CSS layout centering (Item #15)
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.36.0";
+      document.title = "CineeCatch v0.37.0";
       document.documentElement.dataset.lang = lang;
     }
   }, [isCaptureOverlay, lang]);
@@ -149,6 +149,26 @@ export const App: React.FC = () => {
     return () => document.removeEventListener("visibilitychange", syncHidden);
   }, [isCaptureOverlay]);
 
+  // Helper: deduplicate incoming shared file paths by filename so repeated WeChat shares replace stale entries cleanly (Item #15)
+  const appendDedupSharedFiles = useCallback((files: string[]) => {
+    if (!files || files.length === 0) return;
+    setIncomingSharedFiles((prev) => {
+      const next = [...prev];
+      for (const f of files) {
+        const fname = (f.split(/[\\/]/).pop() || f).toLowerCase();
+        const filtered = next.filter(
+          (ex) => (ex.split(/[\\/]/).pop() || ex).toLowerCase() !== fname
+        );
+        filtered.push(f);
+        next.length = 0;
+        next.push(...filtered);
+      }
+      return next;
+    });
+    // v0.37.0 Item #16: ALWAYS force-switch to AirSync tab whenever external files arrive (even on cold start!)
+    setActiveTab("airsync");
+  }, []);
+
   // iOS Foreground/Background Lifecycle:
   // - Entering background: request extended iOS background task time so active transfers stay alive (#7)
   // - Returning to foreground: drain Documents/Inbox shared files, drain cineecatch:// shortcut actions (#1),
@@ -160,8 +180,7 @@ export const App: React.FC = () => {
       takePendingSharedFiles()
         .then((files) => {
           if (files && files.length > 0) {
-            setIncomingSharedFiles((prev) => [...prev, ...files]);
-            setActiveTab("airsync");
+            appendDedupSharedFiles(files);
           }
         })
         .catch(() => {});
@@ -175,6 +194,8 @@ export const App: React.FC = () => {
         })
         .catch(() => {});
     };
+    // Immediate drain right when platform.os === "ios" resolves on cold launch! (Item #16)
+    drainInboxAndShortcuts();
     const onVisible = () => {
       if (document.visibilityState === "hidden") {
         iosBeginBackgroundKeepalive().catch(() => {});
@@ -190,18 +211,18 @@ export const App: React.FC = () => {
     };
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("focus", drainInboxAndShortcuts);
-    // iOS-only foreground inbox poll for WeChat "Open With CineeCatch" (ZERO polling on Desktop! Item #9)
+    // iOS-only foreground inbox poll for WeChat "Open With CineeCatch" (ZERO polling on Desktop!)
     const iosInboxPoll = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         drainInboxAndShortcuts();
       }
-    }, 2200);
+    }, 1800);
     return () => {
       window.clearInterval(iosInboxPoll);
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("focus", drainInboxAndShortcuts);
     };
-  }, [isCaptureOverlay, platform.os]);
+  }, [isCaptureOverlay, platform.os, appendDedupSharedFiles]);
 
   // Global localized context menu: replaces native WebView English "Reload" with Chinese "刷新" (Item #1)
   useEffect(() => {
@@ -367,20 +388,23 @@ export const App: React.FC = () => {
       triggerShortcutAction(act);
     }).then((fn) => (unlistenShortcutUrl = fn));
 
-    // Drain any files passed via "Open With CineeCatch" before UI mounted
-    takePendingSharedFiles()
-      .then((files) => {
-        if (files && files.length > 0) {
-          setIncomingSharedFiles(files);
-          setActiveTab("airsync");
-        }
-      })
-      .catch(() => {});
+    // Drain any files passed via "Open With CineeCatch" before UI mounted AND on cold-start delays (v0.37.0 Item #16)
+    const drainColdStartShared = () => {
+      takePendingSharedFiles()
+        .then((files) => {
+          if (files && files.length > 0) {
+            appendDedupSharedFiles(files);
+          }
+        })
+        .catch(() => {});
+    };
+    drainColdStartShared();
+    const coldT1 = window.setTimeout(drainColdStartShared, 350);
+    const coldT2 = window.setTimeout(drainColdStartShared, 1100);
 
     subscribeTauriEvent<string[]>("app://incoming-shared-files", (files) => {
       if (files && files.length > 0) {
-        setIncomingSharedFiles((prev) => [...prev, ...files]);
-        setActiveTab("airsync");
+        appendDedupSharedFiles(files);
       }
     }).then((fn) => (unlistenShared = fn));
 
@@ -444,6 +468,8 @@ export const App: React.FC = () => {
     }).then((fn) => (unlistenShortcutCapture = fn));
 
     return () => {
+      window.clearTimeout(coldT1);
+      window.clearTimeout(coldT2);
       unlistenCapture?.();
       unlistenShortcutCapture?.();
       unlistenNav?.();
@@ -454,7 +480,7 @@ export const App: React.FC = () => {
       unlistenShortcutUrl?.();
       unlistenNotice?.();
     };
-  }, [isCaptureOverlay, pushCaptureRecord, showToast]);
+  }, [isCaptureOverlay, pushCaptureRecord, showToast, appendDedupSharedFiles]);
 
   // Global Ctrl+V image paste convenience when not typing in an input/textarea
   useEffect(() => {
@@ -739,12 +765,13 @@ export const App: React.FC = () => {
             lang={lang}
             uiMode={appSettings.ui_mode || "standard"}
             isVisible={activeTab === "airsync"}
+            hideOfflinePeers={appSettings.hide_offline_peers !== false}
             maxHistoryDisplay={
               appSettings.max_history_display && appSettings.max_history_display > 0
                 ? appSettings.max_history_display
                 : platform.is_mobile
                 ? 10
-                : 50
+                : 20
             }
             platform={platform}
             stagedImage={stagedP2pImage}

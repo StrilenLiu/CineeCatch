@@ -3,9 +3,12 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { readFile } from "@tauri-apps/plugin-fs";
 import type {
+  AppCacheStats,
   AppSettings,
   CapturedScreenPayload,
   CloudRoomStatus,
+  FsDirListing,
+  FsQuickRoot,
   LiveClipboardState,
   LocalDeviceProfile,
   LogEntry,
@@ -62,7 +65,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   custom_s3_region: "",
   custom_s3_access_key: "",
   custom_s3_secret_key: "",
-  max_history_display: 50,
+  max_history_display: 20,
+  hide_offline_peers: true,
 };
 
 export async function getPlatformInfo(): Promise<PlatformInfo> {
@@ -486,19 +490,94 @@ export async function stageBrowserFilesToTemp(
   return paths;
 }
 
-export async function cancelActiveTransfer(transferId: string): Promise<boolean> {
+export async function cancelActiveTransfer(
+  transferId: string,
+  batchId?: string | null
+): Promise<boolean> {
   if (!isTauriRuntime()) return false;
-  return invoke<boolean>("cancel_active_transfer", { transferId });
+  return invoke<boolean>("cancel_active_transfer", {
+    transferId,
+    batchId: batchId ?? null,
+  });
 }
 
-export async function pauseActiveTransfer(transferId: string): Promise<boolean> {
+export async function pauseActiveTransfer(
+  transferId: string,
+  batchId?: string | null
+): Promise<boolean> {
   if (!isTauriRuntime()) return false;
-  return invoke<boolean>("pause_active_transfer", { transferId });
+  return invoke<boolean>("pause_active_transfer", {
+    transferId,
+    batchId: batchId ?? null,
+  });
 }
 
-export async function resumeActiveTransfer(transferId: string): Promise<boolean> {
+export async function resumeActiveTransfer(
+  transferId: string,
+  batchId?: string | null
+): Promise<boolean> {
   if (!isTauriRuntime()) return false;
-  return invoke<boolean>("resume_active_transfer", { transferId });
+  return invoke<boolean>("resume_active_transfer", {
+    transferId,
+    batchId: batchId ?? null,
+  });
+}
+
+export async function pickFilesAndFoldersNative(): Promise<string[] | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string[]>("pick_files_and_folders_native");
+  } catch (err) {
+    const msg = String(err);
+    if (msg.includes("USE_CUSTOM_BROWSER")) return null;
+    throw err;
+  }
+}
+
+export async function getFsQuickRoots(): Promise<FsQuickRoot[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<FsQuickRoot[]>("get_fs_quick_roots");
+}
+
+export async function listFsEntries(dirPath: string): Promise<FsDirListing> {
+  return invoke<FsDirListing>("list_fs_entries", { dirPath });
+}
+
+export async function getCacheStats(): Promise<AppCacheStats> {
+  if (!isTauriRuntime()) {
+    return {
+      total_bytes: 0,
+      file_count: 0,
+      resume_bytes: 0,
+      staged_bytes: 0,
+      inbox_bytes: 0,
+      legacy_resume_bytes: 0,
+    };
+  }
+  return invoke<AppCacheStats>("get_cache_stats");
+}
+
+export async function clearAppCache(): Promise<AppCacheStats> {
+  if (!isTauriRuntime()) {
+    return {
+      total_bytes: 0,
+      file_count: 0,
+      resume_bytes: 0,
+      staged_bytes: 0,
+      inbox_bytes: 0,
+      legacy_resume_bytes: 0,
+    };
+  }
+  return invoke<AppCacheStats>("clear_app_cache");
+}
+
+export async function cleanupStagedFiles(paths: string[]): Promise<number> {
+  if (!isTauriRuntime() || paths.length === 0) return 0;
+  try {
+    return await invoke<number>("cleanup_staged_files", { paths });
+  } catch {
+    return 0;
+  }
 }
 
 export async function openReceivedFile(filePath: string): Promise<void> {
@@ -794,6 +873,8 @@ export async function p2pSendFile(params: {
   relPath?: string | null;
   pinCode?: string;
   batchId?: string | null;
+  batchIndex?: number | null;
+  batchTotal?: number | null;
   targetDir?: string | null;
 }): Promise<void> {
   return invoke<void>("p2p_send_file", {
@@ -805,6 +886,8 @@ export async function p2pSendFile(params: {
     relPath: params.relPath ?? null,
     pinCode: params.pinCode ?? null,
     batchId: params.batchId ?? null,
+    batchIndex: params.batchIndex ?? null,
+    batchTotal: params.batchTotal ?? null,
     targetDir: params.targetDir ?? null,
   });
 }
@@ -860,6 +943,8 @@ export async function cloudSendFile(params: {
   targetId?: string | null;
   targetLabel: string;
   batchId?: string | null;
+  batchIndex?: number | null;
+  batchTotal?: number | null;
   targetDir?: string | null;
 }): Promise<void> {
   return invoke<void>("cloud_send_file", {
@@ -868,6 +953,8 @@ export async function cloudSendFile(params: {
     targetId: params.targetId ?? null,
     targetLabel: params.targetLabel,
     batchId: params.batchId ?? null,
+    batchIndex: params.batchIndex ?? null,
+    batchTotal: params.batchTotal ?? null,
     targetDir: params.targetDir ?? null,
   });
 }

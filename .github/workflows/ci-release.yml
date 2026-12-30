@@ -366,8 +366,42 @@ jobs:
           fi
           npx tauri android build --apk --target aarch64
           VER=$(node -p "require('./package.json').version")
-          APK_PATH=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
-          cp "$APK_PATH" "CineeCatch_${VER}_android_arm64.apk"
+          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "Built raw Android APK: $RAW_APK"
+
+          # Sign Android APK with v1+v2+v3 APK Signature Scheme so Android never fails with "未包含任何证书"! (v0.37.0 Item #14)
+          KEYSTORE_FILE="$RUNNER_TEMP/cineecatch-release.jks"
+          KEY_ALIAS="${ANDROID_KEY_ALIAS:-cineecatch}"
+          STORE_PASS="${ANDROID_KEYSTORE_PASSWORD:-cineecatch2026}"
+          KEY_PASS="${ANDROID_KEY_PASSWORD:-cineecatch2026}"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+          else
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storepass "$STORE_PASS" \
+              -keypass "$KEY_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=CineeCatch, OU=Strilen, O=CineeCatch, L=Beijing, S=Beijing, C=CN"
+          fi
+
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$RUNNER_TEMP/aligned.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE_FILE" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$STORE_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "CineeCatch_${VER}_android_arm64.apk" \
+            "$RUNNER_TEMP/aligned.apk"
+          "$BUILD_TOOLS/apksigner" verify --verbose "CineeCatch_${VER}_android_arm64.apk"
+          ls -lh "CineeCatch_${VER}_android_arm64.apk"
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4

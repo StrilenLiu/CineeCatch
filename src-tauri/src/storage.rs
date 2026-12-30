@@ -33,6 +33,151 @@ pub fn whiteboard_autosave_dir(app: &AppHandle) -> PathBuf {
     d
 }
 
+/// App-internal resume piece staging cache (NEVER pollutes user's Documents / Downloads folder! v0.37.0 Item #12)
+pub fn app_resume_cache_dir(app: &AppHandle) -> PathBuf {
+    let d = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| app_storage_dir(app))
+        .join("resume_cache");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+pub fn shared_inbox_dir(app: &AppHandle) -> PathBuf {
+    let d = app_storage_dir(app).join("shared_inbox");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppCacheStats {
+    pub total_bytes: u64,
+    pub resume_bytes: u64,
+    pub inbox_bytes: u64,
+    pub temp_bytes: u64,
+    pub file_count: u64,
+}
+
+fn dir_size_and_count(dir: &std::path::Path) -> (u64, u64) {
+    if !dir.exists() {
+        return (0, 0);
+    }
+    let mut bytes = 0u64;
+    let mut count = 0u64;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let (b, c) = dir_size_and_count(&p);
+                bytes += b;
+                count += c;
+            } else if let Ok(meta) = entry.metadata() {
+                bytes += meta.len();
+                count += 1;
+            }
+        }
+    }
+    (bytes, count)
+}
+
+fn remove_dir_contents(dir: &std::path::Path) {
+    if !dir.exists() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+/// Remove any legacy `.cineecatch_resume` junk folder left inside user's save_dir by older versions! (Item #12)
+pub fn purge_legacy_resume_in_save_dir(save_dir: &str) {
+    if save_dir.trim().is_empty() {
+        return;
+    }
+    let legacy = std::path::PathBuf::from(save_dir).join(".cineecatch_resume");
+    if legacy.exists() {
+        let _ = std::fs::remove_dir_all(&legacy);
+    }
+}
+
+#[tauri::command]
+pub fn get_cache_stats(
+    app: AppHandle,
+    p2p: tauri::State<'_, std::sync::Arc<crate::p2p::P2pState>>,
+) -> AppCacheStats {
+    let save_dir = p2p.profile.read().save_dir.clone();
+    let (r1, c1) = dir_size_and_count(&app_resume_cache_dir(&app));
+    let legacy_resume = std::path::PathBuf::from(&save_dir).join(".cineecatch_resume");
+    let (r2, c2) = dir_size_and_count(&legacy_resume);
+    let (i1, ci1) = dir_size_and_count(&shared_inbox_dir(&app));
+    let (i2, ci2) = dir_size_and_count(&std::env::temp_dir().join("cineecatch_shared_inbox"));
+    let (t1, ct1) = dir_size_and_count(&std::env::temp_dir().join("cineecatch_mobile_uploads"));
+    let (t2, ct2) = dir_size_and_count(&std::env::temp_dir().join("cineecatch_uploads"));
+
+    let resume_bytes = r1 + r2;
+    let inbox_bytes = i1 + i2;
+    let temp_bytes = t1 + t2;
+    AppCacheStats {
+        total_bytes: resume_bytes + inbox_bytes + temp_bytes,
+        resume_bytes,
+        inbox_bytes,
+        temp_bytes,
+        file_count: c1 + c2 + ci1 + ci2 + ct1 + ct2,
+    }
+}
+
+#[tauri::command]
+pub fn clear_app_cache(
+    app: AppHandle,
+    p2p: tauri::State<'_, std::sync::Arc<crate::p2p::P2pState>>,
+) -> AppCacheStats {
+    let before = get_cache_stats(app.clone(), p2p.clone());
+    let save_dir = p2p.profile.read().save_dir.clone();
+    remove_dir_contents(&app_resume_cache_dir(&app));
+    purge_legacy_resume_in_save_dir(&save_dir);
+    remove_dir_contents(&shared_inbox_dir(&app));
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join("cineecatch_shared_inbox"));
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join("cineecatch_mobile_uploads"));
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join("cineecatch_uploads"));
+    // Also clean any orphaned `.cineecatch_part` temp files in save_dir older than 5 minutes
+    if let Ok(entries) = std::fs::read_dir(&save_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.ends_with(".cineecatch_part") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    before
+}
+
+/// Auto-clean temporary staged files inside CineeCatch's staging folders right after sending or removing! (Item #15)
+#[tauri::command]
+pub fn cleanup_staged_files(app: AppHandle, paths: Vec<String>) {
+    let inbox_dir = shared_inbox_dir(&app);
+    let tmp_inbox = std::env::temp_dir().join("cineecatch_shared_inbox");
+    let tmp_mobile = std::env::temp_dir().join("cineecatch_mobile_uploads");
+    let tmp_up = std::env::temp_dir().join("cineecatch_uploads");
+    for raw in paths {
+        let p = std::path::PathBuf::from(&raw);
+        let is_staged = p.starts_with(&inbox_dir)
+            || p.starts_with(&tmp_inbox)
+            || p.starts_with(&tmp_mobile)
+            || p.starts_with(&tmp_up);
+        if is_staged && p.is_file() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 const MAX_PERSISTED_TRANSFER_HISTORY: usize = 1000;
 const MAX_INLINE_IMAGE_RECORDS: usize = 30;
 

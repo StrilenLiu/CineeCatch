@@ -77,7 +77,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
                     <strong>同局域网满速直连（不设大小限制）</strong>：两台设备在同一局域网内时，采用全链路低内存磁盘流式直传（正向推送 / 反向局域网拉取，50–100 MB/s），<strong>文件内容不经过任何公网文件站，且不限制单文件大小</strong>（支持多 GB 大文件，iPhone 也不会爆内存）；仅当接收端保存目录位于 <strong>FAT32（及 FAT16 / FAT12）</strong> 等老旧分区时，才会自动检测并拦截大于 <strong>4GB</strong> 的文件并提示更换至 NTFS / exFAT / APFS / ext4 分区。
                   </li>
                   <li>
-                    <strong>跨网传输三级引擎（UDP 打洞直连 + 自有 Cloudflare R2 / 阿里云 OSS 兜底）</strong>：跨网段或跨公网传输大于 128KB 文件时，优先通过 <strong>RFC 5389 STUN + 双向同步 UDP 打洞</strong>建立 <strong>AES-256-GCM 端到端加密点对点直连</strong>（免费、不经过第三方文件服务器、无大小限制，轻松穿透有线↔Wi-Fi 隔离子网与路由 NAT）。若遭遇严格对称 NAT 导致打洞未穿透，可在「软件设置 → 跨网兜底存储账号」填入您自己的 <strong>Cloudflare R2（国外免费 10GB + 0 出口流量费）</strong>或 <strong>阿里云 OSS（国内满速）</strong>账号（仅发送方填写，接收方免配置，密文分片送达即自动删除）。
+                    <strong>跨网传输三级引擎（UDP 打洞直连 + 内置高速加密通道 + 自有 Cloudflare R2 / 阿里云 OSS 兜底）</strong>：跨网段或跨公网传输大于 128KB 文件时，优先通过 <strong>RFC 5389 STUN + 双向同步 UDP 打洞</strong>建立 <strong>AES-256-GCM 端到端加密点对点直连</strong>（免费、不经过第三方文件服务器、无大小限制，轻松穿透有线↔Wi-Fi 隔离子网与路由 NAT）。若遭遇同公网回环隔离或严格对称 NAT 导致打洞未穿透，50MB 以内自动秒切内置 <strong>96KB 滑动窗口端到端加密高速通道</strong>；超过 50MB 的大文件可在「软件设置 → 跨网兜底存储账号」填入您自己的 <strong>Cloudflare R2（国外免费 10GB + 0 出口流量费）</strong>或 <strong>阿里云 OSS（国内满速）</strong>账号（仅发送方填写，接收方免配置，密文分片送达即自动删除）。
                   </li>
                   <li>
                     <strong>「仅限局域网直连（禁用公网中转）」安全开关</strong>：如需传输公司涉密或严禁离开内网的文件，可在「软件设置 → 设备配对与跨网互联」中开启该开关；开启后将彻底禁止向任何公网中转站上传文件数据，仅允许同局域网直连传输。
@@ -240,8 +240,8 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
                     <strong>FAT32 / FAT16 / FAT12</strong> volumes are checked against the 4 GB filesystem ceiling with an actionable notice to pick an NTFS / exFAT / APFS / ext4 folder.
                   </li>
                   <li>
-                    <strong>3-Tier Cross-Network Engine (STUN UDP Hole Punching P2P + Optional BYO R2 / Aliyun OSS)</strong>:
-                    Across subnets or different networks, payloads &gt;128 KB first attempt <strong>RFC 5389 STUN + Simultaneous UDP Hole Punching P2P Direct</strong> with <strong>AES-256-GCM</strong> encryption—free, zero third-party file servers, and no file-size cap. If strict symmetric NAT blocks UDP punching, you can configure your own <strong>Cloudflare R2</strong> (10 GB free + $0 egress) or <strong>Aliyun OSS</strong> account under <em>Settings → Cross-Network Fallback Storage</em> (sender-only setup; receiver needs zero keys and encrypted pieces auto-delete upon delivery).
+                    <strong>3-Tier Cross-Network Engine (STUN UDP Hole Punching P2P + Built-In 96 KB E2EE Fast Lane + Optional BYO R2 / Aliyun OSS)</strong>:
+                    Across subnets or different networks, payloads &gt;128 KB first attempt <strong>RFC 5389 STUN + Simultaneous UDP Hole Punching P2P Direct</strong> with <strong>AES-256-GCM</strong> encryption—free, zero third-party file servers, and no file-size cap. If same-router hairpinning or strict symmetric NAT blocks UDP punching, files up to 50 MB automatically switch to the upgraded built-in <strong>96 KB sliding-window E2EE fast lane</strong>, while larger files can use your own <strong>Cloudflare R2</strong> (10 GB free + $0 egress) or <strong>Aliyun OSS</strong> account under <em>Settings → Cross-Network Fallback Storage</em> (sender-only setup; receiver needs zero keys and encrypted pieces auto-delete upon delivery).
                   </li>
                   <li>
                     <strong>LAN-Only Direct Mode (Disable Public Relay)</strong>:

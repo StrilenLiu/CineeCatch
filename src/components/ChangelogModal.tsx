@@ -35,7 +35,34 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.36.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.37.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>跨网传输 &amp; UDP 打洞核心算法深度攻坚修复</strong>：① 彻底定位并修复 Windows 上 STUN 因已停服节点返回 ICMP Port Unreachable 触发 <code>WSAECONNRESET (10054)</code> 导致打洞 100% 中断的致命根因——在 Windows 底层通过 <code>WSAIoctl(SIO_UDP_CONNRESET = FALSE)</code> 禁用 UDP 连接重置异常、替换全部存活低延迟 STUN 节点（含 <code>stun.chat.bilibili.com:3478</code> / <code>stun.nextcloud.com:443</code> / <code>stun.cloudflare.com:3478</code> / <code>stun.l.google.com:19302</code>），升级 4MB UDP 套接字收发缓冲、双向 <code>PUNCH_ACK</code> 确认（消除单向死锁）、批量非阻塞收包与 512KB 顺序流式写盘（消除 Windows 15.6ms 休眠限速）；② 接收端并发执行 650ms 局域网反向拉取竞速与 STUN 探测并自动识别同公网 IP NAT 回环场景；③ 彻底淘汰已失效的 <code>temp.sh</code> / <code>tmpfiles</code> / <code>litterbox</code> 20 秒无效重试，未配置自有 R2/OSS 时 50MB 以内自动零等待切入全新升级的 <strong>96KB 分片 / 12–32 滑动窗口 / 2ms 节拍端到端加密高速通道</strong>。
+                  </li>
+                  <li>
+                    <strong>多文件传输无缝进度条、接收方双进度条 &amp; 双向完全同步控制</strong>：多文件批量传输中单个文件完成时进度条不再消失闪烁，自动平滑衔接至下一个文件；接收方与发送方保持完全一致，同步展示<strong>单文件进度条 + 批量总进度条（总进度 k / N）</strong>，且任意一方点击暂停、继续或停止，另一方均通过局域网直连控制接口与 QoS 1 加密信令实时同步暂停、恢复或彻底终止整个批次并清理进度条。
+                  </li>
+                  <li>
+                    <strong>「选择文件 文件夹」直达统一浏览器（零下拉菜单）</strong>：点击「选择文件 文件夹」不再弹出二级菜单——macOS 直接唤起原生 Finder 统一面板（同时支持单选/多选文件与文件夹），Windows 与 Linux 直接打开内置极速「文件与文件夹统一浏览器」（左侧常用目录与盘符快捷入口 + 目录与文件统一复选框，支持单次任意单选/多选文件与文件夹混选）。
+                  </li>
+                  <li>
+                    <strong>历史收发记录弹窗重构、默认条数调整 &amp; 离线设备隐藏/互勾置顶</strong>：点击底部「更多记录请查看历史收发记录文件」打开的新弹窗采用与主界面一致的收发记录卡片排版（保留打开、打开目录、复制、桌面悬停气球提示与原生拖出，不显示重传按钮）；设置窗默认收发记录条数调整为<strong>桌面 20 条 / 手机 10 条</strong>并修复数字输入框白色背景为主题灰蓝色；设置窗「本机」与「局域网」拆为两行且刷新按钮居右；新增默认开启的「隐藏离线设备」开关；设备列表中<strong>互相勾选激活的设备永远排在最前面</strong>。
+                  </li>
+                  <li>
+                    <strong>彻底清理 <code>.cineecatch_resume</code> 碎片垃圾 &amp; 全平台缓存统计清理</strong>：将分片续传临时缓存迁移至系统应用缓存目录，不再在用户目标目录生成 <code>.cineecatch_resume</code> 残留文件夹（启动时亦自动清理历史遗留目录，传输完成/停止即刻清除）；桌面端与移动端「软件设置」均新增「缓存统计与清理」模块，实时计算缓存大小并支持一键安全清理（保留收发记录、白板画作与配置）。
+                  </li>
+                  <li>
+                    <strong>iOS 专项修复（打开目录精确定位、微信冷启动强制进快传、消除 <code>_1/_2</code> 重复文件）&amp; 移动端日志双行排版</strong>：① 彻底修复 iOS「打开目录」按钮与长按菜单总打开「我的 iPhone」根目录的问题（移除剥离 <code>/private</code> 前缀的 <code>URLByStandardizingPath</code> 与尾部斜杠，精确构造 <code>shareddocuments:///private/var/...</code> 路径）；② iOS 从微信/其他应用跳转 CineeCatch 妙捕时，不论程序是否已在运行或停留在任意页面，冷启动自动多阶段排空并强制切至「隔空快传」写入待推送缓存区；③ 微信/共享导入遇到同名缓存文件先删除旧缓存再原名覆盖，并在推送或移除后自动清理暂存文件，彻底杜绝 <code>xxx_1.txt</code> / <code>_2.log</code> 重复重命名；④ 手机版日志查看窗优化为「第一行时间+级别+模块、下方全宽换行内容」清晰排版。
+                  </li>
+                  <li>
+                    <strong>修复 Android APK 安装提示「未包含任何证书」</strong>：在 CI 构建流水线中为 Android 安装包增加标准 <code>zipalign</code> 字节对齐与 <code>apksigner</code> v1+v2+v3 正式证书签名并自动校验，彻底解决手机安装失败问题。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.36.0</h4>
                 <ul>
                   <li>
                     <strong>彻底重构跨网传输底层：原生 Rust STUN + UDP 打洞 P2P 直连 &amp; 自有 Cloudflare R2 / 阿里云 OSS 兜底账号</strong>：针对公共免费文件站（<code>temp.sh</code> / <code>litterbox</code> / <code>tmpfiles.org</code>）频发 500/403/断连导致跨网段大文件必败的根因，全新实现零第三方依赖的 3 级传输引擎：① <strong>同局域网正向/反向直连</strong>；② <strong>原生 RFC 5389 STUN + 双向同步 UDP 打洞 P2P 加密直连</strong>（AES-256-GCM + MTU 安全分片 + 滑动窗口 SACK/NACK 磁盘流式直传，免费穿透跨 Wi-Fi/有线网段、防火墙与路由 NAT，不限大小）；③ <strong>设置窗新增可选「跨网兜底存储账号」</strong>，支持填入自有 <strong>Cloudflare R2（国外免费 10GB + 0 出口流量费）</strong>、<strong>阿里云 OSS（国内 OSS V4 满速）</strong>或自定义 S3（含「测试连接」验证，仅发送方填写、接收方免配置、密文分片送达即自动删除）；同时将握手信令升级为 QoS 1 防丢并修复诊断日志头部版本号。
@@ -698,7 +725,31 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.36.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.37.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Cross-Network Transfer &amp; UDP Hole Punching Core Fix</strong>: (1) Fixed Windows STUN failing 100% due to dead STUN ICMP Port Unreachable triggering <code>WSAECONNRESET (10054)</code> by disabling <code>SIO_UDP_CONNRESET</code> via <code>WSAIoctl</code>, switching to verified low-latency STUN servers (<code>bilibili</code> / <code>nextcloud</code> / <code>cloudflare</code> / <code>google</code>), tuning 4 MB UDP socket buffers, adding deadlock-free bidirectional <code>PUNCH_ACK</code> proof, non-blocking batch draining, and 512 KB sequential disk writes; (2) Concurrent 650 ms Reverse LAN Pull race + STUN discovery with same-public-IP NAT hairpinning detection; (3) Retired dead <code>temp.sh</code> / <code>tmpfiles</code> / <code>litterbox</code> 20s retry loops in favor of an instant upgraded <strong>96 KB / 12–32 window / 2 ms-pacing strict-ACK E2EE fast lane</strong> (up to 50 MB) when UDP cannot traverse hairpin/symmetric NAT and no BYO R2/OSS is configured.
+                  </li>
+                  <li>
+                    <strong>Flicker-Free Multi-File Progress, Receiver Dual Progress Bars &amp; Strict Bidirectional Control Sync</strong>: Progress bars transition seamlessly between consecutive files in a batch without vanishing and reappearing; Receiver displays both single-file and overall batch progress bars (<code>Overall: k / N</code>) matching Sender 1:1; Pause, Resume, and Stop from either side immediately synchronize over direct LAN HTTP control and QoS 1 MQTT and cancel the entire multi-file batch cleanly.
+                  </li>
+                  <li>
+                    <strong>Direct Unified File &amp; Folder Browser (Zero Dropdown Menu)</strong>: Clicking <em>Select Files / Folders</em> opens a single browser directly—native Finder <code>NSOpenPanel</code> on macOS (choosing files &amp; folders simultaneously) and a sleek built-in Explorer-style Unified File &amp; Folder Browser on Windows/Linux with checkboxes on both files and folders.
+                  </li>
+                  <li>
+                    <strong>Redesigned Full History Modal, Settings Polish, Hide Offline Peers &amp; Mutual-First Sorting</strong>: Full Transfer History modal now matches the main AirSync card layout with Open, Open Folder, Copy, desktop hover tooltips, and native drag-out (without Resend); Settings number input styled to match theme with defaults updated to 20 Desktop / 10 Mobile; Local Host and LAN IP split onto two lines with Refresh on the right; added <em>Hide Offline Devices</em> toggle (ON by default); mutually checked active peers always sort first.
+                  </li>
+                  <li>
+                    <strong>Zero <code>.cineecatch_resume</code> Clutter &amp; Built-In Cache Management</strong>: Moved transient piece caches out of user save folders into OS app cache storage with automatic cleanup on completion/cancel and legacy folder purge on startup; added Cache Size Calculation &amp; One-Click Clear Cache in Settings for Desktop &amp; Mobile (preserving history, whiteboard autosave, and settings).
+                  </li>
+                  <li>
+                    <strong>iOS Fixes (Exact Files App Folder, Cold-Start WeChat Intake, Zero <code>_1/_2</code> Duplicates), Mobile Log Layout &amp; Signed Android APK</strong>: Fixed iOS <em>Open Folder</em> bouncing to root by preserving <code>/private/var/...</code> with no trailing slash; guaranteed iOS WeChat shares force-open AirSync even from cold launch and overwrite/clean staged cache files without appending <code>_1</code>/<code>_2</code>; stacked mobile log headers on line 1 above full-width message bodies; added <code>zipalign</code> + v1/v2/v3 <code>apksigner</code> certificate signing to Android APK CI builds.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.36.0</h4>
                 <ul>
                   <li>
                     <strong>Cross-Network Transfer Overhaul — Pure Rust STUN + UDP Hole Punching P2P Direct &amp; Optional BYO Cloudflare R2 / Aliyun OSS</strong>: Built a zero-new-dependency 3-tier transport engine replacing unreliable free relays: (1) Same-LAN Forward Push &amp; Reverse Pull; (2) <strong>Native RFC 5389 STUN + Simultaneous UDP Hole Punching P2P Direct</strong> (AES-256-GCM encrypted MTU-safe sliding-window SACK/NACK disk-to-disk streaming—free, unlimited size, penetrates Wi-Fi ↔ Wired subnets, firewalls &amp; NAT routers); (3) <strong>Optional BYO Cloud Fallback in Settings</strong> supporting <strong>Cloudflare R2</strong> (AWS SigV4) and <strong>Aliyun OSS</strong> (OSS V4) + Custom S3 with live Test Connection (sender-only credentials, 10-min Presigned GET for receiver, auto-DELETE after delivery).

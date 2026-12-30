@@ -107,6 +107,64 @@ fn ensure_linux_user_icons() {
     }
 }
 
+/// Stage an incoming shared file (e.g. iOS WeChat / Files "Open With CineeCatch") into `stage_dir`
+/// while preserving its EXACT original filename: if an old cached file with the same name exists,
+/// delete the old cached copy first instead of appending `_1` / `_2` / `_3`! (v0.37.0 Item #15)
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub(crate) fn stage_shared_file_overwrite(
+    stage_dir: &std::path::Path,
+    src_path: &std::path::Path,
+) -> Option<String> {
+    if !src_path.is_file() {
+        return None;
+    }
+    let _ = std::fs::create_dir_all(stage_dir);
+    let fname = src_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(p2p::sanitize_filename_pub)
+        .unwrap_or_else(|| format!("shared_{}.bin", uuid::Uuid::new_v4()));
+    let dest = stage_dir.join(&fname);
+    if src_path != dest {
+        if dest.exists() {
+            let _ = std::fs::remove_file(&dest);
+        }
+        if std::fs::copy(src_path, &dest).is_err() {
+            return None;
+        }
+    }
+    // Always remove the temporary iOS Documents/Inbox copy (case-insensitive) so take_pending_shared_files never duplicates it!
+    let src_lc = src_path.to_string_lossy().to_ascii_lowercase();
+    if src_lc.contains("/documents/inbox/") || src_lc.contains("/inbox/") {
+        let _ = std::fs::remove_file(src_path);
+    }
+    Some(dest.to_string_lossy().to_string())
+}
+
+/// Push staged paths into `PendingSharedFiles` deduplicated by filename (replacing stale same-name entries).
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+fn push_dedup_pending_shared_files(pending: &PendingSharedFiles, new_paths: &[String]) {
+    let mut guard = pending.0.write();
+    for p in new_paths {
+        let new_name = std::path::Path::new(p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if let Some(ref nn) = new_name {
+            guard.retain(|existing| {
+                let ex_name = std::path::Path::new(existing)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                ex_name.as_deref() != Some(nn.as_str())
+            });
+        } else {
+            guard.retain(|existing| existing != p);
+        }
+        guard.push(p.clone());
+    }
+}
+
 pub mod intake {
     use super::PendingSharedFiles;
     #[cfg(target_os = "ios")]
@@ -168,7 +226,7 @@ pub mod intake {
 
         #[cfg(target_os = "ios")]
         {
-            let stage_dir = crate::storage::app_storage_dir(&app_handle).join("shared_inbox");
+            let stage_dir = crate::storage::shared_inbox_dir(&app_handle);
             let _ = std::fs::create_dir_all(&stage_dir);
             if let Ok(doc_dir) = app_handle.path().document_dir() {
                 let inbox_dir = doc_dir.join("Inbox");
@@ -178,19 +236,26 @@ pub mod intake {
                         if !src.is_file() {
                             continue;
                         }
-                        let fname = src
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(p2p::sanitize_filename_pub)
-                            .unwrap_or_else(|| format!("wechat_{}.bin", uuid::Uuid::new_v4()));
-                        let dest = p2p::unique_dest_path_pub(&stage_dir, &fname);
-                        if std::fs::copy(&src, &dest).is_ok() {
-                            let _ = std::fs::remove_file(&src);
-                            let s = dest.to_string_lossy().to_string();
-                            logger::log_info("intake", format!("Picked up iOS Documents/Inbox file: {}", s));
-                            if !out.contains(&s) {
-                                out.push(s);
+                        if let Some(staged) = crate::stage_shared_file_overwrite(&stage_dir, &src) {
+                            logger::log_info(
+                                "intake",
+                                format!("Picked up iOS Documents/Inbox file: {}", staged),
+                            );
+                            let staged_name = std::path::Path::new(&staged)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|s| s.to_ascii_lowercase());
+                            if let Some(ref sn) = staged_name {
+                                out.retain(|existing| {
+                                    std::path::Path::new(existing)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .map(|s| s.to_ascii_lowercase())
+                                        .as_deref()
+                                        != Some(sn.as_str())
+                                });
                             }
+                            out.push(staged);
                         }
                     }
                 }
@@ -311,17 +376,7 @@ fn stage_ios_security_scoped_url(url_str: &str, stage_dir: &std::path::Path) -> 
                 let path_s = CStr::from_ptr(utf8).to_string_lossy().to_string();
                 let src_path = std::path::PathBuf::from(&path_s);
                 if src_path.is_file() {
-                    let fname = src_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(p2p::sanitize_filename_pub)
-                        .unwrap_or_else(|| format!("wechat_{}.bin", uuid::Uuid::new_v4()));
-                    let dest = p2p::unique_dest_path_pub(stage_dir, &fname);
-                    if std::fs::copy(&src_path, &dest).is_ok() {
-                        if path_s.contains("/Documents/Inbox/") {
-                            let _ = std::fs::remove_file(&src_path);
-                        }
-                        let staged = dest.to_string_lossy().to_string();
+                    if let Some(staged) = stage_shared_file_overwrite(stage_dir, &src_path) {
                         logger::log_info(
                             "intake",
                             format!(
@@ -615,6 +670,9 @@ pub fn run() {
             p2p::open_multiple_folders,
             p2p::copy_files_to_directory,
             p2p::start_native_file_drag,
+            p2p::pick_files_and_folders_native,
+            p2p::get_fs_quick_roots,
+            p2p::list_fs_entries,
             cloud_room::cloud_get_status,
             cloud_room::cloud_ping_presence,
             cloud_room::cloud_remove_known_peer,
@@ -630,6 +688,9 @@ pub fn run() {
             storage::clear_capture_history,
             storage::save_whiteboard_autosave,
             storage::load_whiteboard_autosave,
+            storage::get_cache_stats,
+            storage::clear_app_cache,
+            storage::cleanup_staged_files,
             settings::get_app_settings,
             settings::save_app_settings,
             logger::get_app_logs,
@@ -649,8 +710,7 @@ pub fn run() {
         #[cfg(any(target_os = "ios", target_os = "macos"))]
         if let tauri::RunEvent::Opened { urls } = event {
             let mut staged_paths = Vec::new();
-            // Persistent app-owned staging dir (survives iOS memory pressure & WebView reloads!)
-            let stage_dir = crate::storage::app_storage_dir(app_handle).join("shared_inbox");
+            let stage_dir = crate::storage::shared_inbox_dir(app_handle);
             let _ = std::fs::create_dir_all(&stage_dir);
 
             for url in urls {
@@ -673,7 +733,7 @@ pub fn run() {
 
                 // On iOS 17+/27 with LSSupportsOpeningDocumentsInPlace=true (WeChat / Photos / Files "Open With CineeCatch"),
                 // iOS passes an external security-scoped file:// URL whose filesystem read fails with EPERM unless
-                // `startAccessingSecurityScopedResource` is called FIRST! (v0.36.0 Item #7 permanent fix)
+                // `startAccessingSecurityScopedResource` is called FIRST!
                 #[cfg(target_os = "ios")]
                 if let Some(staged) = stage_ios_security_scoped_url(url.as_str(), &stage_dir) {
                     staged_paths.push(staged);
@@ -692,23 +752,9 @@ pub fn run() {
 
                 if let Some(src_path) = raw_path {
                     if src_path.exists() {
-                        // Immediately copy into app-owned staging dir so external Inbox URLs never expire!
-                        let fname = src_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(p2p::sanitize_filename_pub)
-                            .unwrap_or_else(|| format!("shared_{}.bin", uuid::Uuid::new_v4()));
-                        let dest = p2p::unique_dest_path_pub(&stage_dir, &fname);
-                        if std::fs::copy(&src_path, &dest).is_ok() {
-                            if src_path
-                                .to_string_lossy()
-                                .contains("/Documents/Inbox/")
-                            {
-                                let _ = std::fs::remove_file(&src_path);
-                            }
-                            let s = dest.to_string_lossy().to_string();
-                            logger::log_info("intake", format!("Staged incoming shared file: {}", s));
-                            staged_paths.push(s);
+                        if let Some(staged) = stage_shared_file_overwrite(&stage_dir, &src_path) {
+                            logger::log_info("intake", format!("Staged incoming shared file: {}", staged));
+                            staged_paths.push(staged);
                         } else {
                             let s = src_path.to_string_lossy().to_string();
                             logger::log_warn("intake", format!("Copy failed, using direct shared path: {}", s));
@@ -719,9 +765,25 @@ pub fn run() {
             }
             if !staged_paths.is_empty() {
                 if let Some(pending) = app_handle.try_state::<Arc<PendingSharedFiles>>() {
-                    pending.0.write().extend(staged_paths.clone());
+                    push_dedup_pending_shared_files(&pending, &staged_paths);
                 }
-                let _ = app_handle.emit("app://incoming-shared-files", staged_paths);
+                let _ = app_handle.emit("app://incoming-shared-files", staged_paths.clone());
+                // Cold-start iOS WeChat delivery guard (v0.37.0 Item #16):
+                // If WebView wasn't mounted yet when RunEvent::Opened fired, re-emit at +450ms & +1200ms
+                // ONLY if PendingSharedFiles has not yet been consumed!
+                let ah_retry = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    for delay_ms in [450u64, 750u64] {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        if let Some(pending) = ah_retry.try_state::<Arc<PendingSharedFiles>>() {
+                            let cur = pending.0.read().clone();
+                            if cur.is_empty() {
+                                break;
+                            }
+                            let _ = ah_retry.emit("app://incoming-shared-files", cur);
+                        }
+                    }
+                });
             }
         }
         #[cfg(not(any(target_os = "ios", target_os = "macos")))]

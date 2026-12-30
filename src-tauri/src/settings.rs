@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 use tauri::{AppHandle, Manager};
 
+fn default_true_setting() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -50,8 +54,11 @@ pub struct AppSettings {
     pub custom_s3_region: String,
     pub custom_s3_access_key: String,
     pub custom_s3_secret_key: String,
-    /// Max number of Transfer History records shown in UI (0 = platform default: 50 Desktop / 10 Mobile)
+    /// Max number of Transfer History records shown in UI (0 = platform default: 20 Desktop / 10 Mobile)
     pub max_history_display: u32,
+    /// Hide offline peers in Connected Devices list (Default: true)
+    #[serde(default = "default_true_setting")]
+    pub hide_offline_peers: bool,
 }
 
 impl Default for AppSettings {
@@ -87,8 +94,9 @@ impl Default for AppSettings {
             max_history_display: if cfg!(any(target_os = "android", target_os = "ios")) {
                 10
             } else {
-                50
+                20
             },
+            hide_offline_peers: true,
         }
     }
 }

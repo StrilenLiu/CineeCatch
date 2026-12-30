@@ -39,6 +39,36 @@ export interface AppSettings {
   custom_s3_access_key?: string;
   custom_s3_secret_key?: string;
   max_history_display?: number;
+  hide_offline_peers?: boolean;
+}
+
+export interface AppCacheStats {
+  total_bytes: number;
+  file_count: number;
+  resume_bytes: number;
+  staged_bytes: number;
+  inbox_bytes: number;
+  legacy_resume_bytes: number;
+}
+
+export interface FsQuickRoot {
+  label: string;
+  path: string;
+  kind: string;
+}
+
+export interface FsBrowserEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size_bytes: number;
+  modified: string;
+}
+
+export interface FsDirListing {
+  current_path: string;
+  parent_path: string | null;
+  entries: FsBrowserEntry[];
 }
 
 export interface LiveClipboardState {
@@ -209,6 +239,9 @@ export interface TransferProgressPayload {
   percent: number;
   speed_bps: number;
   status: "transferring" | "paused" | "stalled" | "completed" | "cancelled" | "error";
+  batch_id?: string | null;
+  batch_index?: number | null;
+  batch_total?: number | null;
 }
 
 export type DrawTool =
