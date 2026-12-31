@@ -806,8 +806,8 @@ fn collect_snap_rects(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<Sna
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, EnumWindows, GetClassNameW, GetTitleBarInfo, GetWindowRect,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, TITLEBARINFO,
+        EnumChildWindows, EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible,
     };
 
     struct CollectCtx {
@@ -986,6 +986,28 @@ fn collect_snap_rects(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<Sna
             return BOOL(1);
         }
 
+        // Skip Windows desktop shell backdrop / invisible overlay host windows so real app windows snap cleanly! (v0.41.0 Item #6)
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "EdgeUiInputTopWndClass"
+                | "DummyDwmListenerWindow"
+                | "ForegroundStaging"
+                | "ApplicationManager_DesktopShellWindow"
+                | "MultitaskingViewFrame"
+        ) {
+            return BOOL(1);
+        }
+        // Skip full-screen invisible UWP CoreWindow backdrops with no visible title
+        if cls == "Windows.UI.Core.CoreWindow"
+            && title.trim().is_empty()
+            && w >= ctx.mon_w as f32 * 0.95
+            && h >= ctx.mon_h as f32 * 0.95
+        {
+            return BOOL(1);
+        }
+
         let kind = if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
             "taskbar"
         } else {
@@ -1010,37 +1032,21 @@ fn collect_snap_rects(mon_x: i32, mon_y: i32, mon_w: u32, mon_h: u32) -> Vec<Sna
             kind: kind.to_string(),
         });
 
-        // Add Titlebar rect for normal windows (skip Chromium/WebView2/UWP hosts to avoid synchronous WM_GETTITLEBARINFOEX stalls)
-        if kind == "window"
-            && h > 72.0
-            && !cls.starts_with("Chrome_")
-            && cls != "ApplicationFrameWindow"
-        {
-            let mut tbi = TITLEBARINFO {
-                cbSize: std::mem::size_of::<TITLEBARINFO>() as u32,
-                ..Default::default()
-            };
-            if GetTitleBarInfo(hwnd, &mut tbi).is_ok() {
-                if let Some((tx, ty, tw, th)) =
-                    clamp_rect(tbi.rcTitleBar, ctx.mon_x, ctx.mon_y, ctx.mon_w, ctx.mon_h)
-                {
-                    if th >= 16.0 && th <= 80.0 {
-                        ctx.rects.push(SnapRect {
-                            x: tx,
-                            y: ty,
-                            width: tw,
-                            height: th,
-                            label: format!("{} · Titlebar", label),
-                            kind: "titlebar".to_string(),
-                        });
-                    }
+        // Keep EnumChildWindows ONLY for genuinely small distinct sub-controls (never obscuring the whole window!)
+        if ctx.win_count <= 6 && kind == "window" {
+            let before_len = ctx.rects.len();
+            let _ = EnumChildWindows(hwnd, Some(enum_child_proc), LPARAM(lparam.0));
+            // Drop full-client wrapper children (e.g. Chrome_RenderWidgetHostHWND / WebView2) that cover >70% of the window
+            let win_area = (w * h).max(1.0);
+            let mut idx = before_len;
+            while idx < ctx.rects.len() {
+                let child_area = ctx.rects[idx].width * ctx.rects[idx].height;
+                if child_area > win_area * 0.70 {
+                    ctx.rects.remove(idx);
+                } else {
+                    idx += 1;
                 }
             }
-        }
-
-        // Enumerate child controls/panels for top 8 foreground windows
-        if ctx.win_count <= 8 {
-            let _ = EnumChildWindows(hwnd, Some(enum_child_proc), LPARAM(lparam.0));
         }
 
         BOOL(1)
@@ -1294,6 +1300,22 @@ fn collect_snap_rects_macos(
                     continue;
                 }
 
+                // Skip invisible full-screen macOS system/wallpaper/backdrop windows so real app windows underneath snap cleanly! (v0.41.0 Item #6)
+                let is_fullscreen_sys = w >= mon_w as f32 * 0.96 && h >= mon_h as f32 * 0.92;
+                if matches!(
+                    owner.as_str(),
+                    "Window Server" | "Wallpaper" | "Control Center" | "Notification Center"
+                ) && (is_fullscreen_sys || layer == 0)
+                {
+                    continue;
+                }
+                if owner == "Dock" && is_fullscreen_sys {
+                    continue;
+                }
+                if owner == "Finder" && is_fullscreen_sys && name.is_empty() {
+                    continue;
+                }
+
                 let label = if !name.is_empty() && !owner.is_empty() {
                     format!("{} - {}", owner, name)
                 } else if !owner.is_empty() {
@@ -1307,35 +1329,15 @@ fn collect_snap_rects_macos(
                     "window"
                 };
 
+                // Push ONLY clean WHOLE WINDOWS in exact front-to-back Z-order (never shadow them with Titlebar/Content splits!)
                 rects.push(SnapRect {
                     x,
                     y,
                     width: w,
                     height: h,
-                    label: label.clone(),
+                    label,
                     kind: kind.to_string(),
                 });
-
-                // Add sub-regions for normal app windows (titlebar + client content area)
-                if kind == "window" && h > 80.0 * sf {
-                    let tb_h = 28.0 * sf;
-                    rects.push(SnapRect {
-                        x,
-                        y,
-                        width: w,
-                        height: tb_h,
-                        label: format!("{} · Titlebar", label),
-                        kind: "titlebar".to_string(),
-                    });
-                    rects.push(SnapRect {
-                        x,
-                        y: y + tb_h,
-                        width: w,
-                        height: (h - tb_h).max(20.0),
-                        label: format!("{} · Content", label),
-                        kind: "element".to_string(),
-                    });
-                }
                 win_added += 1;
             }
 
@@ -1504,7 +1506,37 @@ fn current_cursor_relative(mon_x: i32, mon_y: i32) -> (Option<f32>, Option<f32>)
         }
         (None, None)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGPoint {
+            x: f64,
+            y: f64,
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGEventCreate(source: *const std::ffi::c_void) -> *const std::ffi::c_void;
+            fn CGEventGetLocation(event: *const std::ffi::c_void) -> CGPoint;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFRelease(cf: *const std::ffi::c_void);
+        }
+        unsafe {
+            let ev = CGEventCreate(std::ptr::null());
+            if !ev.is_null() {
+                let pt = CGEventGetLocation(ev);
+                CFRelease(ev);
+                // Convert logical global points into monitor-local pixels later via caller scale_factor if needed;
+                // store logical delta for primary 1x or scale by caller (mon_x/mon_y are physical).
+                let _ = (mon_x, mon_y);
+                return (Some(pt.x as f32), Some(pt.y as f32));
+            }
+        }
+        (None, None)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (mon_x, mon_y);
         (None, None)
@@ -1650,7 +1682,9 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<i32>) -> Result<
 
     let data_url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
     let snap_rects = collect_snap_rects_macos(monitor_x, monitor_y, w, h, scale_factor);
-    let (cursor_x, cursor_y) = current_cursor_relative(monitor_x, monitor_y);
+    let (raw_cx, raw_cy) = current_cursor_relative(monitor_x, monitor_y);
+    let cursor_x = raw_cx.map(|px| px * scale_factor - monitor_x as f32);
+    let cursor_y = raw_cy.map(|py| py * scale_factor - monitor_y as f32);
     Ok(CapturedScreenPayload {
         image_base64: data_url,
         width: w,

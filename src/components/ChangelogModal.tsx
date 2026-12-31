@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useEffect } from "react";
+import { createPortal } from "react-dom";
 import { History, X } from "lucide-react";
 import type { LangCode } from "../types";
 
@@ -13,9 +14,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
   lang,
   onClose,
 }) => {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" || e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, onClose]);
+
   if (!open) return null;
 
-  return (
+  return createPortal(
     <div className="modal-backdrop" onClick={onClose}>
       <div
         className="glass-card doc-modal-card"
@@ -35,7 +49,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.40.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.41.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底修复传输进度条卡片被压缩扁平看不清的布局 Bug</strong>：定位到 <code>.flowing-active-border</code> 新增 <code>overflow: hidden</code> 后在 Flexbox 纵排容器中把 <code>min-height</code> 变为 <code>0</code> 导致卡片被压成一条细线；现已为进度条卡片、实时共享剪贴板与排队列表等统一锁定 <code>flex-shrink: 0</code>，任何记录高度下始终完整饱满展示。
+                  </li>
+                  <li>
+                    <strong>修复设备框左右边框线粗细不均（左细右粗）并精修缓慢无接缝流动边框</strong>：将内层遮罩从小数 <code>inset: 1.2px</code> 升级为严格整数 <code>top/right/bottom/left: 1px</code> + 整数圆角（消除 Retina 与高分屏亚像素四舍五入导致的左 1px 右 2px 偏差），保持柔和天青 → 蔚蓝 → 靛青 → 淡紫 2 周期对称平滑慢速流动，无跳动、无循环接缝。
+                  </li>
+                  <li>
+                    <strong>彻底恢复框选截图「自动吸附整个窗口」核心体验（Windows &amp; macOS 双端）</strong>：重构捕获区智能吸附命中算法为严格按<strong>前台到后台 Z-Order 优先命中整窗</strong>，并移除此前 macOS 上覆盖整窗 100% 面积导致无法吸附整窗的 <code>Titlebar / Content</code> 拆分子矩形、过滤 Windows/macOS 全屏透明系统底层窗口与大面积子容器包裹层，同时补齐 macOS 原生鼠标坐标读取，按下快捷键即可秒吸整个程序窗口。
+                  </li>
+                  <li>
+                    <strong>修复旧款 Intel Mac（macOS 11 Big Sur 等）弹窗撑爆屏幕无法点击确定 &amp; 全弹窗新增 ESC/ENTER 快捷键</strong>：移除 Safari 14 / Big Sur 不支持的 <code>100dvh</code> 单位并补全 <code>min-height: 0</code> 弹性滚动区与 <code>createPortal</code> 顶层挂载，使「使用说明」「更新日志」「软件设置」「历史收发记录」「统一文件浏览器」在任意屏幕尺寸下头部与底部按钮 100% 完整可见；所有弹窗全面支持 <strong><code>Esc</code> 取消退出</strong>、<strong><code>Enter</code> 确认保存</strong>；大文件进度条 ETA 进一步优化了中转起步阶段的耗时平均速率兜底估算。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.40.0</h4>
                 <ul>
                   <li>
                     <strong>大文件与长耗时传输智能剩余时间预测（ETA）</strong>：发送方与接收方进度条同步引入平滑加权速率估算（EWMA 防抖算法），当大文件传输或跨网慢速传输预计剩余时间较长时，自动在速率旁展示清晰的剩余时间胶囊（如 <code>剩余约 2 分 18 秒</code> / <code>剩余约 45 秒</code>），小文件瞬传时保持简洁不打扰。
@@ -776,7 +808,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.40.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.41.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Fixed Squished Transfer Progress Card</strong>: Adding <code>overflow: hidden</code> on flowing borders previously allowed Flexbox to shrink <code>.transfer-progress-banner</code> vertically when transfer history was long; locked <code>flex-shrink: 0</code> across all top cards and banners so progress cards always render at full height.
+                  </li>
+                  <li>
+                    <strong>Fixed Asymmetric Left/Right Peer Card Border Thickness</strong>: Replaced fractional <code>inset: 1.2px</code> with exact integer <code>top/right/bottom/left: 1px</code> and integer corner radii, eliminating Retina/HiDPI subpixel 1px-vs-2px left/right border unevenness while keeping the calm, slow, zero-seam cyan-to-violet wave.
+                  </li>
+                  <li>
+                    <strong>Restored Whole-Window Auto-Snap During Region Capture (Windows &amp; macOS)</strong>: Switched snap hit-testing to strict front-to-back Z-order whole-window priority, removed macOS sub-region splits that shadowed 100% of every window, filtered full-screen desktop/system backdrop windows and full-client wrappers, and added native macOS initial cursor readout for instant whole-window snapping.
+                  </li>
+                  <li>
+                    <strong>Fixed Oversized Modals on Legacy Intel macOS (Big Sur) &amp; Added ESC / ENTER Modal Shortcuts</strong>: Replaced unsupported <code>100dvh</code> with universal <code>max-height: min(86vh, 100%)</code> + <code>min-height: 0</code> scroll bodies and portaled document modals to <code>document.body</code> so headers and Save/Cancel buttons are always reachable on macOS 10.15–11.7; added <code>Esc</code> (cancel/close) and <code>Enter</code> (confirm/save) shortcuts across Settings, User Guide, Change Log, Full History, and File Browser modals, plus improved warm-up ETA fallback accuracy.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.40.0</h4>
                 <ul>
                   <li>
                     <strong>Smart Remaining Time Prediction (ETA) for Large &amp; Long Transfers</strong>: Added EWMA-smoothed speed tracking on both Sender and Receiver progress banners so large or slower cross-network transfers automatically display a calm, jitter-free remaining time pill (e.g., <code>~2m 18s left</code> / <code>~45s left</code>) while instant small transfers remain clutter-free.
@@ -1520,6 +1570,7 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

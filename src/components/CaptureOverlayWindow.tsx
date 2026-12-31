@@ -418,7 +418,9 @@ export const CaptureOverlayWindow: React.FC = () => {
     };
   });
 
-  // Smart-snap hit test against Win32 / OS window & element rectangles
+  // Smart-snap hit test against OS window & element rectangles (v0.41.0 Item #6):
+  // Respects strict front-to-back Z-order and ALWAYS prioritizes snapping to the WHOLE topmost window!
+  // (Never hijacked by background windows behind it or full-client child wrappers!)
   const findBestSnapAt = (
     mx: number,
     my: number
@@ -426,10 +428,13 @@ export const CaptureOverlayWindow: React.FC = () => {
     if (!snapshot?.snap_rects || !imgEl) return null;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    if (vw <= 0 || vh <= 0) return null;
     const scaleX = imgEl.naturalWidth / vw;
     const scaleY = imgEl.naturalHeight / vh;
 
-    let best: (CropBox & { label: string; kind: string; area: number }) | null =
+    let topWindowOrTaskbar: (CropBox & { label: string; kind: string }) | null =
+      null;
+    let screenFallback: (CropBox & { label: string; kind: string }) | null =
       null;
 
     for (const r of snapshot.snap_rects as SnapRect[]) {
@@ -438,29 +443,32 @@ export const CaptureOverlayWindow: React.FC = () => {
       const rw = r.width / scaleX;
       const rh = r.height / scaleY;
       if (mx >= rx && mx <= rx + rw && my >= ry && my <= ry + rh) {
-        const area = rw * rh;
-        if (!best || area < best.area) {
-          best = {
+        if (r.kind === "window" || r.kind === "taskbar") {
+          topWindowOrTaskbar = {
             x: rx,
             y: ry,
             w: rw,
             h: rh,
             label: r.label,
             kind: r.kind,
-            area,
+          };
+          // Strict Z-order: the very first visible window / taskbar under the cursor wins!
+          break;
+        }
+        if (r.kind === "screen" && !screenFallback) {
+          screenFallback = {
+            x: rx,
+            y: ry,
+            w: rw,
+            h: rh,
+            label: r.label,
+            kind: r.kind,
           };
         }
       }
     }
-    if (!best) return null;
-    return {
-      x: best.x,
-      y: best.y,
-      w: best.w,
-      h: best.h,
-      label: best.label,
-      kind: best.kind,
-    };
+
+    return topWindowOrTaskbar ?? screenFallback;
   };
 
   // Compute safe DPR capped to 12M pixels so macOS 5K/multi-display Retina WKWebView Metal IOSurface

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Activity,
   AlertTriangle,
@@ -365,6 +366,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, settings]);
 
+  // v0.41.0 Item #7: Global ESC (cancel/close) & ENTER (save & apply) modal keyboard shortcuts
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (showLogsModal) {
+          setShowLogsModal(false);
+        } else if (showMobileDirPicker) {
+          setShowMobileDirPicker(false);
+        } else {
+          onPreviewAppearance(settings.language, settings.theme);
+          onClose();
+        }
+      } else if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        if (showLogsModal || showMobileDirPicker || saving) return;
+        const activeEl = document.activeElement as HTMLElement | null;
+        const tag = activeEl?.tagName?.toUpperCase() || "";
+        // Do not intercept Enter when user is typing in textarea, pressing a specific button, or selecting a dropdown option
+        if (tag === "TEXTAREA" || tag === "BUTTON" || tag === "SELECT") return;
+        if (
+          activeEl?.tagName?.toUpperCase() === "INPUT" &&
+          activeEl.getAttribute("data-ignore-modal-enter") === "true"
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        void handleSaveAll();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  });
+
   if (!open) return null;
 
   // Cancel / Backdrop / [×] -> revert live language & theme preview back to saved settings
@@ -604,7 +642,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  return (
+  return createPortal(
     <div className="modal-backdrop">
       <div
         className="glass-card settings-modal-card"
@@ -613,7 +651,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.40.0)
+            (v0.41.0)
           </h3>
         </div>
 
@@ -657,6 +695,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <KeyRound size={14} className="key-icon" />
                   <input
                     type={showPassphrase ? "text" : "password"}
+                    data-ignore-modal-enter="true"
                     placeholder={compactText(t.sync.roomPlaceholder)}
                     title={t.sync.roomPlaceholder}
                     value={roomInput}
@@ -2451,6 +2490,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
       )}
-    </div>
+    </div>,
+    document.body
   );
 };

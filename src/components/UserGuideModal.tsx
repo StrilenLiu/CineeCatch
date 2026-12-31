@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useEffect } from "react";
+import { createPortal } from "react-dom";
 import { BookOpen, X } from "lucide-react";
 import type { LangCode } from "../types";
 
@@ -13,9 +14,22 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
   lang,
   onClose,
 }) => {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" || e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, onClose]);
+
   if (!open) return null;
 
-  return (
+  return createPortal(
     <div className="modal-backdrop" onClick={onClose}>
       <div
         className="glass-card doc-modal-card"
@@ -185,7 +199,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. 软件与作者信息</h4>
                 <p>
-                  <strong>软件名称</strong>：CineeCatch 妙捕 v0.40.0 · 开源协议：GPL-3.0
+                  <strong>软件名称</strong>：CineeCatch 妙捕 v0.41.0 · 开源协议：GPL-3.0
                   License
                 </p>
                 <p>
@@ -386,7 +400,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. Credits & Author</h4>
                 <p>
-                  <strong>Application</strong>: CineeCatch v0.40.0 · License:
+                  <strong>Application</strong>: CineeCatch v0.41.0 · License:
                   GPL-3.0
                 </p>
                 <p>
@@ -409,6 +423,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

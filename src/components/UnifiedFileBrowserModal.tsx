@@ -111,11 +111,24 @@ export const UnifiedFileBrowserModal: React.FC<
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.isComposing) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      } else if (e.key === "Enter") {
+        const tag = (document.activeElement as HTMLElement | null)?.tagName?.toUpperCase();
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "BUTTON") return;
+        if (selectedMap.size > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleConfirm();
+        }
+      }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  });
 
   const filteredEntries = useMemo(() => {
     const q = filterText.trim().toLowerCase();

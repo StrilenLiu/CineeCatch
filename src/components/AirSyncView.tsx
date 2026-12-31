@@ -685,6 +685,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   }, [lang, onToast]);
 
   useEffect(() => {
+    if (!showFullHistoryModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowFullHistoryModal(false);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [showFullHistoryModal]);
+
+  useEffect(() => {
     if (!dirTagCtxMenu) return;
     const close = () => setDirTagCtxMenu(null);
     const closeOnScroll = (e: Event) => {
@@ -3177,8 +3190,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   return null;
                 }
                 const track = etaTrackerRef.current.get(prog.transfer_id);
+                const elapsedSec = track
+                  ? Math.max(0.5, (Date.now() - track.startedAt) / 1000)
+                  : 0;
+                const avgBps =
+                  elapsedSec >= 1 && prog.transferred_bytes > 0
+                    ? prog.transferred_bytes / elapsedSec
+                    : 0;
                 const effBps =
-                  track && track.ewmaBps > 0 ? track.ewmaBps : prog.speed_bps;
+                  track && track.ewmaBps > 0
+                    ? track.ewmaBps
+                    : prog.speed_bps > 0
+                    ? prog.speed_bps
+                    : avgBps;
                 if (effBps <= 0) return null;
                 const remBytes = Math.max(
                   0,
@@ -3186,7 +3210,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 );
                 const etaSec = remBytes / effBps;
                 const isLarge = prog.total_bytes >= 5 * 1024 * 1024;
-                if (etaSec < (isLarge ? 2 : 5)) return null;
+                if (etaSec < (isLarge ? 2 : 3)) return null;
                 const etaText = formatEta(etaSec, lang);
                 if (!etaText) return null;
                 return (
