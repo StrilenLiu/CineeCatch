@@ -162,8 +162,9 @@ jobs:
           # 3. Replace cli-options-server dependent xcode-script in project.yml, embed iOS Photos Share Extension (.appex) & regenerate xcodeproj (v0.42.0 Item #13)
           perl -pi -e 's|npm run -- tauri ios xcode-script.*|echo "Using prebuilt libapp.a"|g' src-tauri/gen/apple/project.yml
           rm -rf src-tauri/gen/apple/ShareExtension
-          cp -R src-tauri/ios-share-extension src-tauri/gen/apple/ShareExtension
-          rm -f src-tauri/gen/apple/ShareExtension/patch_project_yml.py
+          mkdir -p src-tauri/gen/apple/ShareExtension
+          cp src-tauri/ios-share-extension/ShareViewController.swift src-tauri/gen/apple/ShareExtension/
+          cp src-tauri/ios-share-extension/Info.plist src-tauri/gen/apple/ShareExtension/
           VER_IOS=$(node -p "require('./package.json').version")
           python3 src-tauri/ios-share-extension/patch_project_yml.py src-tauri/gen/apple/project.yml "$VER_IOS"
           xcodegen generate --spec src-tauri/gen/apple/project.yml --project src-tauri/gen/apple
