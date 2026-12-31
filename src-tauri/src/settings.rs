@@ -59,8 +59,8 @@ pub struct AppSettings {
     /// Hide offline peers in Connected Devices list (Default: true)
     #[serde(default = "default_true_setting")]
     pub hide_offline_peers: bool,
-    /// Control whether clicking Quick OCR icon in capture toolbar shows floating popup (true) or copies silently to clipboard (false) (v0.42.0 Item #10)
-    #[serde(default)]
+    /// Control whether clicking Quick OCR icon in capture toolbar shows floating popup (true) or copies silently to clipboard (false) (v0.44.0 Item #14: Default ON)
+    #[serde(default = "default_true_setting")]
     pub quick_ocr_popup: bool,
     /// Persisted preferred screen-capture monitor ID (None = auto: merged multi-display if >1 monitor, else primary; -1 = split; -2 = merged; >0 = display id) (v0.42.0 Item #5)
     #[serde(default)]
@@ -103,7 +103,7 @@ impl Default for AppSettings {
                 20
             },
             hide_offline_peers: true,
-            quick_ocr_popup: false,
+            quick_ocr_popup: true,
             capture_monitor_id: None,
         }
     }

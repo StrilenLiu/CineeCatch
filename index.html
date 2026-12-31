@@ -6,9 +6,9 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
-    <title>CineeCatch v0.43.0</title>
+    <title>CineeCatch v0.44.0</title>
     <script>
-      // WebView compatibility shims for older Android System WebView builds (v0.43.0 Item #2)
+      // Legacy WebView compatibility shims + guaranteed boot diagnostic watchdog (Huawei FLA-AL20 / Android 7-9 WebView, v0.44.0 Item #6)
       (function () {
         if (typeof globalThis === "undefined") {
           window.globalThis = window;
@@ -25,6 +25,37 @@
           window.ResizeObserver.prototype.observe = function () {};
           window.ResizeObserver.prototype.unobserve = function () {};
           window.ResizeObserver.prototype.disconnect = function () {};
+        }
+        if (typeof window.AbortController === "undefined") {
+          window.AbortController = function () {
+            this.signal = { aborted: false, addEventListener: function () {}, removeEventListener: function () {} };
+            this.abort = function () { this.signal.aborted = true; };
+          };
+        }
+        if (!Promise.allSettled) {
+          Promise.allSettled = function (promises) {
+            return Promise.all(
+              Array.prototype.map.call(promises || [], function (p) {
+                return Promise.resolve(p).then(
+                  function (value) { return { status: "fulfilled", value: value }; },
+                  function (reason) { return { status: "rejected", reason: reason }; }
+                );
+              })
+            );
+          };
+        }
+        if (!Array.prototype.flat) {
+          Array.prototype.flat = function (depth) {
+            var d = depth === undefined ? 1 : Number(depth);
+            var out = [];
+            (function flatten(arr, cur) {
+              for (var i = 0; i < arr.length; i++) {
+                if (Array.isArray(arr[i]) && cur > 0) flatten(arr[i], cur - 1);
+                else out.push(arr[i]);
+              }
+            })(this, d);
+            return out;
+          };
         }
         if (!String.prototype.replaceAll) {
           String.prototype.replaceAll = function (search, replacement) {
@@ -54,29 +85,52 @@
             return out;
           };
         }
-        // Surface unexpected WebView boot errors instead of leaving a silent blank blue screen
-        var showBootError = function (msg) {
+        var bootErrors = [];
+        var renderBootOverlay = function (msg) {
           var root = document.getElementById("root");
           if (root && root.childElementCount > 0) return;
+          if (!document.body) {
+            document.addEventListener("DOMContentLoaded", function () {
+              renderBootOverlay(msg);
+            });
+            return;
+          }
           var box = document.getElementById("__cc_boot_err");
           if (!box) {
             box = document.createElement("div");
             box.id = "__cc_boot_err";
             box.style.cssText =
-              "position:fixed;inset:16px;z-index:99999;background:#0f172a;color:#e2e8f0;border:1px solid #3b82f6;border-radius:12px;padding:16px;font-family:system-ui,sans-serif;font-size:13px;line-height:1.6;overflow:auto;word-break:break-all;";
+              "position:fixed;top:16px;right:16px;bottom:16px;left:16px;z-index:99999;background:#0f172a;color:#e2e8f0;border:1px solid #3b82f6;border-radius:12px;padding:16px;font-family:sans-serif;font-size:13px;line-height:1.6;overflow:auto;word-break:break-all;";
             document.body.appendChild(box);
           }
           box.textContent =
-            "CineeCatch 启动兼容提示（请更新系统 WebView / Chrome 内核后重试）：\n" +
-            String(msg || "Unknown error") +
+            "CineeCatch 启动兼容提示（如界面未加载，请截屏反馈或更新系统 Android System WebView）：\n" +
+            String(msg || "UI mount timeout") +
             "\nUA: " +
             navigator.userAgent;
         };
         window.addEventListener("error", function (ev) {
-          showBootError(ev && (ev.message || (ev.error && ev.error.stack)));
-        });
+          var m = ev && (ev.message || (ev.error && ev.error.stack) || (ev.target && ev.target.src));
+          if (m) bootErrors.push(String(m));
+          renderBootOverlay(bootErrors.join("\n"));
+        }, true);
         window.addEventListener("unhandledrejection", function (ev) {
-          showBootError(ev && ev.reason && (ev.reason.stack || ev.reason.message || ev.reason));
+          var m = ev && ev.reason && (ev.reason.stack || ev.reason.message || ev.reason);
+          if (m) bootErrors.push(String(m));
+          renderBootOverlay(bootErrors.join("\n"));
+        });
+        // Watchdog: if React fails to mount into #root within 6s on an older WebView, display diagnostics instead of silent blue screen
+        window.addEventListener("DOMContentLoaded", function () {
+          setTimeout(function () {
+            var root = document.getElementById("root");
+            if (!root || root.childElementCount === 0) {
+              renderBootOverlay(
+                bootErrors.length > 0
+                  ? bootErrors.join("\n")
+                  : "Root container empty after 6s (tauri=" + Boolean(window.__TAURI_INTERNALS__) + ")"
+              );
+            }
+          }, 6000);
         });
       })();
     </script>

@@ -815,31 +815,40 @@ body,
   min-width: 0;
 }
 
+/* v0.44.0 Item #4: Equal-width / equal-height OCR Engine square selector buttons (zero growth when selected!) */
 .engine-selector-bar {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
 }
 
 .engine-chip {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
-  padding: 5px 9px;
-  border-radius: 7px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
   font-size: 12px;
+  font-weight: 500;
+  box-sizing: border-box;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   border: 1px solid var(--border-subtle);
   background: var(--bg-sunken);
   color: var(--text-secondary);
   cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
 }
 
 .engine-chip.active {
-  background: rgba(79, 140, 255, 0.15);
+  background: rgba(79, 140, 255, 0.16);
   border-color: var(--accent);
   color: var(--text-primary);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .mini-select {
@@ -1749,14 +1758,40 @@ textarea:focus,
 .overlay-toolbar {
   position: fixed;
   z-index: 25;
-  background: rgba(17, 23, 36, 0.95);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(17, 23, 36, 0.96);
+  border: 1.5px solid rgba(255, 255, 255, 0.18);
   border-radius: 11px;
   padding: 6px 8px;
   box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55);
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+/* v0.44.0 Item #2: Crisp flowing colored gradient border on Capture Floating Toolbar */
+.overlay-toolbar.overlay-toolbar-flowing {
+  border: 1.5px solid transparent !important;
+  background-image: linear-gradient(#111724, #111724),
+    linear-gradient(
+      90deg,
+      #38bdf8 0%,
+      #4f8cff 8.333%,
+      #8b5cf6 16.667%,
+      #c084fc 25%,
+      #8b5cf6 33.333%,
+      #4f8cff 41.667%,
+      #38bdf8 50%,
+      #4f8cff 58.333%,
+      #8b5cf6 66.667%,
+      #c084fc 75%,
+      #8b5cf6 83.333%,
+      #4f8cff 91.667%,
+      #38bdf8 100%
+    ) !important;
+  background-origin: border-box !important;
+  background-clip: padding-box, border-box !important;
+  background-size: 100% 100%, 200% 100% !important;
+  animation: ccNativeBorderFlow 9s linear infinite !important;
 }
 
 .overlay-tool-row {
@@ -2970,16 +3005,21 @@ textarea:focus,
 .dir-tag-chip {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
-  padding: 4px 9px;
+  height: 28px;
+  padding: 0 11px;
   border-radius: 99px;
   font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  box-sizing: border-box;
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
   cursor: pointer;
   max-width: 240px;
-  transition: all 0.15s ease;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
 }
 
 .dir-tag-chip:hover {
@@ -2988,10 +3028,36 @@ textarea:focus,
 }
 
 .dir-tag-chip.active {
-  background: rgba(79, 140, 255, 0.2);
+  background: rgba(79, 140, 255, 0.18);
   border-color: var(--accent);
   color: var(--text-primary);
-  font-weight: 600;
+  font-weight: 500;
+}
+
+/* v0.44.0 Items #4 & #9: Flowing colored border on selected directory capsule when staged files exist (exact same 28px height!) */
+.dir-tag-chip.active.dir-pill-flowing {
+  border: 1px solid transparent !important;
+  background-image: linear-gradient(var(--bg-elevated), var(--bg-elevated)),
+    linear-gradient(
+      90deg,
+      #38bdf8 0%,
+      #4f8cff 8.333%,
+      #8b5cf6 16.667%,
+      #c084fc 25%,
+      #8b5cf6 33.333%,
+      #4f8cff 41.667%,
+      #38bdf8 50%,
+      #4f8cff 58.333%,
+      #8b5cf6 66.667%,
+      #c084fc 75%,
+      #8b5cf6 83.333%,
+      #4f8cff 91.667%,
+      #38bdf8 100%
+    ) !important;
+  background-origin: border-box !important;
+  background-clip: padding-box, border-box !important;
+  background-size: 100% 100%, 200% 100% !important;
+  animation: ccNativeBorderFlow 8.5s linear infinite !important;
 }
 
 .dir-tag-text {
@@ -3706,8 +3772,8 @@ select.mini-select:focus {
 }
 
 .peer-item.peer-offline {
-  filter: grayscale(0.85) !important;
-  opacity: 0.68 !important;
+  filter: grayscale(1) !important;
+  opacity: 0.62 !important;
   background: var(--bg-sunken) !important;
   border: 1px dashed var(--border-subtle) !important;
   color: var(--text-muted) !important;
@@ -3715,10 +3781,17 @@ select.mini-select:focus {
   cursor: pointer !important;
 }
 
-.peer-item.peer-offline.drop-active,
+/* v0.44.0 Item #15: Checked offline peer keeps its dimmed grayscale appearance while clearly displaying its checkbox checkmark! */
 .peer-item.peer-offline.selected-offline {
-  filter: none !important;
-  opacity: 0.92 !important;
+  filter: grayscale(1) !important;
+  opacity: 0.72 !important;
+  border: 1px dashed var(--border-strong) !important;
+  background: var(--bg-sunken) !important;
+}
+
+.peer-item.peer-offline.drop-active {
+  filter: grayscale(0.4) !important;
+  opacity: 0.9 !important;
   border: 1px solid rgba(59, 130, 246, 0.55) !important;
   background: rgba(59, 130, 246, 0.08) !important;
 }
@@ -4018,7 +4091,7 @@ select.mini-select:focus {
   justify-content: center !important;
 }
 
-/* Item #9 / v0.43.0 Items #5 & #11: Centered equal-width unified capsule transfer controls */
+/* Item #9 / v0.44.0 Item #4: Centered uniform-height pill transfer controls (width adapts smoothly to label text) */
 .prog-controls-centered {
   display: flex;
   align-items: center;
@@ -4029,7 +4102,9 @@ select.mini-select:focus {
 }
 
 .prog-controls-centered .btn {
-  min-width: 96px;
+  height: 30px;
+  padding: 0 14px;
+  box-sizing: border-box;
   justify-content: center;
 }
 
@@ -5957,84 +6032,52 @@ button[data-drop-zone="send-files"].drop-active {
   border-color: var(--border-subtle);
 }
 
-/* Item #3 (v0.40.0): Calm, slow, mathematically 0-seam / 0-jump flowing colored borders matching v0.38.0's exact
-   sky-cyan -> azure-blue -> indigo -> lavender-violet palette (exact 2-period symmetric palindrome across width: 200%,
-   NO min-width distortion, NO hot-pink cliff, crisp 1.2px ring, 60fps GPU translate3d, 0% GPU when hidden!) */
-@keyframes ccBorderFlowSlide {
+/* v0.44.0 Item #8: 100% Native CSS Border Engine for Flowing Colored Gradient Borders!
+   Eliminates the ::before / ::after subpixel cover hack FOREVER — Chromium & WebKit's own border rasterizer guarantees
+   strictly identical physical pixel thickness on TOP, RIGHT, BOTTOM & LEFT across 100% / 125% / 150% / 200% DPI! */
+@keyframes ccNativeBorderFlow {
   from {
-    transform: translate3d(-50%, 0, 0);
+    background-position: 0% 0%, 100% 0%;
   }
   to {
-    transform: translate3d(0%, 0, 0);
+    background-position: 0% 0%, 0% 0%;
   }
 }
 
 .peer-grid.peer-grid-uniform .peer-item.mutual-flowing {
   position: relative !important;
-  overflow: hidden !important;
+  overflow: visible !important;
   flex-shrink: 0 !important;
-  border: none !important;
-  background: transparent !important;
-  background-image: none !important;
-  animation: none !important;
+  border: 1.5px solid transparent !important;
+  background-color: transparent !important;
+  background-image: linear-gradient(var(--bg-elevated), var(--bg-elevated)),
+    linear-gradient(
+      90deg,
+      #38bdf8 0%,
+      #60a5fa 8.333%,
+      #818cf8 16.667%,
+      #c084fc 25%,
+      #818cf8 33.333%,
+      #60a5fa 41.667%,
+      #38bdf8 50%,
+      #60a5fa 58.333%,
+      #818cf8 66.667%,
+      #c084fc 75%,
+      #818cf8 83.333%,
+      #60a5fa 91.667%,
+      #38bdf8 100%
+    ) !important;
+  background-origin: border-box !important;
+  background-clip: padding-box, border-box !important;
+  background-size: 100% 100%, 200% 100% !important;
+  animation: ccNativeBorderFlow 8.5s linear infinite !important;
   box-shadow: none !important;
-  isolation: isolate;
 }
 
-.peer-grid.peer-grid-uniform .peer-item.mutual-flowing::before {
-  display: block !important;
-  content: "" !important;
-  position: absolute !important;
-  top: 0 !important;
-  bottom: 0 !important;
-  left: 0 !important;
-  right: auto !important;
-  width: 200% !important;
-  min-width: 0 !important;
-  padding: 0 !important;
-  border-radius: 0 !important;
-  background: linear-gradient(
-    90deg,
-    #38bdf8 0%,
-    #60a5fa 8.333%,
-    #818cf8 16.667%,
-    #c084fc 25%,
-    #818cf8 33.333%,
-    #60a5fa 41.667%,
-    #38bdf8 50%,
-    #60a5fa 58.333%,
-    #818cf8 66.667%,
-    #c084fc 75%,
-    #818cf8 83.333%,
-    #60a5fa 91.667%,
-    #38bdf8 100%
-  ) !important;
-  background-size: 100% 100% !important;
-  -webkit-mask: none !important;
-  mask: none !important;
-  animation: ccBorderFlowSlide 8.5s linear infinite !important;
-  will-change: transform;
-  backface-visibility: hidden;
-  pointer-events: none;
-  z-index: 0 !important;
-}
-
-/* Exact integer 1px top/right/bottom/left prevents subpixel left-thin/right-thick border asymmetry on Retina & HiDPI! (v0.41.0 Item #5) */
+.peer-grid.peer-grid-uniform .peer-item.mutual-flowing::before,
 .peer-grid.peer-grid-uniform .peer-item.mutual-flowing::after {
-  content: "" !important;
-  position: absolute !important;
-  top: 1px !important;
-  right: 1px !important;
-  bottom: 1px !important;
-  left: 1px !important;
-  border-radius: 9px !important;
-  background: linear-gradient(
-      rgba(79, 140, 255, 0.08),
-      rgba(79, 140, 255, 0.08)
-    ),
-    var(--bg-elevated) !important;
-  pointer-events: none;
-  z-index: 0 !important;
+  display: none !important;
+  content: none !important;
 }
 
 .peer-grid.peer-grid-uniform .peer-item.mutual-flowing > * {
@@ -6042,12 +6085,12 @@ button[data-drop-zone="send-files"].drop-active {
   z-index: 1;
 }
 
-.peer-grid.peer-grid-uniform .peer-item.mutual-flowing.drop-active::before,
-.peer-grid.peer-grid-uniform .peer-item.mutual-flowing.drop-active::after {
-  display: none !important;
+.peer-grid.peer-grid-uniform .peer-item.mutual-flowing.drop-active {
+  animation: none !important;
+  background-image: none !important;
 }
 
-/* Critical flex-shrink: 0 prevents overflow: hidden from letting .airsync-layout squish progress banners flat! (v0.41.0 Item #4) */
+/* Critical flex-shrink: 0 prevents layout squishing of progress banners & cards */
 .airsync-layout > *,
 .transfer-progress-banner,
 .live-clipboard-zone,
@@ -6060,61 +6103,36 @@ button[data-drop-zone="send-files"].drop-active {
 
 .flowing-active-border {
   position: relative !important;
-  overflow: hidden !important;
   flex-shrink: 0 !important;
-  border: none !important;
-  isolation: isolate;
+  border: 1.5px solid transparent !important;
+  background-color: transparent !important;
+  background-image: linear-gradient(var(--bg-surface-solid), var(--bg-surface-solid)),
+    linear-gradient(
+      90deg,
+      #38bdf8 0%,
+      #4f8cff 8.333%,
+      #8b5cf6 16.667%,
+      #c084fc 25%,
+      #8b5cf6 33.333%,
+      #4f8cff 41.667%,
+      #38bdf8 50%,
+      #4f8cff 58.333%,
+      #8b5cf6 66.667%,
+      #c084fc 75%,
+      #8b5cf6 83.333%,
+      #4f8cff 91.667%,
+      #38bdf8 100%
+    ) !important;
+  background-origin: border-box !important;
+  background-clip: padding-box, border-box !important;
+  background-size: 100% 100%, 200% 100% !important;
+  animation: ccNativeBorderFlow 9.5s linear infinite !important;
 }
 
-.flowing-active-border::before {
-  display: block !important;
-  content: "" !important;
-  position: absolute !important;
-  top: 0 !important;
-  bottom: 0 !important;
-  left: 0 !important;
-  right: auto !important;
-  width: 200% !important;
-  min-width: 0 !important;
-  padding: 0 !important;
-  border-radius: 0 !important;
-  background: linear-gradient(
-    90deg,
-    #38bdf8 0%,
-    #4f8cff 8.333%,
-    #8b5cf6 16.667%,
-    #c084fc 25%,
-    #8b5cf6 33.333%,
-    #4f8cff 41.667%,
-    #38bdf8 50%,
-    #4f8cff 58.333%,
-    #8b5cf6 66.667%,
-    #c084fc 75%,
-    #8b5cf6 83.333%,
-    #4f8cff 91.667%,
-    #38bdf8 100%
-  ) !important;
-  background-size: 100% 100% !important;
-  -webkit-mask: none !important;
-  mask: none !important;
-  animation: ccBorderFlowSlide 9.5s linear infinite !important;
-  will-change: transform;
-  backface-visibility: hidden;
-  pointer-events: none;
-  z-index: 0 !important;
-}
-
+.flowing-active-border::before,
 .flowing-active-border::after {
-  content: "" !important;
-  position: absolute !important;
-  top: 1px !important;
-  right: 1px !important;
-  bottom: 1px !important;
-  left: 1px !important;
-  border-radius: 9px !important;
-  background: var(--bg-surface-solid) !important;
-  pointer-events: none;
-  z-index: 0 !important;
+  display: none !important;
+  content: none !important;
 }
 
 .flowing-active-border > * {
@@ -6123,23 +6141,14 @@ button[data-drop-zone="send-files"].drop-active {
 }
 
 .live-clipboard-zone.flowing-active-border {
-  border: none !important;
   padding: 10px 13px !important;
-  background: transparent !important;
 }
 
-.live-clipboard-zone.flowing-active-border::after {
-  top: 1px !important;
-  right: 1px !important;
-  bottom: 1px !important;
-  left: 1px !important;
-  border-radius: 9px !important;
-  background: linear-gradient(
-      135deg,
-      rgba(79, 140, 255, 0.09),
-      rgba(139, 92, 246, 0.06)
-    ),
-    var(--bg-surface-solid) !important;
+body.app-hidden .flowing-active-border,
+body.app-hidden .mutual-flowing,
+body.app-hidden .dir-pill-flowing,
+body.app-hidden .overlay-toolbar-flowing {
+  animation: none !important;
 }
 
 .transfer-progress-banner.flowing-active-border {
@@ -6337,7 +6346,7 @@ button[data-drop-zone="send-files"].drop-active {
   box-shadow: 0 0 0 2px rgba(79, 140, 255, 0.35), inset 0 0 18px rgba(79, 140, 255, 0.14);
 }
 
-/* v0.42.0 Item #16: Diagnostic Log Viewer filter pills */
+/* v0.42.0 / v0.44.0 Item #4: Equal-height non-growing capsule pills in Diagnostic Log Viewer */
 .log-filter-bar {
   display: flex;
   align-items: center;
@@ -6350,16 +6359,20 @@ button[data-drop-zone="send-files"].drop-active {
 .log-filter-pill {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
-  padding: 4px 10px;
+  height: 28px;
+  padding: 0 11px;
   border-radius: 999px;
   font-size: 11.5px;
   font-weight: 500;
+  line-height: 1;
+  box-sizing: border-box;
   border: 1px solid var(--border-subtle);
   background: var(--bg-sunken);
   color: var(--text-secondary);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
 }
 
 .log-filter-pill:hover {
@@ -6371,7 +6384,7 @@ button[data-drop-zone="send-files"].drop-active {
   border-color: var(--accent);
   background: rgba(79, 140, 255, 0.16);
   color: var(--text-primary);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .log-filter-cnt {
@@ -6379,11 +6392,188 @@ button[data-drop-zone="send-files"].drop-active {
   opacity: 0.78;
 }
 
-/* v0.43.0 Item #3: Log Viewer chronological sort toggle pill */
+/* v0.43.0 Item #3: Log Viewer chronological sort toggle pill (same 28px height!) */
 .log-sort-pill {
   margin-left: auto;
   border-color: var(--border-input);
   color: var(--text-primary);
+}
+
+/* v0.44.0 Item #1: Collapsible Settings Sections & Collapsible Network Probe */
+.settings-section-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 2px 0;
+  margin: 0;
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.settings-section-toggle h4 {
+  margin: 0 !important;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-section-body {
+  margin-top: 10px;
+}
+
+.settings-chevron {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: transform 0.18s ease;
+}
+
+.settings-chevron.collapsed {
+  transform: rotate(-90deg);
+}
+
+.net-diag-title-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.net-diag-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.net-diag-head-actions .btn-pill {
+  height: 28px;
+  box-sizing: border-box;
+}
+
+.net-diag-ip-text {
+  font-family: inherit;
+  font-size: inherit;
+  color: var(--text-secondary);
+}
+
+/* v0.44.0 Item #4: Strictly Equal-Width & Equal-Height Square Button Groups */
+.btn-group-equal-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  align-items: stretch;
+}
+
+.btn-group-equal-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  align-items: stretch;
+}
+
+.btn-group-equal-2 .btn,
+.btn-group-equal-3 .btn {
+  width: 100%;
+  height: 32px;
+  min-height: 32px;
+  box-sizing: border-box;
+  justify-content: center;
+  white-space: nowrap;
+  padding: 0 10px;
+}
+
+.lan-action-grid {
+  min-width: 224px;
+}
+
+.lan-connect-btn {
+  height: 32px !important;
+  min-height: 32px !important;
+  min-width: 109px;
+  box-sizing: border-box;
+  justify-content: center;
+}
+
+.logs-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* v0.44.0 Item #5: Mobile Passphrase Input Takes Full Dedicated Row */
+@media (max-width: 768px) {
+  .passphrase-action-row {
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 8px !important;
+  }
+  .passphrase-action-row .passphrase-input-wrap {
+    width: 100% !important;
+    flex: none !important;
+  }
+  .passphrase-action-row .passphrase-btns,
+  .passphrase-action-row .passphrase-join-btn {
+    width: 100% !important;
+  }
+  .lan-action-grid {
+    min-width: 0;
+  }
+}
+
+/* v0.44.0 Item #13: Clean non-overlapping iOS iCloud authorization card */
+.ios-icloud-settings-card {
+  margin-top: 10px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ios-icloud-settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+
+.ios-icloud-settings-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.ios-icloud-settings-path {
+  margin: 0 !important;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+.queue-offline-keepopen-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  line-height: 1.35;
 }
 
 /* v0.42.0 Item #2: Pure SVG capture overlay ensures zero full-screen Metal 2D canvas on Intel Mac Big Sur */

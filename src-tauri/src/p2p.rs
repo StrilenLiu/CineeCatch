@@ -3588,6 +3588,176 @@ pub fn resolve_os_downloads_dir_with_flag(app_handle: &AppHandle) -> (PathBuf, b
     }
 }
 
+/// Returns true when the requested target folder tag refers to the built-in cross-platform Photo Library preset (v0.44.0 Item #3)
+pub fn is_photos_target_tag(target_dir: Option<&str>) -> bool {
+    target_dir
+        .map(|s| s.trim())
+        .map(|s| {
+            s == "__PHOTOS__"
+                || s.eq_ignore_ascii_case("Photos")
+                || s.eq_ignore_ascii_case("Photo Library")
+                || s == "照片图库"
+        })
+        .unwrap_or(false)
+}
+
+/// Resolve each OS's native Pictures / Photo Library destination directory (v0.44.0 Item #3):
+/// - Desktop (Win/macOS/Linux): User's native Pictures folder
+/// - Android: Public `/storage/emulated/0/Pictures/CineeCatch` (indexed by system Gallery!)
+/// - iOS: Visible `Documents/Photos` (AND media files are also saved into the native iOS Photo Library!)
+pub fn resolve_os_photos_dir(app_handle: &AppHandle) -> PathBuf {
+    #[cfg(target_os = "ios")]
+    {
+        if let Ok(doc) = app_handle.path().document_dir() {
+            let p = doc.join("Photos");
+            if std::fs::create_dir_all(&p).is_ok() {
+                return p;
+            }
+        }
+        let fb = resolve_default_save_dir(app_handle).join("Photos");
+        let _ = std::fs::create_dir_all(&fb);
+        fb
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let pub_pics = PathBuf::from("/storage/emulated/0/Pictures/CineeCatch");
+        if std::fs::create_dir_all(&pub_pics).is_ok() {
+            let probe = pub_pics.join(format!(".cc_p_{}", uuid::Uuid::new_v4()));
+            if std::fs::write(&probe, b"").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                return pub_pics;
+            }
+        }
+        if let Ok(pics) = app_handle.path().picture_dir() {
+            if std::fs::create_dir_all(&pics).is_ok() {
+                return pics;
+            }
+        }
+        let fb = resolve_default_save_dir(app_handle).join("Photos");
+        let _ = std::fs::create_dir_all(&fb);
+        fb
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        if let Some(pics) = dirs::picture_dir() {
+            if std::fs::create_dir_all(&pics).is_ok() {
+                return PathBuf::from(clean_display_path(&pics));
+            }
+        }
+        if let Ok(pics) = app_handle.path().picture_dir() {
+            if std::fs::create_dir_all(&pics).is_ok() {
+                return PathBuf::from(clean_display_path(&pics));
+            }
+        }
+        let fb = resolve_default_save_dir(app_handle).join("Photos");
+        let _ = std::fs::create_dir_all(&fb);
+        fb
+    }
+}
+
+/// On iOS, when a received image or video targeted "照片图库" (`__PHOTOS__`), also save it directly
+/// into the native iOS Photo Library (手机相册) via UIKit (`UIImageWriteToSavedPhotosAlbum` / `UISaveVideoAtPathToSavedPhotosAlbum`).
+/// (v0.44.0 Item #3 — zero external crates!)
+pub fn maybe_save_to_mobile_photo_library(
+    app_handle: &AppHandle,
+    saved_path: &Path,
+    is_photos_target: bool,
+) {
+    if !is_photos_target {
+        return;
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let ext = saved_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_img = matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "heic" | "heif" | "webp" | "gif" | "bmp" | "tif" | "tiff"
+        );
+        let is_vid = matches!(ext.as_str(), "mp4" | "mov" | "m4v");
+        if !is_img && !is_vid {
+            return;
+        }
+        let path_str = saved_path.to_string_lossy().to_string();
+        if let Some(main_win) = app_handle.get_webview_window("main") {
+            let _ = main_win.run_on_main_thread(move || {
+                use objc2::runtime::AnyObject;
+                use objc2::{class, msg_send};
+                use std::ffi::CString;
+
+                extern "C" {
+                    fn UIImageWriteToSavedPhotosAlbum(
+                        image: *mut AnyObject,
+                        completion_target: *mut AnyObject,
+                        completion_selector: *const std::ffi::c_void,
+                        context_info: *mut std::ffi::c_void,
+                    );
+                    fn UIVideoAtPathIsCompatibleWithSavedPhotosAlbum(
+                        video_path: *mut AnyObject,
+                    ) -> bool;
+                    fn UISaveVideoAtPathToSavedPhotosAlbum(
+                        video_path: *mut AnyObject,
+                        completion_target: *mut AnyObject,
+                        completion_selector: *const std::ffi::c_void,
+                        context_info: *mut std::ffi::c_void,
+                    );
+                }
+
+                unsafe {
+                    let Ok(c_path) = CString::new(path_str.as_str()) else {
+                        return;
+                    };
+                    let ns_path: *mut AnyObject =
+                        msg_send![class!(NSString), stringWithUTF8String: c_path.as_ptr()];
+                    if ns_path.is_null() {
+                        return;
+                    }
+                    if is_img {
+                        let ui_img: *mut AnyObject =
+                            msg_send![class!(UIImage), imageWithContentsOfFile: ns_path];
+                        if !ui_img.is_null() {
+                            UIImageWriteToSavedPhotosAlbum(
+                                ui_img,
+                                std::ptr::null_mut(),
+                                std::ptr::null(),
+                                std::ptr::null_mut(),
+                            );
+                            crate::logger::log_info(
+                                "storage",
+                                crate::logger::bi(
+                                    format!("已同步保存图片至 iOS 照片图库：{}", path_str),
+                                    format!("Saved image into iOS Photo Library: {}", path_str),
+                                ),
+                            );
+                        }
+                    } else if is_vid && UIVideoAtPathIsCompatibleWithSavedPhotosAlbum(ns_path) {
+                        UISaveVideoAtPathToSavedPhotosAlbum(
+                            ns_path,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                        );
+                        crate::logger::log_info(
+                            "storage",
+                            crate::logger::bi(
+                                format!("已同步保存视频至 iOS 照片图库：{}", path_str),
+                                format!("Saved video into iOS Photo Library: {}", path_str),
+                            ),
+                        );
+                    }
+                }
+            });
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = (app_handle, saved_path);
+}
+
 pub fn resolve_os_downloads_dir(app_handle: &AppHandle) -> PathBuf {
     #[cfg(target_os = "ios")]
     {
@@ -3712,6 +3882,20 @@ pub async fn resolve_incoming_dest_dir_with_notice(
             ),
         );
         return (dl_dir, None);
+    }
+
+    // Built-in cross-platform "Photo Library" tag (v0.44.0 Item #3): Desktop Pictures / Mobile Photos Album!
+    if is_photos_target_tag(Some(raw)) {
+        let pics_dir = resolve_os_photos_dir(app_handle);
+        let _ = tokio::fs::create_dir_all(&pics_dir).await;
+        crate::logger::log_info(
+            "transfer",
+            crate::logger::bi(
+                format!("使用系统照片图库目录：{}", pics_dir.display()),
+                format!("Using system Photo Library folder: {}", pics_dir.display()),
+            ),
+        );
+        return (pics_dir, None);
     }
 
     // Cross-platform path validation & separator normalization (Item #13):
@@ -4580,6 +4764,13 @@ async fn handle_file_upload(
     };
 
     let saved_str = clean_display_path(&final_dest_path);
+    if !is_auto_clip_file {
+        maybe_save_to_mobile_photo_library(
+            &state.app_handle,
+            &final_dest_path,
+            is_photos_target_tag(target_dir_hdr.as_deref()),
+        );
+    }
 
     // On iOS, when Downloads tag targeted iCloud Drive but sideloaded sandbox blocked direct write,
     // offer native iCloud Drive Export sheet so 1 tap places it in iCloud Drive -> Downloads! (Item #11)

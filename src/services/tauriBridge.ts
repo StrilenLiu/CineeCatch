@@ -70,7 +70,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   custom_s3_secret_key: "",
   max_history_display: 20,
   hide_offline_peers: true,
-  quick_ocr_popup: false,
+  quick_ocr_popup: true,
   capture_monitor_id: null,
 };
 

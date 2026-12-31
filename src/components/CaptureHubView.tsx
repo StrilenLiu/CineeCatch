@@ -640,7 +640,7 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
                     : lang === "zh" ? "配置快捷指令" : "Setup Shortcut"}
                 </button>
                 <button
-                  className="btn btn-sm btn-primary btn-pill"
+                  className="btn btn-sm btn-outline btn-pill"
                   onClick={() => launchIosShortcutCapture("clip")}
                 >
                   {lang === "zh" ? "一键运行截屏" : "Run Shortcut"}

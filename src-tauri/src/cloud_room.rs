@@ -2094,6 +2094,13 @@ async fn finalize_incoming_stream_file(
             return Err(msg);
         };
         let saved_str = clean_display_path(&actual_saved_path);
+        if !stream_arc.is_auto_sync {
+            crate::p2p::maybe_save_to_mobile_photo_library(
+                &dl_state.app_handle,
+                &actual_saved_path,
+                crate::p2p::is_photos_target_tag(stream_arc.target_dir.as_deref()),
+            );
+        }
         let transport_label = if stream_arc.lan_pull_active.load(Ordering::Relaxed) {
             stream_arc.sender_name.clone()
         } else if stream_arc.udp_p2p_active.load(Ordering::Relaxed) {
@@ -8240,6 +8247,11 @@ fn dispatch_decrypted_envelope_nonblocking(
                         return;
                     };
                     if !is_auto_sync {
+                        crate::p2p::maybe_save_to_mobile_photo_library(
+                            &dl_state.app_handle,
+                            &actual_saved_path,
+                            crate::p2p::is_photos_target_tag(target_dir.as_deref()),
+                        );
                         let saved_p = clean_display_path(&actual_saved_path);
                         dl_state.p2p_state.record_batch_commit(
                             batch_id.as_deref(),
@@ -8548,6 +8560,14 @@ async fn try_finalize_assembly_if_complete(
         };
 
         let saved_str = clean_display_path(&actual_saved_path);
+
+        if !asm.is_auto_sync {
+            crate::p2p::maybe_save_to_mobile_photo_library(
+                &state.app_handle,
+                &actual_saved_path,
+                crate::p2p::is_photos_target_tag(asm.target_dir.as_deref()),
+            );
+        }
 
         if asm.is_auto_sync {
             if auto_apply {

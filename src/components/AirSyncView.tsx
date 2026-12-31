@@ -109,6 +109,7 @@ interface AirSyncViewProps {
   uiMode?: "standard" | "compact";
   isVisible?: boolean;
   hideOfflinePeers?: boolean;
+  hasCustomRelay?: boolean;
   maxHistoryDisplay?: number;
   platform: PlatformInfo;
   stagedImage: string | null;
@@ -157,10 +158,11 @@ interface QueuedTransferJob {
   pausedByPreempt?: boolean;
   /** Preserved progress percentage when preempt-paused so UI shows exact breakpoint & resumes cleanly (v0.43.0 Item #9) */
   pausedPercent?: number;
-  /** When queued for an offline device, automatically starts the instant that peer comes online (v0.43.0 Item #13) */
+  /** When queued for an offline or awaiting-consent peer, automatically starts once peer is online & mutually checked (v0.44.0 Items #11 & #12) */
   waitingForOfflinePeer?: {
     deviceId: string;
     deviceName: string;
+    reason?: "offline" | "consent";
   };
 }
 
@@ -424,6 +426,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   uiMode = "standard",
   isVisible = true,
   hideOfflinePeers = true,
+  hasCustomRelay = false,
   maxHistoryDisplay,
   platform,
   stagedImage,
@@ -467,6 +470,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const [fullHistoryList, setFullHistoryList] = useState<TransferRecord[]>([]);
   const isVisibleRef = useRef(isVisible);
   isVisibleRef.current = isVisible;
+  const hideOfflinePeersRef = useRef(hideOfflinePeers);
+  hideOfflinePeersRef.current = hideOfflinePeers;
+  const hasCustomRelayRef = useRef(hasCustomRelay);
+  hasCustomRelayRef.current = hasCustomRelay;
   const effectiveMaxHistory =
     maxHistoryDisplay && maxHistoryDisplay > 0
       ? Math.max(5, Math.min(500, maxHistoryDisplay))
@@ -2666,6 +2673,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     const currentCloud = cloudStatusRef.current;
     const selLan = selectedLanRef.current;
     const selCloud = selectedCloudRef.current;
+    const hideOfflineNow = hideOfflinePeersRef.current;
 
     const lanTargets = directTarget
       ? directTarget.kind === "lan" &&
@@ -2694,27 +2702,86 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             cp.peer_checked_me !== false
         );
 
-    // v0.43.0 Item #13: Detect offline targets (either dragged directly onto an offline card OR checked while offline)
-    const offlineCloudTargets = directTarget
+    // v0.44.0 Item #11: Strict Sender-Checked & Hidden-Offline Isolation Principle!
+    // 1. If sender enabled "隐藏离线设备", hidden offline devices are NEVER targeted & NEVER enter the queue!
+    // 2. Even when visible, sender MUST have explicitly checked the peer (`selCloud`/`selLan`)!
+    // 3. Also supports queuing checked online peers currently waiting for peer consent (`peer_checked_me === false`).
+    const pendingWaitingTargets: Array<{
+      deviceId: string;
+      deviceName: string;
+      reason: "offline" | "consent";
+    }> = [];
+    const seenWaitIds = new Set<string>();
+    const addWaitTarget = (
+      deviceId: string,
+      deviceName: string,
+      reason: "offline" | "consent"
+    ) => {
+      if (seenWaitIds.has(deviceId)) return;
+      seenWaitIds.add(deviceId);
+      pendingWaitingTargets.push({ deviceId, deviceName, reason });
+    };
+
+    if (!hideOfflineNow) {
+      const offlinePeers = directTarget
+        ? directTarget.kind === "cloud"
+          ? currentCloud.peers.filter(
+              (cp) =>
+                cp.online === false &&
+                cp.device_id === directTarget.deviceId &&
+                selCloud.includes(cp.device_id)
+            )
+          : []
+        : currentCloud.peers.filter(
+            (cp) => cp.online === false && selCloud.includes(cp.device_id)
+          );
+      for (const ocp of offlinePeers) {
+        addWaitTarget(ocp.device_id, ocp.device_name, "offline");
+      }
+    }
+
+    // Checked online peers awaiting reciprocal checkmark from the remote peer
+    const consentLan = directTarget
+      ? directTarget.kind === "lan" &&
+        selLan.includes(directTarget.peer.device_id) &&
+        directTarget.peer.peer_checked_me === false
+        ? [directTarget.peer]
+        : []
+      : currentPeers.filter(
+          (p) => selLan.includes(p.device_id) && p.peer_checked_me === false
+        );
+    for (const lp of consentLan) {
+      addWaitTarget(lp.device_id, lp.device_name, "consent");
+    }
+    const consentCloud = directTarget
       ? directTarget.kind === "cloud"
         ? currentCloud.peers.filter(
             (cp) =>
-              cp.online === false && cp.device_id === directTarget.deviceId
+              cp.online !== false &&
+              cp.device_id === directTarget.deviceId &&
+              selCloud.includes(cp.device_id) &&
+              cp.peer_checked_me === false
           )
         : []
       : currentCloud.peers.filter(
-          (cp) => cp.online === false && selCloud.includes(cp.device_id)
+          (cp) =>
+            cp.online !== false &&
+            selCloud.includes(cp.device_id) &&
+            cp.peer_checked_me === false
         );
+    for (const cp of consentCloud) {
+      addWaitTarget(cp.device_id, cp.device_name, "consent");
+    }
 
     if (
       lanTargets.length === 0 &&
       cloudTargets.length === 0 &&
-      offlineCloudTargets.length === 0
+      pendingWaitingTargets.length === 0
     ) {
       onToast(
         lang === "zh"
-          ? "需双方互相勾选设备后才能传输文件（隐私安全保护）"
-          : "Both devices must check each other before transferring files",
+          ? "请先勾选目标设备后再传输文件（隐藏的离线设备不会接收推送）"
+          : "Please check target device(s) before transferring files",
         "info"
       );
       return false;
@@ -2733,36 +2800,42 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         ? `${baseName(files[0])} 等 ${files.length} 个文件`
         : `${baseName(files[0])} (+${files.length - 1} files)`;
 
-    // Queue any offline peer targets so they start automatically the moment that peer comes online! (v0.43.0 Item #13)
-    if (offlineCloudTargets.length > 0) {
-      for (const ocp of offlineCloudTargets) {
+    // Queue checked offline / awaiting-consent peer targets with clear Keep-App-Open reminder! (v0.44.0 Items #11 & #12)
+    if (pendingWaitingTargets.length > 0) {
+      for (const wt of pendingWaitingTargets) {
         const offlineJob: QueuedTransferJob = {
-          id: `qjob-offline-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          id: `qjob-wait-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           filePaths: [...files],
           relPaths,
           directTarget: {
             kind: "cloud",
-            deviceId: ocp.device_id,
-            deviceName: ocp.device_name,
+            deviceId: wt.deviceId,
+            deviceName: wt.deviceName,
           },
           snapshotLanIds: [],
-          snapshotCloudIds: [ocp.device_id],
-          targetSummary: ocp.device_name,
+          snapshotCloudIds: [wt.deviceId],
+          targetSummary: wt.deviceName,
           targetDir: activeTargetDirRef.current.trim() || null,
           fileSummary,
           waitingForOfflinePeer: {
-            deviceId: ocp.device_id,
-            deviceName: ocp.device_name,
+            deviceId: wt.deviceId,
+            deviceName: wt.deviceName,
+            reason: wt.reason,
           },
         };
         transferQueueRef.current.push(offlineJob);
       }
       setTransferQueue([...transferQueueRef.current]);
-      const names = offlineCloudTargets.map((x) => x.device_name).join("、");
+      const names = pendingWaitingTargets.map((x) => x.deviceName).join("、");
+      const anyOffline = pendingWaitingTargets.some((x) => x.reason === "offline");
       onToast(
         lang === "zh"
-          ? `「${names}」当前离线，已将「${fileSummary}」加入等待队列，对方上线后立即自动发送`
-          : `"${names}" is offline — queued "${fileSummary}" to auto-send once online`,
+          ? anyOffline
+            ? `「${names}」当前离线，已加入排队队列（待上线后立即发送；请保持本机 CineeCatch 妙捕运行，关闭程序队列将失效）`
+            : `「${names}」尚未回勾确认，已加入排队队列（对方勾选后立即发送；请保持本机运行）`
+          : anyOffline
+          ? `"${names}" is offline — queued to auto-send when online (keep CineeCatch open; closing cancels the queue)`
+          : `"${names}" hasn't checked back yet — queued to auto-send once mutually checked`,
         "info"
       );
     }
@@ -3020,6 +3093,20 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
   const totalPeerCount = mergedPeers.length;
   const onlinePeerCount = mergedPeers.filter((m) => m.online).length;
+  // v0.44.0 Item #8: Outer Connected Devices frame gets flowing colored border whenever >=1 peer is mutually active!
+  const hasMutualActivePeer = mergedPeers.some((mp) => {
+    if (!mp.online) return false;
+    const lanSel = mp.lanPeer ? selectedLanIds.includes(mp.lanPeer.device_id) : false;
+    const cloudSel = mp.cloudPeer
+      ? selectedCloudIds.includes(mp.cloudPeer.device_id)
+      : false;
+    const peerCheckedMe =
+      (mp.lanPeer ? mp.lanPeer.peer_checked_me !== false : false) ||
+      (mp.cloudPeer ? mp.cloudPeer.peer_checked_me !== false : false);
+    return (lanSel || cloudSel) && peerCheckedMe;
+  });
+  // v0.44.0 Item #9: Target Folder outer frame + active directory pill get flowing colored border when staged files exist!
+  const hasStagedFiles = pendingSharedQueue.length > 0;
   const peerOrderSig = useMemo(
     () => mergedPeers.map((m) => m.key).join("|"),
     [mergedPeers]
@@ -3145,8 +3232,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         onChange={handleMobileFilesChosen}
       />
 
-      {/* TOP SECTION: Connected Devices (Minimalist: tooltips hold details, ONLY Refresh btn per Items #1 & #16) */}
-      <section className="glass-card top-peers-card">
+      {/* TOP SECTION: Connected Devices (v0.44.0 Item #8: outer frame flows whenever >=1 device is mutually active) */}
+      <section
+        className={`glass-card top-peers-card ${
+          hasMutualActivePeer ? "flowing-active-border" : ""
+        }`}
+      >
         <div className="card-header-bar" style={{ marginBottom: 6 }}>
           <h3 title={t.sync.peersSyncHint}>
             <Wifi size={16} className="accent-icon" /> {t.sync.peersTitle} (
@@ -3206,7 +3297,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               const cloudSel = mp.cloudPeer
                 ? selectedCloudIds.includes(mp.cloudPeer.device_id)
                 : false;
-              const isSelected = isOnline && (lanSel || cloudSel);
+              // v0.44.0 Item #15: Offline peers ALSO display their checkmark when checked while staying dimmed grayscale!
+              const isSelected = lanSel || cloudSel;
               const peerCheckedMe =
                 isOnline &&
                 ((mp.lanPeer ? mp.lanPeer.peer_checked_me !== false : false) ||
@@ -3392,9 +3484,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         )}
       </section>
 
-      {/* STANDALONE SECTION: Target Destination Folder Tags (Moved between Peers & Live Clipboard per Item #13) */}
+      {/* STANDALONE SECTION: Peer Receive Folder (v0.44.0 Item #9: flows when staged files are waiting in cache!) */}
       <section
-        className="glass-card target-dir-standalone-card"
+        className={`glass-card target-dir-standalone-card ${
+          hasStagedFiles ? "flowing-active-border" : ""
+        }`}
         title={t.sync.targetDirTooltip}
       >
         <div className="target-dir-header">
@@ -3458,13 +3552,25 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
         <div className="target-dir-chips">
           <button
-            className={`dir-tag-chip ${activeTargetDir === "" ? "active" : ""}`}
+            className={`dir-tag-chip ${
+              activeTargetDir === ""
+                ? hasStagedFiles
+                  ? "active dir-pill-flowing"
+                  : "active"
+                : ""
+            }`}
             onClick={() => handleSelectTargetDir("")}
           >
             {t.sync.targetDirDefault}
           </button>
           <button
-            className={`dir-tag-chip ${activeTargetDir === "__DOWNLOADS__" ? "active" : ""}`}
+            className={`dir-tag-chip ${
+              activeTargetDir === "__DOWNLOADS__"
+                ? hasStagedFiles
+                  ? "active dir-pill-flowing"
+                  : "active"
+                : ""
+            }`}
             title={
               lang === "zh"
                 ? "保存到各系统默认下载目录（iOS 优先保存至 iCloud 云盘下载目录）"
@@ -3478,10 +3584,38 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           >
             {lang === "zh" ? "下载目录" : "Downloads"}
           </button>
+          {/* v0.44.0 Item #3: Cross-platform Photo Library preset (Desktop Pictures / Mobile Photo Album) */}
+          <button
+            className={`dir-tag-chip ${
+              activeTargetDir === "__PHOTOS__"
+                ? hasStagedFiles
+                  ? "active dir-pill-flowing"
+                  : "active"
+                : ""
+            }`}
+            title={
+              lang === "zh"
+                ? "保存到对方照片图库（桌面版存入系统图片目录，手机版自动存入手机相册）"
+                : "Save to peer Photo Library (Desktop Pictures / Mobile Photos Album)"
+            }
+            onClick={() =>
+              handleSelectTargetDir(
+                activeTargetDir === "__PHOTOS__" ? "" : "__PHOTOS__"
+              )
+            }
+          >
+            {lang === "zh" ? "照片图库" : "Photos"}
+          </button>
           {targetDirTags.map((dir) => (
             <div
               key={dir}
-              className={`dir-tag-chip ${activeTargetDir === dir ? "active" : ""}`}
+              className={`dir-tag-chip ${
+                activeTargetDir === dir
+                  ? hasStagedFiles
+                    ? "active dir-pill-flowing"
+                    : "active"
+                  : ""
+              }`}
               title={`${dir} (${lang === "zh" ? "点选后 Ctrl+C 复制，右键可复制/删除" : "Ctrl+C to copy, right-click for menu"})`}
               onClick={() =>
                 handleSelectTargetDir(activeTargetDir === dir ? "" : dir)
@@ -3898,6 +4032,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   ? lang === "zh"
                     ? "下载目录"
                     : "Downloads"
+                  : job.targetDir === "__PHOTOS__"
+                  ? lang === "zh"
+                    ? "照片图库"
+                    : "Photos"
                   : job.targetDir
                   ? baseName(job.targetDir)
                   : "";
@@ -3974,7 +4112,13 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       </span>
                       {job.waitingForOfflinePeer && (
                         <span className="status-pill wait">
-                          {lang === "zh" ? "待上线" : "Offline"}
+                          {job.waitingForOfflinePeer.reason === "consent"
+                            ? lang === "zh"
+                              ? "待确认"
+                              : "Pending"
+                            : lang === "zh"
+                            ? "待上线"
+                            : "Offline"}
                         </span>
                       )}
                       {job.pausedByPreempt && (
@@ -3997,7 +4141,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     <div className="queue-item-right">
                       <span className="queue-status-text">
                         {job.waitingForOfflinePeer
-                          ? lang === "zh"
+                          ? job.waitingForOfflinePeer.reason === "consent"
+                            ? lang === "zh"
+                              ? `等待「${job.waitingForOfflinePeer.deviceName}」回勾后自动发送`
+                              : `Waiting for ${job.waitingForOfflinePeer.deviceName} to check back`
+                            : lang === "zh"
                             ? `等待「${job.waitingForOfflinePeer.deviceName}」上线后自动发送`
                             : `Waiting for ${job.waitingForOfflinePeer.deviceName} to come online`
                           : job.pausedByPreempt
@@ -4021,6 +4169,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       </button>
                     </div>
                   </div>
+                  {job.waitingForOfflinePeer && (
+                    <div className="queue-offline-keepopen-hint">
+                      {lang === "zh"
+                        ? hasCustomRelayRef.current
+                          ? "提示：离线排队由本机托管触发，请保持 CineeCatch 妙捕运行（关闭程序将取消此排队任务；暂不支持关机后微信式离线托管）"
+                          : "提示：离线排队需保持本机 CineeCatch 妙捕运行，待对方上线即自动开始发送；关闭程序后此排队任务将自动消失"
+                        : "Note: Keep CineeCatch open while waiting — closing the app discards this local wait queue."}
+                    </div>
+                  )}
                   <div className="prog-track prog-track-queued">
                     {job.pausedByPreempt && (job.pausedPercent ?? 0) > 0 ? (
                       <div

@@ -133,7 +133,7 @@ export const App: React.FC = () => {
   // Keep OS window title strictly "CineeCatch v0.41.0" & expose data-lang for CSS layout centering (Item #15)
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.43.0";
+      document.title = "CineeCatch v0.44.0";
       document.documentElement.dataset.lang = lang;
     }
   }, [isCaptureOverlay, lang]);
@@ -777,6 +777,12 @@ export const App: React.FC = () => {
             uiMode={appSettings.ui_mode || "standard"}
             isVisible={activeTab === "airsync"}
             hideOfflinePeers={appSettings.hide_offline_peers !== false}
+            hasCustomRelay={
+              Boolean(appSettings.custom_relay_provider) &&
+              appSettings.custom_relay_provider !== "none" &&
+              Boolean(appSettings.custom_s3_bucket?.trim()) &&
+              Boolean(appSettings.custom_s3_access_key?.trim())
+            }
             maxHistoryDisplay={
               appSettings.max_history_display && appSettings.max_history_display > 0
                 ? appSettings.max_history_display

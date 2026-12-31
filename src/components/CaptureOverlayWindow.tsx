@@ -201,7 +201,7 @@ export const CaptureOverlayWindow: React.FC = () => {
   useEffect(() => {
     getAppSettings()
       .then((cfg) => {
-        setQuickOcrPopupEnabled(Boolean(cfg.quick_ocr_popup));
+        setQuickOcrPopupEnabled(cfg.quick_ocr_popup !== false);
         setUiLang(cfg.language === "en" ? "en" : "zh");
       })
       .catch(() => {});
@@ -1485,11 +1485,11 @@ export const CaptureOverlayWindow: React.FC = () => {
         />
       )}
 
-      {/* Floating Single-Row Annotation & Action Toolbar (Item #6) */}
+      {/* Floating Single-Row Annotation & Action Toolbar with flowing colored frame (v0.44.0 Item #2) */}
       {crop && crop.w > 8 && crop.h > 8 && !dragAction && (
         <div
           ref={toolbarRef}
-          className="overlay-toolbar overlay-toolbar-single"
+          className="overlay-toolbar overlay-toolbar-single overlay-toolbar-flowing"
           style={toolbarStyle}
         >
           <div className="overlay-tool-group">

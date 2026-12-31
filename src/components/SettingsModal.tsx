@@ -8,6 +8,7 @@ import {
   ArrowUpNarrowWide,
   Bot,
   CheckCircle2,
+  ChevronDown,
   ClipboardPaste,
   Cloud,
   Cpu,
@@ -143,9 +144,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     text: string;
   } | null>(null);
 
-  // Live Network, NAT Type, 10-Server STUN & 7-Platform Global Relay Pool Diagnostics (v0.38.0)
+  // Live Network, NAT Type, 10-Server STUN & 7-Platform Global Relay Pool Diagnostics (v0.38.0 + v0.44.0 collapsible)
   const [diagnosingNet, setDiagnosingNet] = useState(false);
   const [netDiag, setNetDiag] = useState<NetworkDiagnosticReport | null>(null);
+  const [netDiagExpanded, setNetDiagExpanded] = useState(true);
+  // v0.44.0 Item #1: Collapsible sections across Settings Modal
+  const [collapsedSections, setCollapsedSections] = useState<
+    Record<string, boolean>
+  >({});
+  const toggleSection = (key: string) =>
+    setCollapsedSections((prev) => ({ ...prev, [key]: !prev[key] }));
 
   const handleRunNetDiag = async () => {
     if (diagnosingNet) return;
@@ -153,6 +161,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       const rep = await diagnoseNetworkAndRelays();
       setNetDiag(rep);
+      setNetDiagExpanded(true);
       // v0.42.0 Item #12: In Compact Mode, push the full detailed probe summary into the bottom-right toast balloon!
       if ((form.ui_mode || "compact") === "compact") {
         onToast(
@@ -664,17 +673,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.43.0)
+            (v0.44.0)
           </h3>
         </div>
 
         <div className="settings-modal-body">
-          {/* Section 1: Device Pairing & Cross-Network Connection (Moved from AirSyncView per Item #2) */}
+          {/* Section 1: Device Pairing & Cross-Network Connection (Collapsible — v0.44.0 Item #1) */}
           <div className="settings-section">
-            <h4>
-              <ShieldCheck size={15} /> {t.settings.connectSection}
-            </h4>
+            <button
+              type="button"
+              className="settings-section-toggle"
+              onClick={() => toggleSection("connect")}
+            >
+              <h4>
+                <ShieldCheck size={15} /> {t.settings.connectSection}
+              </h4>
+              <ChevronDown
+                size={15}
+                className={`settings-chevron ${
+                  collapsedSections.connect ? "collapsed" : ""
+                }`}
+              />
+            </button>
 
+            {!collapsedSections.connect && (
+              <div className="settings-section-body">
             {/* 1A: Cross-Network Encrypted Passphrase Room */}
             <div className="settings-connect-card" title={t.sync.roomDesc}>
               <div
@@ -703,7 +726,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </p>
               )}
 
-              <div className="settings-inline-row">
+              <div className="settings-inline-row passphrase-action-row">
                 <div className="passphrase-input-wrap" style={{ flex: 1 }}>
                   <KeyRound size={14} className="key-icon" />
                   <input
@@ -735,9 +758,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
                 {cloudStatus.connected || cloudStatus.connecting ? (
-                  <>
+                  <div className="btn-group-equal-2 passphrase-btns">
                     <button
-                      className="btn btn-sm btn-secondary"
+                      className="btn btn-sm btn-outline"
                       disabled={joiningRoom}
                       onClick={handleJoinCloudRoom}
                     >
@@ -749,10 +772,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     >
                       <Link2Off size={13} /> {t.sync.leaveBtn}
                     </button>
-                  </>
+                  </div>
                 ) : (
                   <button
-                    className="btn btn-sm btn-primary"
+                    className="btn btn-sm btn-primary passphrase-join-btn"
                     disabled={joiningRoom}
                     onClick={handleJoinCloudRoom}
                   >
@@ -775,37 +798,70 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
 
-              {/* v0.38.0 / v0.42.0 Items #1 & #12: Live Network, NAT Type, STUN & Global Relay Pool Probe */}
+              {/* v0.38.0 / v0.42.0 / v0.44.0 Item #1: Live Collapsible Network, NAT Type, STUN & Global Relay Pool Probe */}
               <div className="net-diag-card">
                 <div className="net-diag-head">
-                  <span className="net-diag-title">
-                    <Activity size={14} className="accent-icon" />
-                    {isZh
-                      ? "网络穿透与全球中转节点实测探针"
-                      : "NAT Traversal & Global Relay Probe"}
-                  </span>
                   <button
                     type="button"
-                    className="btn btn-sm btn-outline btn-pill"
-                    disabled={diagnosingNet}
-                    onClick={handleRunNetDiag}
+                    className="net-diag-title-btn"
+                    onClick={() => {
+                      if (netDiag) setNetDiagExpanded((v) => !v);
+                    }}
                   >
-                    {diagnosingNet ? (
-                      <Loader2 size={13} className="spin" />
-                    ) : (
-                      <Activity size={13} />
-                    )}{" "}
-                    {diagnosingNet
-                      ? isZh
-                        ? "并发测速中…"
-                        : "Probing…"
-                      : isZh
-                      ? "立即实测"
-                      : "Run Probe"}
+                    <Activity size={14} className="accent-icon" />
+                    <span>
+                      {isZh
+                        ? "网络穿透与全球中转节点实测探针"
+                        : "NAT Traversal & Global Relay Probe"}
+                    </span>
+                    {netDiag && (
+                      <ChevronDown
+                        size={14}
+                        className={`settings-chevron ${
+                          !netDiagExpanded ? "collapsed" : ""
+                        }`}
+                      />
+                    )}
                   </button>
+                  <div className="net-diag-head-actions">
+                    {netDiag && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline btn-pill"
+                        onClick={() => setNetDiagExpanded((v) => !v)}
+                      >
+                        {netDiagExpanded
+                          ? isZh
+                            ? "收起"
+                            : "Collapse"
+                          : isZh
+                          ? "展开"
+                          : "Expand"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline btn-pill"
+                      disabled={diagnosingNet}
+                      onClick={handleRunNetDiag}
+                    >
+                      {diagnosingNet ? (
+                        <Loader2 size={13} className="spin" />
+                      ) : (
+                        <Activity size={13} />
+                      )}{" "}
+                      {diagnosingNet
+                        ? isZh
+                          ? "并发测速中…"
+                          : "Probing…"
+                        : isZh
+                        ? "立即实测"
+                        : "Run Probe"}
+                    </button>
+                  </div>
                 </div>
 
-                {netDiag &&
+                {netDiag && netDiagExpanded &&
                   (() => {
                     const relayOkCnt = netDiag.relays.filter((r) => r.ok).length;
                     const compactSummary = netDiag.stun.udp_punch_ready
@@ -873,11 +929,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             {compactNatLabel}
                           </span>
                           {netDiag.stun.public_ip && (
-                            <code>
+                            <span className="net-diag-ip-text">
                               {isZh
                                 ? `IP:${netDiag.stun.public_ip}`
                                 : `IP: ${netDiag.stun.public_ip}`}
-                            </code>
+                            </span>
                           )}
                           {netDiag.stun.vpn_proxy_detected && (
                             <span className="net-diag-vpn-tag">
@@ -1347,7 +1403,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </span>
                   </div>
                 </div>
-                <div className="action-btn-group" style={{ flexShrink: 0 }}>
+                <div
+                  className={
+                    !platform.is_mobile
+                      ? "btn-group-equal-2 lan-action-grid"
+                      : "action-btn-group"
+                  }
+                  style={{ flexShrink: 0 }}
+                >
                   {!platform.is_mobile && (
                     <button
                       className="btn btn-sm btn-outline"
@@ -1377,27 +1440,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onKeyDown={(e) => e.key === "Enter" && handleAddManualPeer()}
                 />
                 <button
-                  className="btn btn-sm btn-secondary"
+                  className="btn btn-sm btn-outline lan-connect-btn"
                   onClick={handleAddManualPeer}
                 >
                   <Plus size={14} /> {t.sync.connectBtn}
                 </button>
               </div>
             </div>
+              </div>
+            )}
           </div>
 
-          {/* Section 2: Live Language & Theme + Window Behavior */}
+          {/* Section 2: Live Language & Theme + Window Behavior (Collapsible — v0.44.0 Item #1) */}
           <div className="settings-section">
-            <h4
+            <button
+              type="button"
+              className="settings-section-toggle"
               title={
                 isZh
                   ? "语言与主题实时预览\n配置界面语言、主题风格、界面模式、关闭行为及开机启动偏好"
                   : "Live Preview\nConfigure interface language, theme, interface mode, close behavior, and startup options"
               }
+              onClick={() => toggleSection("general")}
             >
-              <Palette size={15} /> {compactText(t.settings.generalSection)}
-            </h4>
+              <h4>
+                <Palette size={15} /> {compactText(t.settings.generalSection)}
+              </h4>
+              <ChevronDown
+                size={15}
+                className={`settings-chevron ${
+                  collapsedSections.general ? "collapsed" : ""
+                }`}
+              />
+            </button>
 
+            {!collapsedSections.general && (
+              <div className="settings-section-body">
             <div className="form-row-2col">
               <label
                 title={`${t.settings.langZhOption} / ${t.settings.langEnOption}`}
@@ -1617,13 +1695,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 })()}
               </>
             )}
+              </div>
+            )}
           </div>
 
-          {/* Section 3: Capture & Whiteboard Defaults */}
+          {/* Section 3: Capture & Whiteboard Defaults (Collapsible — v0.44.0 Item #1) */}
           <div className="settings-section">
-            <h4>
-              <Keyboard size={15} /> {t.settings.captureSection}
-            </h4>
+            <button
+              type="button"
+              className="settings-section-toggle"
+              onClick={() => toggleSection("capture")}
+            >
+              <h4>
+                <Keyboard size={15} /> {t.settings.captureSection}
+              </h4>
+              <ChevronDown
+                size={15}
+                className={`settings-chevron ${
+                  collapsedSections.capture ? "collapsed" : ""
+                }`}
+              />
+            </button>
+            {!collapsedSections.capture && (
+              <div className="settings-section-body">
             <div className="form-row-2col">
               {platform.supports_screen_capture &&
                 monitors.length > 0 &&
@@ -1822,12 +1916,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </span>
                     <span
                       className={`ios-toggle ${
-                        form.quick_ocr_popup ? "on" : ""
+                        form.quick_ocr_popup !== false ? "on" : ""
                       }`}
                       onClick={() =>
                         setForm({
                           ...form,
-                          quick_ocr_popup: !form.quick_ocr_popup,
+                          quick_ocr_popup: form.quick_ocr_popup === false,
                         })
                       }
                     >
@@ -1836,14 +1930,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 );
               })()}
+              </div>
+            )}
           </div>
 
-          {/* Section 4: AirSync Preferences & Save Directory (Desktop & Mobile "保存目录" picker!) */}
+          {/* Section 4: AirSync Preferences & Save Directory (Collapsible — v0.44.0 Item #1) */}
           <div className="settings-section">
-            <h4>
-              <Globe size={15} /> {t.settings.syncSection}
-            </h4>
+            <button
+              type="button"
+              className="settings-section-toggle"
+              onClick={() => toggleSection("sync")}
+            >
+              <h4>
+                <Globe size={15} /> {t.settings.syncSection}
+              </h4>
+              <ChevronDown
+                size={15}
+                className={`settings-chevron ${
+                  collapsedSections.sync ? "collapsed" : ""
+                }`}
+              />
+            </button>
 
+            {!collapsedSections.sync && (
+              <div className="settings-section-body">
             <div className="form-row-2col">
               <label>
                 <span>{t.settings.deviceNameLabel}</span>
@@ -1923,51 +2033,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </label>
 
-            {/* iOS One-Time Security-Scoped Bookmark for Silent iCloud Drive -> Downloads writes (Items #2 & #6) */}
+            {/* iOS One-Time Security-Scoped Bookmark for Silent iCloud Drive -> Downloads writes (v0.44.0 Item #13: compact title + clean non-wrapping row) */}
             {platform.os === "ios" && (
-              <div
-                style={{
-                  marginTop: 10,
-                  padding: "8px 10px",
-                  borderRadius: 9,
-                  background: "var(--bg-sunken)",
-                  border: "1px solid var(--border-subtle)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  flexWrap: "wrap",
-                }}
-              >
-                <div style={{ flex: 1, minWidth: 160 }}>
-                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+              <div className="ios-icloud-settings-card">
+                <div className="ios-icloud-settings-head">
+                  <span className="ios-icloud-settings-title">
                     {form.language === "zh"
-                      ? "iCloud 云盘「下载」目录授权"
-                      : "iCloud Drive Downloads Access"}
-                  </div>
-                  <div className="field-hint-mini" style={{ marginTop: 2 }}>
+                      ? "iCloud云盘下载目录授权"
+                      : "iCloud Downloads Access"}
+                  </span>
+                  <button
+                    className="btn btn-sm btn-primary btn-pill"
+                    style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+                    onClick={handleBindIosIcloudDownloads}
+                  >
+                    <FolderOpen size={13} />{" "}
                     {iosIcloudDownloadsPath
                       ? form.language === "zh"
-                        ? `已授权：${iosIcloudDownloadsPath}`
-                        : `Authorized: ${iosIcloudDownloadsPath}`
+                        ? "重新选择"
+                        : "Change"
                       : form.language === "zh"
-                      ? "点击右侧按钮选择一次「iCloud 云盘 → 下载」，后续收到「下载目录」文件将全自动静默存入"
-                      : "Pick iCloud Drive → Downloads once for automatic silent saving"}
-                  </div>
+                      ? "绑定目录"
+                      : "Bind"}
+                  </button>
                 </div>
-                <button
-                  className="btn btn-sm btn-primary btn-pill"
-                  onClick={handleBindIosIcloudDownloads}
-                >
-                  <FolderOpen size={13} />{" "}
+                <div className="field-hint-mini ios-icloud-settings-path">
                   {iosIcloudDownloadsPath
                     ? form.language === "zh"
-                      ? "重新选择"
-                      : "Change"
+                      ? `已授权：${iosIcloudDownloadsPath}`
+                      : `Authorized: ${iosIcloudDownloadsPath}`
                     : form.language === "zh"
-                    ? "绑定 iCloud 下载"
-                    : "Bind iCloud Downloads"}
-                </button>
+                    ? "选择一次「iCloud云盘 → 下载」，后续收到下载目录文件自动直存"
+                    : "Pick iCloud Drive → Downloads once for automatic silent saving"}
+                </div>
               </div>
             )}
 
@@ -2089,20 +2187,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 );
               })()}
             </div>
+              </div>
+            )}
           </div>
 
-          {/* Section 4.5: OCR Recognition Engine Settings (v0.33.0 Item #8: ZH removes (OCR) into hover tooltip) */}
+          {/* Section 4.5: OCR Recognition Engine Settings (Collapsible — v0.44.0 Item #1 & Item #4 equal buttons) */}
           <div className="settings-section">
-            <h4
+            <button
+              type="button"
+              className="settings-section-toggle"
               title={
                 isZh
                   ? "图转文字 (OCR) 识别引擎"
                   : "OCR Recognition Engine"
               }
+              onClick={() => toggleSection("ocr")}
             >
-              <ScanText size={15} />{" "}
-              {isZh ? "图转文字识别引擎" : "OCR Recognition Engine"}
-            </h4>
+              <h4>
+                <ScanText size={15} />{" "}
+                {isZh ? "图转文字识别引擎" : "OCR Recognition Engine"}
+              </h4>
+              <ChevronDown
+                size={15}
+                className={`settings-chevron ${
+                  collapsedSections.ocr ? "collapsed" : ""
+                }`}
+              />
+            </button>
+            {!collapsedSections.ocr && (
+              <div className="settings-section-body">
             <div className="engine-selector-bar" style={{ marginBottom: 8 }}>
               {ocrCaps?.native_offline_available && (
                 <button
@@ -2269,9 +2382,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </div>
             )}
+              </div>
+            )}
           </div>
 
-          {/* Section 5: Cache Management (Desktop & Mobile — v0.37.0 Item #13) */}
+          {/* Section 5: Cache Management (Collapsible — v0.44.0 Item #1 & Item #4 equal buttons) */}
           <div
             className="settings-section"
             title={
@@ -2280,10 +2395,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 : "Calculate and clear temporary transfer piece caches & staged share files (preserves transfer history, whiteboard autosave, and settings)"
             }
           >
-            <h4>
-              <HardDrive size={15} />{" "}
-              {isZh ? "缓存统计与清理" : "Cache Management"}
-            </h4>
+            <button
+              type="button"
+              className="settings-section-toggle"
+              onClick={() => toggleSection("cache")}
+            >
+              <h4>
+                <HardDrive size={15} />{" "}
+                {isZh ? "缓存统计与清理" : "Cache Management"}
+              </h4>
+              <ChevronDown
+                size={15}
+                className={`settings-chevron ${
+                  collapsedSections.cache ? "collapsed" : ""
+                }`}
+              />
+            </button>
+            {!collapsedSections.cache && (
+              <div className="settings-section-body">
             <div className="cache-stats-box">
               <div className="cache-stats-meta">
                 <strong>
@@ -2307,7 +2436,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </span>
                 )}
               </div>
-              <div className="action-btn-group">
+              <div className="btn-group-equal-2">
                 <button
                   type="button"
                   className="btn btn-sm btn-outline"
@@ -2319,7 +2448,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  className="btn btn-sm btn-secondary"
+                  className="btn btn-sm btn-outline"
                   disabled={clearingCache || (cacheStats?.file_count ?? 0) === 0}
                   onClick={handleClearCache}
                 >
@@ -2334,21 +2463,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               </div>
             </div>
+              </div>
+            )}
           </div>
 
-          {/* Section 6: Diagnostic Logs (View & Export Logs, v0.33.0 Item #2: hide desc in compact mode into hover tooltip) */}
+          {/* Section 6: Diagnostic Logs (Collapsible — v0.44.0 Item #1 & Item #4 equal buttons) */}
           <div className="settings-section" title={t.settings.logsDesc}>
-            <h4 title={t.settings.logsDesc}>
-              <ScrollText size={15} /> {t.settings.logsSection}
-            </h4>
+            <button
+              type="button"
+              className="settings-section-toggle"
+              title={t.settings.logsDesc}
+              onClick={() => toggleSection("logs")}
+            >
+              <h4>
+                <ScrollText size={15} /> {t.settings.logsSection}
+              </h4>
+              <ChevronDown
+                size={15}
+                className={`settings-chevron ${
+                  collapsedSections.logs ? "collapsed" : ""
+                }`}
+              />
+            </button>
+            {!collapsedSections.logs && (
+              <div className="settings-section-body">
             {!isCompact && (
               <p className="field-hint-mini" style={{ marginBottom: 8 }}>
                 {t.settings.logsDesc}
               </p>
             )}
-            <div className="action-btn-group">
+            <div className="btn-group-equal-2" style={{ maxWidth: 280 }}>
               <button
-                className="btn btn-sm btn-secondary"
+                className="btn btn-sm btn-outline"
                 onClick={handleOpenLogsModal}
               >
                 <FileText size={13} /> {t.settings.viewLogsBtn}
@@ -2360,6 +2506,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <Download size={13} /> {t.settings.exportLogsBtn}
               </button>
             </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -2471,25 +2619,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <ScrollText size={17} className="accent-icon" />{" "}
                 {t.settings.logsModalTitle} ({logs.length})
               </h3>
-              <div className="action-btn-group">
-                <button
-                  className="btn btn-sm btn-outline"
-                  onClick={handleOpenLogsModal}
-                >
-                  <RefreshCw size={13} /> {t.sync.refreshBtn}
-                </button>
-                <button
-                  className="btn btn-sm btn-secondary"
-                  onClick={handleExportLogs}
-                >
-                  <Download size={13} /> {t.settings.exportLogsBtn}
-                </button>
-                <button
-                  className="btn btn-sm btn-ghost"
-                  onClick={handleClearLogs}
-                >
-                  <Trash2 size={13} /> {t.settings.clearLogsBtn}
-                </button>
+              <div className="logs-header-actions">
+                <div className="btn-group-equal-3">
+                  <button
+                    className="btn btn-sm btn-outline"
+                    onClick={handleOpenLogsModal}
+                  >
+                    <RefreshCw size={13} /> {t.sync.refreshBtn}
+                  </button>
+                  <button
+                    className="btn btn-sm btn-outline"
+                    onClick={handleExportLogs}
+                  >
+                    <Download size={13} /> {t.settings.exportLogsBtn}
+                  </button>
+                  <button
+                    className="btn btn-sm btn-outline"
+                    onClick={handleClearLogs}
+                  >
+                    <Trash2 size={13} /> {t.settings.clearLogsBtn}
+                  </button>
+                </div>
                 <button
                   className="btn btn-sm btn-ghost"
                   onClick={() => setShowLogsModal(false)}

@@ -183,6 +183,10 @@ jobs:
               /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string 'CineeCatch 妙捕需要保存图像至系统相册。'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$PLIST" 2>/dev/null || true
               /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'CineeCatch 妙捕需要调用相机拍照并直接隔空快传或提取文字。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryUsageDescription" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string 'CineeCatch 妙捕需要访问照片图库以导入或保存接收到的照片与视频。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryAddUsageDescription" "$PLIST" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string 'CineeCatch 妙捕需要将「照片图库」标签接收的照片与视频保存至系统相册。'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "$PLIST" 2>/dev/null || true
               /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :LSSupportsOpeningDocumentsInPlace" "$PLIST" 2>/dev/null || true

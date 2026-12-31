@@ -215,59 +215,87 @@ pub(crate) fn drain_ios_share_extension_items(app_handle: &tauri::AppHandle) -> 
     }
 
     // Channel B: Zero-entitlement UIPasteboard custom-UTI handoff (works on 100% of Sideloadly sideloads!)
+    // CRITICAL iOS 16–27 Fix (v0.44.0 Item #7): Check `changeCount` (free integer) AND `containsPasteboardTypes:` (zero-banner metadata query)
+    // BEFORE ever calling `dataForPasteboardType:` so iOS NEVER pops repeated "粘贴自 CineeCatch" privacy banners!
+    static LAST_IOS_SHARE_PB_CHANGE_COUNT: std::sync::atomic::AtomicIsize =
+        std::sync::atomic::AtomicIsize::new(-1);
     unsafe {
         let pb: *mut AnyObject = msg_send![class!(UIPasteboard), generalPasteboard];
         if !pb.is_null() {
-            if let Ok(manifest_uti) = CString::new("com.strilen.cineecatch.share-manifest") {
-                let uti_ns: *mut AnyObject =
-                    msg_send![class!(NSString), stringWithUTF8String: manifest_uti.as_ptr()];
-                let data_ns: *mut AnyObject = msg_send![pb, dataForPasteboardType: uti_ns];
-                if !data_ns.is_null() {
-                    let len: usize = msg_send![data_ns, length];
-                    let bytes_ptr: *const u8 = msg_send![data_ns, bytes];
-                    if len > 0 && !bytes_ptr.is_null() {
-                        let slice = std::slice::from_raw_parts(bytes_ptr, len);
-                        if let Ok(entries) =
-                            serde_json::from_slice::<Vec<(String, String)>>(slice)
-                        {
-                            for (idx, (fname, item_uti)) in entries.iter().enumerate() {
-                                if let Ok(c_uti) = CString::new(item_uti.as_str()) {
-                                    let ns_u: *mut AnyObject = msg_send![
-                                        class!(NSString),
-                                        stringWithUTF8String: c_uti.as_ptr()
-                                    ];
-                                    let item_data: *mut AnyObject =
-                                        msg_send![pb, dataForPasteboardType: ns_u];
-                                    if !item_data.is_null() {
-                                        let ilen: usize = msg_send![item_data, length];
-                                        let iptr: *const u8 = msg_send![item_data, bytes];
-                                        if ilen > 0 && !iptr.is_null() {
-                                            let islice = std::slice::from_raw_parts(iptr, ilen);
-                                            let safe = p2p::sanitize_filename_pub(fname);
-                                            let mut dest = stage_dir.join(&safe);
-                                            if staged.iter().any(|x| x == &dest.to_string_lossy()) {
-                                                let p = std::path::Path::new(&safe);
-                                                let stem = p
-                                                    .file_stem()
-                                                    .and_then(|s| s.to_str())
-                                                    .unwrap_or("photo");
-                                                let ext = p
-                                                    .extension()
-                                                    .and_then(|s| s.to_str())
-                                                    .unwrap_or("jpg");
-                                                dest = stage_dir
-                                                    .join(format!("{}_{}.{}", stem, idx + 1, ext));
-                                            }
-                                            if std::fs::write(&dest, islice).is_ok() {
-                                                staged.push(dest.to_string_lossy().to_string());
+            let cur_cc: isize = msg_send![pb, changeCount];
+            let prev_cc = LAST_IOS_SHARE_PB_CHANGE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+            if cur_cc != prev_cc {
+                LAST_IOS_SHARE_PB_CHANGE_COUNT.store(cur_cc, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(manifest_uti) = CString::new("com.strilen.cineecatch.share-manifest") {
+                    let uti_ns: *mut AnyObject =
+                        msg_send![class!(NSString), stringWithUTF8String: manifest_uti.as_ptr()];
+                    let types_arr: *mut AnyObject =
+                        msg_send![class!(NSArray), arrayWithObject: uti_ns];
+                    let has_manifest: bool = msg_send![pb, containsPasteboardTypes: types_arr];
+                    if has_manifest {
+                        let data_ns: *mut AnyObject = msg_send![pb, dataForPasteboardType: uti_ns];
+                        if !data_ns.is_null() {
+                            let len: usize = msg_send![data_ns, length];
+                            let bytes_ptr: *const u8 = msg_send![data_ns, bytes];
+                            if len > 0 && !bytes_ptr.is_null() {
+                                let slice = std::slice::from_raw_parts(bytes_ptr, len);
+                                if let Ok(entries) =
+                                    serde_json::from_slice::<Vec<(String, String)>>(slice)
+                                {
+                                    for (idx, (fname, item_uti)) in entries.iter().enumerate() {
+                                        if let Ok(c_uti) = CString::new(item_uti.as_str()) {
+                                            let ns_u: *mut AnyObject = msg_send![
+                                                class!(NSString),
+                                                stringWithUTF8String: c_uti.as_ptr()
+                                            ];
+                                            let item_data: *mut AnyObject =
+                                                msg_send![pb, dataForPasteboardType: ns_u];
+                                            if !item_data.is_null() {
+                                                let ilen: usize = msg_send![item_data, length];
+                                                let iptr: *const u8 = msg_send![item_data, bytes];
+                                                if ilen > 0 && !iptr.is_null() {
+                                                    let islice =
+                                                        std::slice::from_raw_parts(iptr, ilen);
+                                                    let safe = p2p::sanitize_filename_pub(fname);
+                                                    let mut dest = stage_dir.join(&safe);
+                                                    if staged
+                                                        .iter()
+                                                        .any(|x| x == &dest.to_string_lossy())
+                                                    {
+                                                        let p = std::path::Path::new(&safe);
+                                                        let stem = p
+                                                            .file_stem()
+                                                            .and_then(|s| s.to_str())
+                                                            .unwrap_or("photo");
+                                                        let ext = p
+                                                            .extension()
+                                                            .and_then(|s| s.to_str())
+                                                            .unwrap_or("jpg");
+                                                        dest = stage_dir.join(format!(
+                                                            "{}_{}.{}",
+                                                            stem,
+                                                            idx + 1,
+                                                            ext
+                                                        ));
+                                                    }
+                                                    if std::fs::write(&dest, islice).is_ok() {
+                                                        staged.push(
+                                                            dest.to_string_lossy().to_string(),
+                                                        );
+                                                    }
+                                                }
                                             }
                                         }
                                     }
+                                    // Clear custom share items & update changeCount immediately so it is NEVER re-read!
+                                    let empty_arr: *mut AnyObject =
+                                        msg_send![class!(NSArray), array];
+                                    let _: () = msg_send![pb, setItems: empty_arr];
+                                    let new_cc: isize = msg_send![pb, changeCount];
+                                    LAST_IOS_SHARE_PB_CHANGE_COUNT
+                                        .store(new_cc, std::sync::atomic::Ordering::Relaxed);
                                 }
                             }
-                            // Clear custom share items after draining so they are never re-imported!
-                            let empty_arr: *mut AnyObject = msg_send![class!(NSArray), array];
-                            let _: () = msg_send![pb, setItems: empty_arr];
                         }
                     }
                 }

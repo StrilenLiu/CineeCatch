@@ -49,7 +49,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.43.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.44.0（当前版本 · 2027-01）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底根治老旧 Android 机型（如华为 FLA-AL20）纯蓝屏无界面 &amp; iOS 分享扩展跳转与反复「粘贴自 CineeCatch」横幅</strong>：① 将生产包重构为<strong>零 <code>type="module"</code>、零 <code>crossorigin</code>、零动态 <code>import()</code> 的纯 ES2015 Classic IIFE 单文件包</strong>（兼容 Android 7/8/9 WebView 58+），补齐 <code>Promise.allSettled</code> / <code>Array.flat</code> / <code>AbortController</code> 兼容补丁及 6 秒白屏自检面板，彻底消灭老旧安卓机型蓝屏无界面问题；② 查明 iOS 16–27 反复弹出「粘贴自 CineeCatch」系每次轮询直接调用 <code>dataForPasteboardType:</code> 所致，现改为先比对零横幅 <code>changeCount</code> 与 <code>containsPasteboardTypes:</code> 且消费后立即同步刷新计数，彻底消除重复弹窗；③ 将 iOS 分享扩展 <code>ShareViewController</code> 升级为 ARM64e PAC 安全的原生 Swift <code>application.open(url, options: [:])</code> 并配快捷「打开 CineeCatch 妙捕 / 完成」操作按钮。
+                  </li>
+                  <li>
+                    <strong>新增「照片图库」跨平台目标目录标签 &amp; 严守离线设备勾选隔离与本地托管提示</strong>：① 「对方接收保存目录」内置标签新增<strong>「照片图库」</strong>（桌面端自动存入用户图片目录，Android 存入相册目录 <code>Pictures/CineeCatch</code>，iOS 存入可见目录并同步调用原生 UIKit 写入手机系统相册）；② 严格限制仅当发送方主动勾选设备且未开启「隐藏离线设备」时才允许离线/待确认排队，<strong>绝不会误发给已隐藏的离线设备</strong>；勾选的离线设备保留灰暗视觉同时清晰显示勾选对号，并在排队卡片与气球通知中明确提示保持本机运行（关闭程序将取消本地等待队列）。
+                  </li>
+                  <li>
+                    <strong>彻底修复彩色流动边框粗细不均 &amp; 全面延展至设备外框、目标目录外框、目录胶囊与截图工具条</strong>：① 彻底弃用易在 125%/150% DPI 下产生亚像素偏移的 <code>::before / ::after</code> 遮罩方案，重构为<strong>浏览器原生 <code>border: 1.5px solid transparent</code> + <code>background-clip: padding-box, border-box</code> 流动边框引擎</strong>，数学级保证四边像素厚度 100% 均匀；② 当存在已激活设备时「已连接目标设备」最外框同步点亮流动彩边；当待推送缓存区存在文件时「对方接收保存目录」外框及已选目录胶囊同步点亮流动彩边；截图框悬浮工具条新增同款流动彩边更醒目。
+                  </li>
+                  <li>
+                    <strong>设置窗全板块可折叠、按钮等宽等高规范统一、移动端排版与默认参数优化</strong>：① 设置窗全部板块及「网络穿透与全球中转节点实测探针」结果区全面支持一键折叠/展开，探针 <code>IP:xxx</code> 统一为正文一致字体；② 全面执行按钮规范：方形同组按钮（切换口令/断开、同Wi-Fi扫码页/刷新、刷新/导出日志/清空日志、OCR 三引擎、缓存管理、日志入口）严格等宽等高，清空日志改为实体边框按钮；胶囊按钮（日志筛选/排序、目录标签、进度控制）等高同风格且选中绝不变大；③ 手机端加密口令输入框独立占满一整行；iOS 设置区精简为无空格无引号的「iCloud云盘下载目录授权」并修正「重新选择」按钮不换行不遮挡；iOS 截图快捕区「一键运行截屏」改为普通中性按钮风格；默认开启「截图快捷图转文弹出文字小窗」与「隐藏离线设备」，日志默认过滤「全部」且「倒序」排列。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.43.0</h4>
                 <ul>
                   <li>
                     <strong>传输前目录权限预检、局域网口令严格隔离（修复陌生设备误发现隐私漏洞）&amp; 离线设备排队自动发送</strong>：① 发起局域网或跨网文件传输前，先行探测接收方目标目录写入权限与 FAT32 分区限制，无权限时 0 字节秒拒并提示，杜绝传输数分钟后才报错浪费时间；② 局域网 UDP 发现广播包与握手端点全面加入 <strong>SHA-256 口令摘要（<code>auth_hash</code>）</strong>强制校验，不同口令设备不再互见（首次安装的默认随机口令彻底杜绝搜索到同 Wi-Fi 下其他口令机器），切换口令瞬间清空旧局域网缓存；③ 支持直接拖拽或勾选<strong>离线设备</strong>发送文件并排入等待队列，设备一旦上线立即自动唤醒开始传输，且绝不阻塞发往其他在线设备的队列任务。
@@ -844,7 +862,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.43.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.44.0 (Latest · Jan 2027)</h4>
+                <ul>
+                  <li>
+                    <strong>Fixed Legacy Android Blank Blue Screen (Huawei FLA-AL20) &amp; iOS Share Extension Launch / Repeated Paste Banner</strong>: Switched production web bundling to a classic ES2015 single-file IIFE (no <code>type="module"</code>, no <code>crossorigin</code>, no dynamic <code>import()</code>) with expanded WebView 58+ shims and a 6s DOM-mount watchdog so older Android 7–9 WebViews boot reliably. Eliminated repeated iOS "Pasted from CineeCatch" banners by guarding Share Extension pasteboard reads with zero-banner <code>changeCount</code> and <code>containsPasteboardTypes:</code> checks, and upgraded <code>ShareViewController</code> to ARM64e PAC-safe native Swift <code>application.open(_:options:completionHandler:)</code> with quick open/done controls.
+                  </li>
+                  <li>
+                    <strong>Added "Photos" Target Folder Preset &amp; Strict Offline-Peer Isolation / Keep-Open Reminder</strong>: Added a cross-platform <strong>Photos</strong> tag in Peer Receive Folder (Desktop Pictures folder, Android <code>Pictures/CineeCatch</code>, and iOS native Photo Library via UIKit). Enforced strict isolation so hidden offline devices can never be targeted or queued, allowed checked offline devices to show a checkmark while staying dimmed grayscale, supported queueing for checked peers awaiting reciprocal consent, and added explicit local-wait keep-app-open notices on offline queue items.
+                  </li>
+                  <li>
+                    <strong>100% Pixel-Uniform Native Flowing Borders Extended to Devices Box, Folder Box, Folder Pill &amp; Capture Toolbar</strong>: Replaced the subpixel-prone <code>::before/::after</code> mask with native CSS <code>border: 1.5px solid transparent</code> + <code>background-clip: padding-box, border-box</code> so all 4 edges have identical physical pixel thickness at every DPI; extended flowing colored frames to the Connected Devices outer container (when ≥1 peer is active), Peer Receive Folder outer box + active folder pill (when files are staged), and the screenshot capture floating toolbar.
+                  </li>
+                  <li>
+                    <strong>Collapsible Settings Sections, Strict Button Uniformity, Mobile Layout &amp; Defaults</strong>: Made every Settings section and the Network Probe output collapsible, matched probe IP font to body text, unified equal-width/equal-height square button groups (including turning Clear Logs into a proper bordered button) and fixed-height non-growing capsule pills, gave mobile passphrase inputs a dedicated full-width row, tightened iOS iCloud authorization text/layout, neutralized iOS "Run Shortcut" button styling, and defaulted Quick OCR Popup ON, Hide Offline Devices ON, and Logs to All + Newest-first.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.43.0</h4>
                 <ul>
                   <li>
                     <strong>Pre-Transfer Destination Permission Check, Strict LAN Passphrase Isolation &amp; Offline-Device Auto-Queue</strong>: Transfers now preflight the Receiver's destination directory write permission and FAT32 limit BEFORE sending a single byte, aborting immediately instead of failing after long uploads. Added SHA-256 <code>auth_hash</code> verification to LAN UDP discovery packets and manual peer connections (and purged stale LAN peers on passphrase change) so devices with different passphrases on the same Wi-Fi never discover each other. Files dropped onto or sent to offline devices now queue cleanly and auto-start the instant the peer comes online without blocking online tasks.

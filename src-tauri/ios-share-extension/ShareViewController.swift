@@ -7,7 +7,9 @@ final class ShareViewController: UIViewController {
     private var didFinish = false
     private let statusLabel = UILabel()
     private let spinner = UIActivityIndicatorView(style: .medium)
+    private let btnRow = UIStackView()
     private let openBtn = UIButton(type: .system)
+    private let closeBtn = UIButton(type: .system)
     private var pendingHostURL: URL?
 
     override func viewDidLoad() {
@@ -18,7 +20,7 @@ final class ShareViewController: UIViewController {
         card.backgroundColor = UIColor(red: 0.09, green: 0.12, blue: 0.20, alpha: 0.96)
         card.layer.cornerRadius = 16
         card.layer.borderWidth = 1
-        card.layer.borderColor = UIColor(red: 0.31, green: 0.55, blue: 1.0, alpha: 0.45).cgColor
+        card.layer.borderColor = UIColor(red: 0.31, green: 0.55, blue: 1.0, alpha: 0.48).cgColor
         card.translatesAutoresizingMaskIntoConstraints = false
 
         spinner.color = .white
@@ -32,17 +34,32 @@ final class ShareViewController: UIViewController {
         statusLabel.numberOfLines = 2
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        closeBtn.setTitle("完成", for: .normal)
+        closeBtn.setTitleColor(UIColor(white: 0.85, alpha: 1.0), for: .normal)
+        closeBtn.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .medium)
+        closeBtn.backgroundColor = UIColor.white.withAlphaComponent(0.1)
+        closeBtn.layer.cornerRadius = 18
+        closeBtn.layer.borderWidth = 1
+        closeBtn.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
+        closeBtn.contentEdgeInsets = UIEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
+        closeBtn.addTarget(self, action: #selector(handleCloseTap), for: .touchUpInside)
+
         openBtn.setTitle("打开 CineeCatch 妙捕", for: .normal)
         openBtn.setTitleColor(.white, for: .normal)
         openBtn.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
         openBtn.backgroundColor = UIColor(red: 0.26, green: 0.50, blue: 0.98, alpha: 1.0)
         openBtn.layer.cornerRadius = 18
         openBtn.contentEdgeInsets = UIEdgeInsets(top: 8, left: 18, bottom: 8, right: 18)
-        openBtn.isHidden = true
-        openBtn.translatesAutoresizingMaskIntoConstraints = false
         openBtn.addTarget(self, action: #selector(handleManualOpenTap), for: .touchUpInside)
 
-        let stack = UIStackView(arrangedSubviews: [spinner, statusLabel, openBtn])
+        btnRow.axis = .horizontal
+        btnRow.alignment = .center
+        btnRow.spacing = 10
+        btnRow.isHidden = true
+        btnRow.addArrangedSubview(closeBtn)
+        btnRow.addArrangedSubview(openBtn)
+
+        let stack = UIStackView(arrangedSubviews: [spinner, statusLabel, btnRow])
         stack.axis = .vertical
         stack.alignment = .center
         stack.spacing = 12
@@ -54,8 +71,8 @@ final class ShareViewController: UIViewController {
         NSLayoutConstraint.activate([
             card.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             card.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            card.widthAnchor.constraint(greaterThanOrEqualToConstant: 248),
-            card.widthAnchor.constraint(lessThanOrEqualToConstant: 320),
+            card.widthAnchor.constraint(greaterThanOrEqualToConstant: 260),
+            card.widthAnchor.constraint(lessThanOrEqualToConstant: 330),
             stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 18),
             stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -18),
             stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 18),
@@ -70,13 +87,17 @@ final class ShareViewController: UIViewController {
         processSharedItems()
     }
 
+    @objc private func handleCloseTap() {
+        finishExtension()
+    }
+
     @objc private func handleManualOpenTap() {
         guard let url = pendingHostURL else {
             finishExtension()
             return
         }
         launchHostApp(url) { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                 self?.finishExtension()
             }
         }
@@ -113,7 +134,7 @@ final class ShareViewController: UIViewController {
                 ? "IMG_\(Int(Date().timeIntervalSince1970))_\(index + 1).\(ext)"
                 : origName
 
-            // Channel A: Copy directly into App Group container when provisioned (zero RAM for large videos)
+            // Channel A: App Group container (zero RAM for large videos when provisioned)
             if let dir = appGroupDir {
                 var target = dir.appendingPathComponent(safeName)
                 if FileManager.default.fileExists(atPath: target.path) {
@@ -128,7 +149,7 @@ final class ShareViewController: UIViewController {
                 }
             }
 
-            // Channel B: Zero-entitlement UIPasteboard handoff (works on 100% of Sideloadly / AltStore sideloaded IPAs!)
+            // Channel B: Zero-entitlement UIPasteboard handoff (works on 100% of Sideloadly / AltStore sideloads!)
             if let data = try? Data(contentsOf: fileURL), !data.isEmpty {
                 lock.lock()
                 collected.append((safeName, data))
@@ -165,7 +186,6 @@ final class ShareViewController: UIViewController {
                     group.leave()
                     return
                 }
-                // Fallback for Photos items that expose UIImage or URL via loadItem instead of loadFileRepresentation
                 provider.loadItem(forTypeIdentifier: typeId, options: nil) { item, _ in
                     defer { group.leave() }
                     if let itemURL = item as? URL {
@@ -226,28 +246,21 @@ final class ShareViewController: UIViewController {
             let totalCount = savedToGroupCount + collected.count
             if totalCount > 0, let hostUrl = URL(string: "cineecatch://share-import?count=\(totalCount)") {
                 self.pendingHostURL = hostUrl
-                self.statusLabel.text = "已准备 \(totalCount) 个文件，正在跳转至 CineeCatch 妙捕…"
+                self.statusLabel.text = "已导入 \(totalCount) 个文件，正在跳转至 CineeCatch 妙捕…"
                 self.launchHostApp(hostUrl) { [weak self] opened in
                     guard let self = self else { return }
                     if opened {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                             self.finishExtension()
                         }
                     } else {
-                        // On newer iOS versions if automatic launch was throttled, show an instant one-tap button!
-                        self.spinner.stopAnimating()
-                        self.spinner.isHidden = true
-                        self.statusLabel.text = "已准备 \(totalCount) 个文件，请轻点打开"
-                        self.openBtn.isHidden = false
+                        self.showManualOpenFallback(count: totalCount)
                     }
                 }
-                // Safety fallback: if SpringBoard neither called completion nor switched within 1.8s, show tap button
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+                // Fast fallback: if iOS 18–27 SpringBoard holds background openURL, reveal interactive button quickly (0.9s)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
                     guard let self = self, !self.didFinish else { return }
-                    self.spinner.stopAnimating()
-                    self.spinner.isHidden = true
-                    self.statusLabel.text = "已准备 \(totalCount) 个文件，请轻点打开"
-                    self.openBtn.isHidden = false
+                    self.showManualOpenFallback(count: totalCount)
                 }
             } else {
                 self.finishExtension()
@@ -255,62 +268,33 @@ final class ShareViewController: UIViewController {
         }
     }
 
-    /// Launches the containing CineeCatch app cleanly on iOS 16–27 (v0.43.0 Item #10):
-    /// 1. Uses proper ARM64 `@convention(block) (Bool) -> Void` signature for `UIApplication.openURL:options:completionHandler:`
-    ///    located via BOTH the responder chain AND `UIApplication.sharedApplication` runtime lookup.
-    /// 2. Falls back to `extensionContext?.open(url)` if needed.
-    /// 3. Never tears down the extension prematurely before SpringBoard processes the URL switch!
-    private func launchHostApp(_ url: URL, completion: @escaping (Bool) -> Void) {
-        let openOptSel = NSSelectorFromString("openURL:options:completionHandler:")
-        let openLegacySel = NSSelectorFromString("openURL:")
+    private func showManualOpenFallback(count: Int) {
+        spinner.stopAnimating()
+        spinner.isHidden = true
+        statusLabel.text = "已导入 \(count) 个文件，请轻点下方按钮跳转"
+        btnRow.isHidden = false
+    }
 
-        var appCandidate: AnyObject? = nil
+    /// iOS 18–27 ARM64e PAC-safe containing app launcher (v0.44.0 Item #7):
+    /// Uses native Swift `application.open(url, options: [:])` on the responder-chain `UIApplication`
+    /// instance (NO `unsafeBitCast` IMP casts that fail ARM64e pointer authentication!).
+    private func launchHostApp(_ url: URL, completion: @escaping (Bool) -> Void) {
         var responder: UIResponder? = self
         while let r = responder {
-            if r.responds(to: openOptSel) || r.responds(to: openLegacySel) {
-                appCandidate = r
-                break
+            if let application = r as? UIApplication {
+                application.open(url, options: [:]) { success in
+                    DispatchQueue.main.async {
+                        if success {
+                            completion(true)
+                        } else {
+                            self.tryExtensionContextOpen(url, completion: completion)
+                        }
+                    }
+                }
+                return
             }
             responder = r.next
         }
-        if appCandidate == nil,
-           let uiAppClass = NSClassFromString("UIApplication") as? NSObject.Type
-        {
-            let sharedSel = NSSelectorFromString("sharedApplication")
-            if uiAppClass.responds(to: sharedSel),
-               let unmanaged = uiAppClass.perform(sharedSel)
-            {
-                appCandidate = unmanaged.takeUnretainedValue()
-            }
-        }
-
-        if let appObj = appCandidate, appObj.responds(to: openOptSel) {
-            typealias OpenCompletion = @convention(block) (Bool) -> Void
-            typealias OpenFn = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, OpenCompletion?) -> Void
-            let imp = (appObj as! NSObject).method(for: openOptSel)
-            let fn = unsafeBitCast(imp, to: OpenFn.self)
-            var called = false
-            let block: OpenCompletion = { success in
-                DispatchQueue.main.async {
-                    guard !called else { return }
-                    called = true
-                    if success {
-                        completion(true)
-                    } else {
-                        self.tryExtensionContextOpen(url, completion: completion)
-                    }
-                }
-            }
-            fn(appObj, openOptSel, url as NSURL, NSDictionary(), block)
-            return
-        }
-
-        if let appObj = appCandidate, appObj.responds(to: openLegacySel) {
-            _ = (appObj as! NSObject).perform(openLegacySel, with: url)
-            completion(true)
-            return
-        }
-
         tryExtensionContextOpen(url, completion: completion)
     }
 
