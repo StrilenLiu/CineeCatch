@@ -183,14 +183,16 @@ export const CaptureOverlayWindow: React.FC = () => {
   const [textInputPos, setTextInputPos] = useState<Point | null>(null);
   const [textInputVal, setTextInputVal] = useState("");
   const [quickOcrBusy, setQuickOcrBusy] = useState(false);
-  const [uiMode, setUiMode] = useState<"standard" | "compact">("compact");
+  const [quickOcrPopupEnabled, setQuickOcrPopupEnabled] = useState(false);
   const [uiLang, setUiLang] = useState<"zh" | "en">("zh");
   const [quickOcrOpen, setQuickOcrOpen] = useState(false);
   const [quickOcrText, setQuickOcrText] = useState("");
   const [quickOcrStatus, setQuickOcrStatus] = useState<string>("");
   const [quickOcrCopied, setQuickOcrCopied] = useState(false);
+  // Dual-mode snap cycle: 0 = smart auto (element inside window, whole window on edge/body), 1 = whole window, 2 = full screen (Tab to switch!)
+  const [snapCycleMode, setSnapCycleMode] = useState<0 | 1 | 2>(0);
 
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const pixelSamplerRef = useRef<CanvasRenderingContext2D | null>(null);
@@ -199,7 +201,7 @@ export const CaptureOverlayWindow: React.FC = () => {
   useEffect(() => {
     getAppSettings()
       .then((cfg) => {
-        setUiMode(cfg.ui_mode === "standard" ? "standard" : "compact");
+        setQuickOcrPopupEnabled(Boolean(cfg.quick_ocr_popup));
         setUiLang(cfg.language === "en" ? "en" : "zh");
       })
       .catch(() => {});
@@ -333,7 +335,7 @@ export const CaptureOverlayWindow: React.FC = () => {
             overlayReadyShow()
               .then(() => {
                 window.focus();
-                canvasRef.current?.focus();
+                (svgRef.current as unknown as HTMLElement | null)?.focus?.();
                 applyInitialCursorSnap();
               })
               .catch(() => {});
@@ -356,6 +358,13 @@ export const CaptureOverlayWindow: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Alt") {
         e.preventDefault();
+        return;
+      }
+      if (e.key === "Tab" && !crop) {
+        e.preventDefault();
+        const nextMode = ((snapCycleMode + 1) % 3) as 0 | 1 | 2;
+        setSnapCycleMode(nextMode);
+        setHoverSnap(findBestSnapAt(cursorPos.x, cursorPos.y, nextMode));
         return;
       }
       if (e.key === "Escape") {
@@ -418,12 +427,16 @@ export const CaptureOverlayWindow: React.FC = () => {
     };
   });
 
-  // Smart-snap hit test against OS window & element rectangles (v0.41.0 Item #6):
-  // Respects strict front-to-back Z-order and ALWAYS prioritizes snapping to the WHOLE topmost window!
-  // (Never hijacked by background windows behind it or full-client child wrappers!)
+  // Smart-snap hit test supporting BOTH Whole-Window auto-snap AND Sub-Region (element) auto-snap! (v0.42.0 Item #7)
+  // - Mode 0 (default): respects strict front-to-back Z-order of the topmost visible window;
+  //   hovering near the outer edge (20px) snaps the WHOLE WINDOW, while hovering directly inside a distinct inner
+  //   sub-region (titlebar / toolbar / child control < 68% of window area) snaps that sub-region!
+  // - Mode 1 (Tab once): forces Whole Window snap
+  // - Mode 2 (Tab twice): forces Full Screen snap
   const findBestSnapAt = (
     mx: number,
-    my: number
+    my: number,
+    modeOverride?: 0 | 1 | 2
   ): (CropBox & { label: string; kind: string }) | null => {
     if (!snapshot?.snap_rects || !imgEl) return null;
     const vw = window.innerWidth;
@@ -431,19 +444,26 @@ export const CaptureOverlayWindow: React.FC = () => {
     if (vw <= 0 || vh <= 0) return null;
     const scaleX = imgEl.naturalWidth / vw;
     const scaleY = imgEl.naturalHeight / vh;
+    const mode = modeOverride ?? snapCycleMode;
 
     let topWindowOrTaskbar: (CropBox & { label: string; kind: string }) | null =
       null;
+    let topWindowIdx = -1;
+    let bestInnerElement:
+      | (CropBox & { label: string; kind: string; area: number })
+      | null = null;
     let screenFallback: (CropBox & { label: string; kind: string }) | null =
       null;
 
-    for (const r of snapshot.snap_rects as SnapRect[]) {
+    const rects = snapshot.snap_rects as SnapRect[];
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i];
       const rx = r.x / scaleX;
       const ry = r.y / scaleY;
       const rw = r.width / scaleX;
       const rh = r.height / scaleY;
       if (mx >= rx && mx <= rx + rw && my >= ry && my <= ry + rh) {
-        if (r.kind === "window" || r.kind === "taskbar") {
+        if ((r.kind === "window" || r.kind === "taskbar") && !topWindowOrTaskbar) {
           topWindowOrTaskbar = {
             x: rx,
             y: ry,
@@ -452,10 +472,8 @@ export const CaptureOverlayWindow: React.FC = () => {
             label: r.label,
             kind: r.kind,
           };
-          // Strict Z-order: the very first visible window / taskbar under the cursor wins!
-          break;
-        }
-        if (r.kind === "screen" && !screenFallback) {
+          topWindowIdx = i;
+        } else if (r.kind === "screen" && !screenFallback) {
           screenFallback = {
             x: rx,
             y: ry,
@@ -468,124 +486,249 @@ export const CaptureOverlayWindow: React.FC = () => {
       }
     }
 
-    return topWindowOrTaskbar ?? screenFallback;
-  };
-
-  // Compute safe DPR capped to 12M pixels so macOS 5K/multi-display Retina WKWebView Metal IOSurface
-  // NEVER overflows & turns blue during annotation box drawing! (Item #10)
-  const computeSafeOverlayDpr = (vw: number, vh: number): number => {
-    const raw = Math.min(window.devicePixelRatio || 1, 2);
-    const maxPixels = 12_000_000;
-    const area = Math.max(1, vw * vh);
-    const limitDpr = Math.sqrt(maxPixels / area);
-    return Math.max(1, Math.min(raw, limitDpr));
-  };
-
-  // Resize backing canvas ONLY when viewport size / DPR changes — NEVER reallocate GPU buffer on every pointermove! (Item #10)
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const dpr = computeSafeOverlayDpr(vw, vh);
-    const targetW = Math.round(vw * dpr);
-    const targetH = Math.round(vh * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
+    if (mode === 2) {
+      return screenFallback ?? topWindowOrTaskbar;
     }
-  }, [viewportTick, imgEl]);
 
-  // Render ONLY translucent dim mask + crop handles + annotations on the lightweight transparent overlay canvas
-  // (The frozen desktop image sits in a GPU-cached <img> layer underneath -> zero flicker, zero blue-screen freeze!)
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !imgEl) return;
-
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const dpr = computeSafeOverlayDpr(vw, vh);
-    const targetW = Math.round(vw * dpr);
-    const targetH = Math.round(vh * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
-    }
-    void viewportTick;
-
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, vw, vh);
-
-    const activeBox = crop && crop.w >= 2 && crop.h >= 2 ? crop : hoverSnap;
-
-    // 2. Dim mask outside active box
-    ctx.fillStyle = "rgba(8, 12, 22, 0.46)";
-    if (!activeBox) {
-      ctx.fillRect(0, 0, vw, vh);
-    } else {
-      ctx.fillRect(0, 0, vw, activeBox.y);
-      ctx.fillRect(
-        0,
-        activeBox.y + activeBox.h,
-        vw,
-        vh - (activeBox.y + activeBox.h)
-      );
-      ctx.fillRect(0, activeBox.y, activeBox.x, activeBox.h);
-      ctx.fillRect(
-        activeBox.x + activeBox.w,
-        activeBox.y,
-        vw - (activeBox.x + activeBox.w),
-        activeBox.h
-      );
-
-      if (crop && crop.w >= 2 && crop.h >= 2) {
-        // Clip annotations inside crop region
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(crop.x, crop.y, crop.w, crop.h);
-        ctx.clip();
-
-        for (const s of shapes) {
-          drawSingleShape(ctx, s, false);
+    // Collect distinct sub-region (element) strictly belonging to / inside the topmost window (never background windows!)
+    if (mode === 0 && topWindowOrTaskbar && topWindowOrTaskbar.kind === "window") {
+      const tw = topWindowOrTaskbar;
+      const nearOuterEdge =
+        mx - tw.x <= 14 ||
+        tw.x + tw.w - mx <= 14 ||
+        tw.y + tw.h - my <= 14;
+      if (!nearOuterEdge) {
+        const winArea = Math.max(1, tw.w * tw.h);
+        // Inspect element rects immediately following topWindowIdx (until the next top-level window) OR floating panels before it
+        for (let i = 0; i < rects.length; i++) {
+          const r = rects[i];
+          if (i > topWindowIdx && r.kind === "window") break;
+          if (r.kind !== "element") continue;
+          const rx = r.x / scaleX;
+          const ry = r.y / scaleY;
+          const rw = r.width / scaleX;
+          const rh = r.height / scaleY;
+          if (mx < rx || mx > rx + rw || my < ry || my > ry + rh) continue;
+          const area = rw * rh;
+          // Element must be inside (or mostly inside) the topmost window & smaller than 68% so it never hijacks the whole window!
+          const insideWin =
+            rx >= tw.x - 4 &&
+            ry >= tw.y - 4 &&
+            rx + rw <= tw.x + tw.w + 4 &&
+            ry + rh <= tw.y + tw.h + 4;
+          if (insideWin && area >= 220 && area <= winArea * 0.68) {
+            if (!bestInnerElement || area < bestInnerElement.area) {
+              bestInnerElement = {
+                x: rx,
+                y: ry,
+                w: rw,
+                h: rh,
+                label: r.label,
+                kind: r.kind,
+                area,
+              };
+            }
+          }
         }
-        if (draftShape) {
-          drawSingleShape(ctx, draftShape, false);
-        }
-        ctx.restore();
-
-        // Selection border + 8 resize handles (4 corners + 4 edge midpoints)
-        ctx.strokeStyle = "#4f8cff";
-        ctx.lineWidth = 2;
-        ctx.strokeRect(crop.x, crop.y, crop.w, crop.h);
-
-        const hs = 8;
-        ctx.fillStyle = "#ffffff";
-        ctx.strokeStyle = "#4f8cff";
-        ctx.lineWidth = 1.6;
-        const handles = [
-          [crop.x, crop.y],
-          [crop.x + crop.w / 2, crop.y],
-          [crop.x + crop.w, crop.y],
-          [crop.x + crop.w, crop.y + crop.h / 2],
-          [crop.x + crop.w, crop.y + crop.h],
-          [crop.x + crop.w / 2, crop.y + crop.h],
-          [crop.x, crop.y + crop.h],
-          [crop.x, crop.y + crop.h / 2],
-        ];
-        for (const [hx, hy] of handles) {
-          ctx.fillRect(hx - hs / 2, hy - hs / 2, hs, hs);
-          ctx.strokeRect(hx - hs / 2, hy - hs / 2, hs, hs);
-        }
-      } else if (hoverSnap) {
-        // Auto-snapped window/element highlight frame
-        ctx.strokeStyle = "#22d3ee";
-        ctx.lineWidth = 2.5;
-        ctx.strokeRect(hoverSnap.x, hoverSnap.y, hoverSnap.w, hoverSnap.h);
       }
     }
-  }, [imgEl, crop, hoverSnap, shapes, draftShape, viewportTick]);
+
+    return bestInnerElement ?? topWindowOrTaskbar ?? screenFallback;
+  };
+
+  // Pure SVG live annotation renderer (ZERO full-screen Metal 2D <canvas> during interaction ->
+  // 100% eliminates macOS 11.7 Intel Big Sur WKWebView blue-screen when drawing boxes/annotations! v0.42.0 Item #2)
+  const renderSvgShape = (s: AnnotationShape, key: string) => {
+    switch (s.tool) {
+      case "rect": {
+        if (!s.start || !s.end) return null;
+        const x = Math.min(s.start.x, s.end.x);
+        const y = Math.min(s.start.y, s.end.y);
+        const w = Math.abs(s.end.x - s.start.x);
+        const h = Math.abs(s.end.y - s.start.y);
+        return (
+          <rect
+            key={key}
+            x={x}
+            y={y}
+            width={w}
+            height={h}
+            rx={3}
+            ry={3}
+            fill="none"
+            stroke={s.color}
+            strokeWidth={s.strokeWidth}
+            strokeLinejoin="round"
+          />
+        );
+      }
+      case "ellipse": {
+        if (!s.start || !s.end) return null;
+        const cx = (s.start.x + s.end.x) / 2;
+        const cy = (s.start.y + s.end.y) / 2;
+        const rx = Math.abs(s.end.x - s.start.x) / 2;
+        const ry = Math.abs(s.end.y - s.start.y) / 2;
+        return (
+          <ellipse
+            key={key}
+            cx={cx}
+            cy={cy}
+            rx={rx}
+            ry={ry}
+            fill="none"
+            stroke={s.color}
+            strokeWidth={s.strokeWidth}
+          />
+        );
+      }
+      case "line": {
+        if (!s.start || !s.end) return null;
+        return (
+          <line
+            key={key}
+            x1={s.start.x}
+            y1={s.start.y}
+            x2={s.end.x}
+            y2={s.end.y}
+            stroke={s.color}
+            strokeWidth={s.strokeWidth}
+            strokeLinecap="round"
+          />
+        );
+      }
+      case "arrow": {
+        if (!s.start || !s.end) return null;
+        const dx = s.end.x - s.start.x;
+        const dy = s.end.y - s.start.y;
+        const len = Math.hypot(dx, dy);
+        const headLen = Math.min(Math.max(14, s.strokeWidth * 4.2), len * 0.55 + 8);
+        const angle = Math.atan2(dy, dx);
+        const sx2 = s.end.x - headLen * 0.65 * Math.cos(angle);
+        const sy2 = s.end.y - headLen * 0.65 * Math.sin(angle);
+        const p1x = s.end.x - headLen * Math.cos(angle - Math.PI / 6.5);
+        const p1y = s.end.y - headLen * Math.sin(angle - Math.PI / 6.5);
+        const p2x = s.end.x - headLen * 0.72 * Math.cos(angle);
+        const p2y = s.end.y - headLen * 0.72 * Math.sin(angle);
+        const p3x = s.end.x - headLen * Math.cos(angle + Math.PI / 6.5);
+        const p3y = s.end.y - headLen * Math.sin(angle + Math.PI / 6.5);
+        return (
+          <g key={key}>
+            <line
+              x1={s.start.x}
+              y1={s.start.y}
+              x2={sx2}
+              y2={sy2}
+              stroke={s.color}
+              strokeWidth={s.strokeWidth}
+              strokeLinecap="round"
+            />
+            <polygon
+              points={`${s.end.x},${s.end.y} ${p1x},${p1y} ${p2x},${p2y} ${p3x},${p3y}`}
+              fill={s.color}
+            />
+          </g>
+        );
+      }
+      case "pen":
+      case "highlighter": {
+        const pts = s.points ?? [];
+        if (pts.length === 0) return null;
+        const d =
+          pts.length === 1
+            ? `M ${pts[0].x} ${pts[0].y} L ${pts[0].x + 0.2} ${pts[0].y + 0.2}`
+            : pts.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x} ${p.y}`).join(" ");
+        return (
+          <path
+            key={key}
+            d={d}
+            fill="none"
+            stroke={s.color}
+            strokeWidth={s.tool === "highlighter" ? s.strokeWidth * 3.2 : s.strokeWidth}
+            strokeOpacity={s.tool === "highlighter" ? 0.36 : 1}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        );
+      }
+      case "mosaic": {
+        const pts = s.points ?? [];
+        if (pts.length === 0) return null;
+        const d =
+          pts.length === 1
+            ? `M ${pts[0].x} ${pts[0].y} L ${pts[0].x + 0.2} ${pts[0].y + 0.2}`
+            : pts.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x} ${p.y}`).join(" ");
+        const widthPx = Math.max(18, s.strokeWidth * 4.2);
+        return (
+          <path
+            key={key}
+            d={d}
+            fill="none"
+            stroke="url(#mosaic-preview-pattern)"
+            strokeWidth={widthPx}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        );
+      }
+      case "badge": {
+        if (!s.start) return null;
+        const r = Math.max(13, s.strokeWidth * 3.2);
+        return (
+          <g key={key}>
+            <circle
+              cx={s.start.x}
+              cy={s.start.y}
+              r={r}
+              fill={s.color}
+              stroke="#ffffff"
+              strokeWidth={2}
+            />
+            <text
+              x={s.start.x}
+              y={s.start.y + 1}
+              fill="#ffffff"
+              fontSize={Math.round(r * 1.15)}
+              fontWeight={700}
+              textAnchor="middle"
+              dominantBaseline="central"
+              style={{ userSelect: "none" }}
+            >
+              {s.badgeNumber ?? 1}
+            </text>
+          </g>
+        );
+      }
+      case "text": {
+        if (!s.start || !s.text) return null;
+        const fontSize = Math.max(16, s.strokeWidth * 5.2);
+        const lines = s.text.split("\n");
+        const lineHeight = fontSize * 1.28;
+        return (
+          <g key={key}>
+            {lines.map((line, i) => (
+              <text
+                key={i}
+                x={s.start!.x}
+                y={s.start!.y + i * lineHeight}
+                fill={s.color}
+                stroke="rgba(0,0,0,0.45)"
+                strokeWidth={2.5}
+                paintOrder="stroke"
+                fontSize={fontSize}
+                fontWeight={600}
+                dominantBaseline="hanging"
+                style={{ userSelect: "none" }}
+              >
+                {line}
+              </text>
+            ))}
+          </g>
+        );
+      }
+      default:
+        return null;
+    }
+  };
 
   // Render 12× Pixel-Level Magnifier Loupe around active cursor / corner / edge!
   useEffect(() => {
@@ -763,16 +906,13 @@ export const CaptureOverlayWindow: React.FC = () => {
     }
   };
 
-  // v0.36.0 Item #2: Icon-only Quick OCR in screenshot box toolbar — NEVER jumps to OCR tab!
-  // - Compact Mode: silently recognizes & copies directly to clipboard (no popup!)
-  // - Standard Mode: pops up compact floating text window right inside overlay with 4 icon-only buttons
-  //   (Recognize / Merge Lines / Copy All / Push)
+  // v0.42.0 Item #10: Dedicated Settings switch `quick_ocr_popup` controls popup vs silent clipboard copy (decoupled from uiMode!)
   const handleQuickOcr = async (forceStayInPopup = false) => {
     const exported = exportCroppedDataUrl();
     if (!exported || quickOcrBusy) return;
     setQuickOcrBusy(true);
     setQuickOcrCopied(false);
-    const stayInPopup = forceStayInPopup || uiMode === "standard";
+    const stayInPopup = forceStayInPopup || quickOcrPopupEnabled;
     if (stayInPopup) {
       setQuickOcrOpen(true);
       setQuickOcrStatus(uiLang === "zh" ? "识别中..." : "Recognizing...");
@@ -824,8 +964,8 @@ export const CaptureOverlayWindow: React.FC = () => {
     }
   };
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    // Prevent macOS WKWebView native blue drag-selection highlight over canvas/img! (Item #10)
+  const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    // Prevent macOS WKWebView native blue drag-selection highlight over overlay! (Item #2)
     e.preventDefault();
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -882,9 +1022,13 @@ export const CaptureOverlayWindow: React.FC = () => {
         id: makeId(),
         tool: activeTool,
         color: strokeColor,
-        strokeWidth: activeTool === "highlighter" ? strokeWidth * 4 : strokeWidth,
+        strokeWidth: activeTool === "highlighter" ? strokeWidth * 1.4 : strokeWidth,
         points:
-          activeTool === "pen" || activeTool === "highlighter" ? [pt] : undefined,
+          activeTool === "pen" ||
+          activeTool === "highlighter" ||
+          activeTool === "mosaic"
+            ? [pt]
+            : undefined,
         start: pt,
         end: pt,
       });
@@ -925,12 +1069,16 @@ export const CaptureOverlayWindow: React.FC = () => {
     setLoupePoint(pt);
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     const pt = { x: e.clientX, y: e.clientY };
     setCursorPos(pt);
 
     if (draftShape) {
-      if (draftShape.tool === "pen" || draftShape.tool === "highlighter") {
+      if (
+        draftShape.tool === "pen" ||
+        draftShape.tool === "highlighter" ||
+        draftShape.tool === "mosaic"
+      ) {
         setDraftShape({
           ...draftShape,
           points: [...(draftShape.points ?? []), pt],
@@ -1023,7 +1171,7 @@ export const CaptureOverlayWindow: React.FC = () => {
     }
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -1130,6 +1278,16 @@ export const CaptureOverlayWindow: React.FC = () => {
       dragAction?.type === "resize" ||
       (hoverHandle !== null && hoverHandle !== "move"));
 
+  void viewportTick;
+  const vwNow = typeof window !== "undefined" ? window.innerWidth : 1920;
+  const vhNow = typeof window !== "undefined" ? window.innerHeight : 1080;
+  const activeBox = crop && crop.w >= 2 && crop.h >= 2 ? crop : hoverSnap;
+  const dimMaskPath = activeBox
+    ? `M 0 0 H ${vwNow} V ${vhNow} H 0 Z M ${activeBox.x} ${activeBox.y} V ${
+        activeBox.y + activeBox.h
+      } H ${activeBox.x + activeBox.w} V ${activeBox.y} Z`
+    : `M 0 0 H ${vwNow} V ${vhNow} H 0 Z`;
+
   return (
     <div className="overlay-root" onContextMenu={(e) => e.preventDefault()}>
       {snapshot?.image_base64 && (
@@ -1140,13 +1298,18 @@ export const CaptureOverlayWindow: React.FC = () => {
           className="overlay-bg-img"
         />
       )}
-      <canvas
-        ref={canvasRef}
+      <svg
+        ref={svgRef}
         tabIndex={0}
-        className="overlay-canvas"
+        className="overlay-canvas overlay-svg"
+        width={vwNow}
+        height={vhNow}
+        viewBox={`0 0 ${vwNow} ${vhNow}`}
         style={{
           cursor: cursorForHandle(hoverHandle, !!activeTool),
           outline: "none",
+          userSelect: "none",
+          WebkitUserSelect: "none",
         }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -1156,13 +1319,93 @@ export const CaptureOverlayWindow: React.FC = () => {
             handleComplete("copy");
           }
         }}
-      />
+      >
+        <defs>
+          <pattern
+            id="mosaic-preview-pattern"
+            width="10"
+            height="10"
+            patternUnits="userSpaceOnUse"
+          >
+            <rect x="0" y="0" width="5" height="5" fill="rgba(148,163,184,0.82)" />
+            <rect x="5" y="0" width="5" height="5" fill="rgba(71,85,105,0.82)" />
+            <rect x="0" y="5" width="5" height="5" fill="rgba(51,65,85,0.82)" />
+            <rect x="5" y="5" width="5" height="5" fill="rgba(203,213,225,0.82)" />
+          </pattern>
+          {crop && crop.w >= 2 && crop.h >= 2 && (
+            <clipPath id="overlay-crop-clip">
+              <rect x={crop.x} y={crop.y} width={crop.w} height={crop.h} />
+            </clipPath>
+          )}
+        </defs>
+
+        {/* Translucent dim mask outside active box (even-odd hole cutout) */}
+        <path
+          d={dimMaskPath}
+          fill="rgba(8, 12, 22, 0.46)"
+          fillRule="evenodd"
+        />
+
+        {/* Clipped vector annotations inside crop box */}
+        {crop && crop.w >= 2 && crop.h >= 2 && (
+          <g clipPath="url(#overlay-crop-clip)">
+            {shapes.map((s) => renderSvgShape(s, s.id))}
+            {draftShape && renderSvgShape(draftShape, "draft-shape")}
+          </g>
+        )}
+
+        {/* Active selection frame + 8 resize handles */}
+        {crop && crop.w >= 2 && crop.h >= 2 ? (
+          <g>
+            <rect
+              x={crop.x}
+              y={crop.y}
+              width={crop.w}
+              height={crop.h}
+              fill="none"
+              stroke="#4f8cff"
+              strokeWidth={2}
+            />
+            {[
+              [crop.x, crop.y],
+              [crop.x + crop.w / 2, crop.y],
+              [crop.x + crop.w, crop.y],
+              [crop.x + crop.w, crop.y + crop.h / 2],
+              [crop.x + crop.w, crop.y + crop.h],
+              [crop.x + crop.w / 2, crop.y + crop.h],
+              [crop.x, crop.y + crop.h],
+              [crop.x, crop.y + crop.h / 2],
+            ].map(([hx, hy], idx) => (
+              <rect
+                key={idx}
+                x={hx - 4}
+                y={hy - 4}
+                width={8}
+                height={8}
+                fill="#ffffff"
+                stroke="#4f8cff"
+                strokeWidth={1.6}
+              />
+            ))}
+          </g>
+        ) : hoverSnap ? (
+          <rect
+            x={hoverSnap.x}
+            y={hoverSnap.y}
+            width={hoverSnap.w}
+            height={hoverSnap.h}
+            fill="none"
+            stroke="#22d3ee"
+            strokeWidth={2.5}
+          />
+        ) : null}
+      </svg>
 
       {/* Top Hint Pill before selection */}
       {!crop && (
         <div className="overlay-hint-pill">
           <span>
-            点击自动捕捉窗口/元素，或拖拽自定义框选 · Esc 取消 ·{" "}
+            点击自动捕捉窗口/区域（Tab 切换整窗/区域），或拖拽框选 · Esc 取消 ·{" "}
             <button className="link-inline-btn" onClick={selectFullScreen}>
               <Maximize2 size={13} /> 截取全屏
             </button>
@@ -1349,7 +1592,7 @@ export const CaptureOverlayWindow: React.FC = () => {
             </button>
             <button
               title={
-                uiMode === "standard"
+                quickOcrPopupEnabled
                   ? uiLang === "zh"
                     ? "快捷图转文（弹出识别文字小窗）"
                     : "Quick OCR (Open result popup)"

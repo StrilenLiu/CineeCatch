@@ -734,6 +734,28 @@ enum RoomEnvelope {
         #[serde(default)]
         error: Option<String>,
     },
+    /// End-of-batch manifest verification request: verifies count, names/rel_paths & sizes on Receiver (v0.42.0 Item #14)
+    #[serde(rename = "batch_verify_req")]
+    BatchVerifyReq {
+        verify_id: String,
+        batch_id: String,
+        target_id: Option<String>,
+        sender_id: String,
+        expected_files: Vec<crate::p2p::BatchVerifyItem>,
+    },
+    /// End-of-batch manifest verification response from Receiver (v0.42.0 Item #14)
+    #[serde(rename = "batch_verify_ack")]
+    BatchVerifyAck {
+        verify_id: String,
+        batch_id: String,
+        target_sender_id: String,
+        responder_id: String,
+        ok: bool,
+        expected_count: usize,
+        verified_count: usize,
+        missing_indices: Vec<usize>,
+        mismatched_indices: Vec<usize>,
+    },
     /// Backward-compatible reception ONLY (for pre-v0.25 senders)
     #[serde(rename = "relay_upload_progress")]
     RelayUploadProgress {
@@ -1173,6 +1195,7 @@ pub struct CloudRoomState {
     in_flight_relays: RwLock<HashSet<String>>,
     lan_route_cache: RwLock<HashMap<String, (String, u16, Instant)>>,
     cancelled_ids: RwLock<Vec<String>>,
+    pending_batch_verifiers: RwLock<HashMap<String, tokio::sync::oneshot::Sender<crate::p2p::BatchVerifyResult>>>,
     app_handle: AppHandle,
     p2p_state: Arc<P2pState>,
     settings_state: Arc<SettingsState>,
@@ -2105,6 +2128,14 @@ async fn finalize_incoming_stream_file(
                 updated_at: now_str,
             });
         } else {
+            dl_state.p2p_state.record_batch_commit(
+                stream_arc.batch_id.as_deref(),
+                &safe_name,
+                stream_arc.rel_path.as_deref(),
+                total_written,
+                Some(actual_sha.to_string()),
+                saved_str.clone(),
+            );
             dl_state.p2p_state.push_or_merge_file_history(
                 stream_arc.batch_id.clone(),
                 "incoming",
@@ -2235,6 +2266,7 @@ impl CloudRoomState {
             in_flight_relays: RwLock::new(HashSet::new()),
             lan_route_cache: RwLock::new(HashMap::new()),
             cancelled_ids: RwLock::new(Vec::new()),
+            pending_batch_verifiers: RwLock::new(HashMap::new()),
             app_handle,
             p2p_state,
             settings_state,
@@ -2863,9 +2895,15 @@ impl CloudRoomState {
                                 consecutive_errors += 1;
                                 log_warn(
                                     "cloud_room",
-                                    format!(
-                                        "MQTT link error #{} on {}: {}",
-                                        consecutive_errors, active_endpoint, err
+                                    crate::logger::bi(
+                                        format!(
+                                            "跨网信令链路异常（第 {} 次，节点 {}）：{}",
+                                            consecutive_errors, active_endpoint, err
+                                        ),
+                                        format!(
+                                            "MQTT link error #{} on {}: {}",
+                                            consecutive_errors, active_endpoint, err
+                                        ),
                                     ),
                                 );
                                 *loop_state.connected.write() = false;
@@ -2877,9 +2915,15 @@ impl CloudRoomState {
                                     if let Some(alt) = alternate_same_cluster_endpoint(&active_endpoint) {
                                         log_warn(
                                             "cloud_room",
-                                            format!(
-                                                "Same-cluster MQTT failover: {} -> {}",
-                                                active_endpoint, alt
+                                            crate::logger::bi(
+                                                format!(
+                                                    "跨网信令同集群自动切换：{} → {}",
+                                                    active_endpoint, alt
+                                                ),
+                                                format!(
+                                                    "Same-cluster MQTT failover: {} -> {}",
+                                                    active_endpoint, alt
+                                                ),
                                             ),
                                         );
                                         active_endpoint = alt;
@@ -3175,9 +3219,15 @@ impl CloudRoomState {
                         }
                         log_warn(
                             "transfer",
-                            format!(
-                                "Forward LAN push to {} failed ({}), trying Reverse LAN Pull / Pipeline",
-                                name, lan_err
+                            crate::logger::bi(
+                                format!(
+                                    "正向局域网直连「{}」未通（{}），自动切换反向局域网拉取 / 跨网流水线",
+                                    name, lan_err
+                                ),
+                                format!(
+                                    "Forward LAN push to {} failed ({}), trying Reverse LAN Pull / Pipeline",
+                                    name, lan_err
+                                ),
                             ),
                         );
                     }
@@ -3496,22 +3546,40 @@ impl CloudRoomState {
             let sender_relays = probe_details_to_scores(&sender_relay_details);
 
             let sender_pub_ip = udp_p2p::first_public_ip(&sender_udp_candidates);
+            let byo_name = custom_relay_cfg
+                .as_ref()
+                .map(|c| c.provider_display_name())
+                .unwrap_or("无");
+            let byo_name_en = custom_relay_cfg
+                .as_ref()
+                .map(|c| c.provider_display_name())
+                .unwrap_or("none");
             log_info(
                 "transfer",
-                format!(
-                    "Starting v0.38 stream '{}' ({} bytes, {} pieces x {} KB, udp_cands={}, pub_ip={:?}, sender_relays={}, byo={}, id={})",
-                    file_name,
-                    total_bytes,
-                    total_pieces,
-                    piece_size / 1024,
-                    sender_udp_candidates.len(),
-                    sender_pub_ip,
-                    sender_relays.len(),
-                    custom_relay_cfg
-                        .as_ref()
-                        .map(|c| c.provider_display_name())
-                        .unwrap_or("none"),
-                    &transfer_id[..8]
+                crate::logger::bi(
+                    format!(
+                        "开始跨网传输「{}」（{:.2} MB，{} 分片 × {} KB，UDP 候选 {} 个，可用中转 {} 个，自有云：{}，任务 {}）",
+                        file_name,
+                        total_bytes as f64 / (1024.0 * 1024.0),
+                        total_pieces,
+                        piece_size / 1024,
+                        sender_udp_candidates.len(),
+                        sender_relays.len(),
+                        byo_name,
+                        &transfer_id[..8]
+                    ),
+                    format!(
+                        "Starting cross-network stream '{}' ({:.2} MB, {} pieces x {} KB, udp_cands={}, pub_ip={:?}, sender_relays={}, byo={}, id={})",
+                        file_name,
+                        total_bytes as f64 / (1024.0 * 1024.0),
+                        total_pieces,
+                        piece_size / 1024,
+                        sender_udp_candidates.len(),
+                        sender_pub_ip,
+                        sender_relays.len(),
+                        byo_name_en,
+                        &transfer_id[..8]
+                    ),
                 ),
             );
 
@@ -3817,14 +3885,23 @@ impl CloudRoomState {
                     );
                     log_info(
                         "transfer",
-                        format!(
-                            "Attempting Tier 2 UDP Hole Punching (peer_cands={}, sender_pub={:?}, rx_pub={:?}, same_nat_hairpin={}, budget={}ms) for '{}'",
-                            receiver_udp_candidates.len(),
-                            sender_pub_ip,
-                            rx_pub_ip,
-                            udp_hairpin_suspected,
-                            punch_budget_ms,
-                            file_name
+                        crate::logger::bi(
+                            format!(
+                                "尝试 UDP 打洞直连「{}」（对方候选 {} 个，同 NAT 回环={}，超时 {}ms）",
+                                file_name,
+                                receiver_udp_candidates.len(),
+                                udp_hairpin_suspected,
+                                punch_budget_ms
+                            ),
+                            format!(
+                                "Attempting Tier 2 UDP Hole Punching (peer_cands={}, sender_pub={:?}, rx_pub={:?}, same_nat_hairpin={}, budget={}ms) for '{}'",
+                                receiver_udp_candidates.len(),
+                                sender_pub_ip,
+                                rx_pub_ip,
+                                udp_hairpin_suspected,
+                                punch_budget_ms,
+                                file_name
+                            ),
                         ),
                     );
                     if let Some(punched_peer) = udp_p2p::punch_udp_tunnel(
@@ -3847,9 +3924,15 @@ impl CloudRoomState {
                         );
                         log_info(
                             "transfer",
-                            format!(
-                                "Tier 2 UDP P2P Direct connected to {} — streaming '{}' directly!",
-                                punched_peer, file_name
+                            crate::logger::bi(
+                                format!(
+                                    "UDP 点对点打洞直连成功（目标 {}），正在直传「{}」",
+                                    punched_peer, file_name
+                                ),
+                                format!(
+                                    "Tier 2 UDP P2P Direct connected to {} — streaming '{}' directly!",
+                                    punched_peer, file_name
+                                ),
                             ),
                         );
                         match udp_p2p::udp_send_stream(
@@ -3899,9 +3982,15 @@ impl CloudRoomState {
                                 } else {
                                     log_warn(
                                         "transfer",
-                                        format!(
-                                            "UDP P2P Direct interrupted ({}), switching to Tier 3 global encrypted relay pool",
-                                            udp_err
+                                        crate::logger::bi(
+                                            format!(
+                                                "UDP 打洞直连中断（{}），自动切换至全球加密中转池",
+                                                udp_err
+                                            ),
+                                            format!(
+                                                "UDP P2P Direct interrupted ({}), switching to Tier 3 global encrypted relay pool",
+                                                udp_err
+                                            ),
                                         ),
                                     );
                                 }
@@ -3910,9 +3999,15 @@ impl CloudRoomState {
                     } else {
                         log_warn(
                             "transfer",
-                            format!(
-                                "Tier 2 UDP Hole Punching timed out (same_nat_hairpin={}) — switching immediately to Tier 3 dual-end relay pool",
-                                udp_hairpin_suspected
+                            crate::logger::bi(
+                                format!(
+                                    "UDP 打洞握手超时（同 NAT 回环={}），立即切换至全球加密中转池",
+                                    udp_hairpin_suspected
+                                ),
+                                format!(
+                                    "Tier 2 UDP Hole Punching timed out (same_nat_hairpin={}) — switching immediately to Tier 3 dual-end relay pool",
+                                    udp_hairpin_suspected
+                                ),
                             ),
                         );
                     }
@@ -3999,12 +4094,21 @@ impl CloudRoomState {
                         );
                         log_info(
                             "transfer",
-                            format!(
-                                "Dual-end relay intersection for '{}': {} (sender_ok={}, rx_ok={})",
-                                file_name,
-                                top_summary,
-                                s_relays.len(),
-                                receiver_relays.len()
+                            crate::logger::bi(
+                                format!(
+                                    "双端中转探针锁定「{}」最优节点：{}（发端 {} 个可达，收端 {} 个可达）",
+                                    file_name,
+                                    top_summary,
+                                    s_relays.len(),
+                                    receiver_relays.len()
+                                ),
+                                format!(
+                                    "Dual-end relay intersection for '{}': {} (sender_ok={}, rx_ok={})",
+                                    file_name,
+                                    top_summary,
+                                    s_relays.len(),
+                                    receiver_relays.len()
+                                ),
                             ),
                         );
                     } else {
@@ -4034,7 +4138,13 @@ impl CloudRoomState {
                             )
                         };
                         relay_attribution_hint = Some(attr_msg.clone());
-                        log_warn("transfer", format!("Dual-end relay intersection empty: {}", attr_msg));
+                        log_warn(
+                            "transfer",
+                            crate::logger::bi(
+                                format!("双端中转探针无共同可达节点：{}", attr_msg),
+                                format!("Dual-end relay intersection empty: {}", attr_msg),
+                            ),
+                        );
 
                         if total_bytes <= MQTT_FALLBACK_MAX_BYTES {
                             emit_prog_ex(
@@ -4517,7 +4627,13 @@ impl CloudRoomState {
                                         }
                                         worker_handles.clear();
                                         up_err_open = false;
-                                        log_info("transfer", "Receiver switched to Reverse LAN Pull (Gigabit speed!)");
+                                        log_info(
+                                            "transfer",
+                                            crate::logger::bi(
+                                                "接收方已切换为反向局域网高速直连拉取（千兆满速）",
+                                                "Receiver switched to Reverse LAN Pull (Gigabit speed!)",
+                                            ),
+                                        );
                                     }
                                     for p in sp.have_pieces {
                                         confirmed_pieces.insert(p);
@@ -4815,13 +4931,28 @@ impl CloudRoomState {
                 };
                 log_info(
                     "transfer",
-                    format!(
-                        "Stream '{}' ({} bytes, lan_pull={}, udp_p2p={}) confirmed 100% by receiver in {:.2}s",
-                        file_name,
-                        total_bytes,
-                        receiver_using_lan_pull,
-                        receiver_used_udp_p2p,
-                        started.elapsed().as_secs_f64()
+                    crate::logger::bi(
+                        format!(
+                            "文件「{}」（{:.2} MB，通道：{}）已获接收方 100% 落盘校验确认，耗时 {:.2} 秒",
+                            file_name,
+                            total_bytes as f64 / (1024.0 * 1024.0),
+                            if receiver_using_lan_pull {
+                                "局域网反向直连"
+                            } else if receiver_used_udp_p2p {
+                                "UDP 打洞直连"
+                            } else {
+                                "跨网加密中转"
+                            },
+                            started.elapsed().as_secs_f64()
+                        ),
+                        format!(
+                            "Stream '{}' ({:.2} MB, lan_pull={}, udp_p2p={}) confirmed 100% by receiver in {:.2}s",
+                            file_name,
+                            total_bytes as f64 / (1024.0 * 1024.0),
+                            receiver_using_lan_pull,
+                            receiver_used_udp_p2p,
+                            started.elapsed().as_secs_f64()
+                        ),
                     ),
                 );
                 if !is_auto_sync {
@@ -4886,7 +5017,19 @@ impl CloudRoomState {
                         Some("内置加密应急通道"),
                         Some(&fallback_note),
                     );
-                    log_warn("transfer", format!("Global relay pool failed ({}), switching to repaired 24KB sequential E2EE MQTT emergency lane", err_s));
+                    log_warn(
+                        "transfer",
+                        crate::logger::bi(
+                            format!(
+                                "全球加密中转节点波动（{}），自动切入内置 24KB 顺序 AES-256 加密应急通道",
+                                err_s
+                            ),
+                            format!(
+                                "Global relay pool failed ({}), switching to 24KB sequential E2EE MQTT emergency lane",
+                                err_s
+                            ),
+                        ),
+                    );
                 } else {
                     self.active_controls.write().remove(&transfer_id);
                     emit_prog_ex(
@@ -5637,6 +5780,101 @@ fn dispatch_decrypted_envelope_nonblocking(
                         status_detail: error.or(status_detail),
                     },
                 );
+            }
+        }
+
+        RoomEnvelope::BatchVerifyReq {
+            verify_id,
+            batch_id,
+            target_id,
+            sender_id,
+            expected_files,
+        } => {
+            if sender_id == my_id {
+                return;
+            }
+            if let Some(ref tid) = target_id {
+                if tid != &my_id {
+                    return;
+                }
+            }
+            let res = state
+                .p2p_state
+                .verify_batch_manifest(&batch_id, &expected_files);
+            if res.ok {
+                log_info(
+                    "transfer",
+                    crate::logger::bi(
+                        format!(
+                            "跨网批次校验通过：批次 {} 共 {}/{} 个文件数量、名称与大小一致",
+                            batch_id, res.verified_count, res.expected_count
+                        ),
+                        format!(
+                            "Cross-network batch manifest verified: batch {} ({}/{} files matched)",
+                            batch_id, res.verified_count, res.expected_count
+                        ),
+                    ),
+                );
+            } else {
+                log_warn(
+                    "transfer",
+                    crate::logger::bi(
+                        format!(
+                            "跨网批次校验发现差异：批次 {} 缺失 {:?}、大小不符 {:?}",
+                            batch_id, res.missing_indices, res.mismatched_indices
+                        ),
+                        format!(
+                            "Cross-network batch manifest mismatch: batch {} missing {:?}, mismatched {:?}",
+                            batch_id, res.missing_indices, res.mismatched_indices
+                        ),
+                    ),
+                );
+            }
+            let ack = RoomEnvelope::BatchVerifyAck {
+                verify_id,
+                batch_id,
+                target_sender_id: sender_id,
+                responder_id: my_id,
+                ok: res.ok,
+                expected_count: res.expected_count,
+                verified_count: res.verified_count,
+                missing_indices: res.missing_indices,
+                mismatched_indices: res.mismatched_indices,
+            };
+            if let Ok(pkt) = encrypt_envelope(cipher_key, &ack) {
+                spawn_publish_live_reliable(
+                    state.clone(),
+                    client.clone(),
+                    topic.to_string(),
+                    pkt,
+                    &[300],
+                );
+            }
+        }
+
+        RoomEnvelope::BatchVerifyAck {
+            verify_id,
+            target_sender_id,
+            responder_id,
+            ok,
+            expected_count,
+            verified_count,
+            missing_indices,
+            mismatched_indices,
+            ..
+        } => {
+            if responder_id == my_id || target_sender_id != my_id {
+                return;
+            }
+            if let Some(tx) = state.pending_batch_verifiers.write().remove(&verify_id) {
+                let _ = tx.send(crate::p2p::BatchVerifyResult {
+                    supported: true,
+                    ok,
+                    expected_count,
+                    verified_count,
+                    missing_indices,
+                    mismatched_indices,
+                });
             }
         }
 
@@ -6728,13 +6966,21 @@ fn dispatch_decrypted_envelope_nonblocking(
                             rx_pub_ip.is_some() && rx_pub_ip == sender_pub_ip;
                         log_info(
                             "transfer",
-                            format!(
-                                "Receiver LAN Pull unreachable -> starting Tier 2 UDP punch (rx_cands={}, rx_relays={}, rx_pub={:?}, sender_pub={:?}, same_nat_hairpin={})",
-                                rx_udp_cands.len(),
-                                rx_relays.len(),
-                                rx_pub_ip,
-                                sender_pub_ip,
-                                same_nat_hairpin
+                            crate::logger::bi(
+                                format!(
+                                    "接收方局域网直连不可达，开始 UDP 打洞直连（本机候选 {} 个，可用中转 {} 个，同 NAT 回环={}）",
+                                    rx_udp_cands.len(),
+                                    rx_relays.len(),
+                                    same_nat_hairpin
+                                ),
+                                format!(
+                                    "Receiver LAN Pull unreachable -> starting Tier 2 UDP punch (rx_cands={}, rx_relays={}, rx_pub={:?}, sender_pub={:?}, same_nat_hairpin={})",
+                                    rx_udp_cands.len(),
+                                    rx_relays.len(),
+                                    rx_pub_ip,
+                                    sender_pub_ip,
+                                    same_nat_hairpin
+                                ),
                             ),
                         );
 
@@ -6823,9 +7069,15 @@ fn dispatch_decrypted_envelope_nonblocking(
                                     pull_stream.udp_p2p_active.store(true, Ordering::SeqCst);
                                     log_info(
                                         "transfer",
-                                        format!(
-                                            "Receiver Tier 2 UDP P2P Direct connected to {} for '{}'",
-                                            punched_sender, pull_stream.file_name
+                                        crate::logger::bi(
+                                            format!(
+                                                "接收方 UDP 点对点直连已打通（对端 {}），正在接收「{}」",
+                                                punched_sender, pull_stream.file_name
+                                            ),
+                                            format!(
+                                                "Receiver Tier 2 UDP P2P Direct connected to {} for '{}'",
+                                                punched_sender, pull_stream.file_name
+                                            ),
                                         ),
                                     );
                                     let piece_dir = resume_cache_dir(&pull_st)
@@ -6996,7 +7248,10 @@ fn dispatch_decrypted_envelope_nonblocking(
                                             pull_stream.udp_p2p_bytes.store(0, Ordering::Relaxed);
                                             log_warn(
                                                 "transfer",
-                                                format!("Receiver UDP P2P aborted: {}", err_s),
+                                                crate::logger::bi(
+                                                    format!("接收方 UDP 直连中断：{}", err_s),
+                                                    format!("Receiver UDP P2P aborted: {}", err_s),
+                                                ),
                                             );
                                             if err_s.contains("停止") {
                                                 return;
@@ -7258,11 +7513,18 @@ fn dispatch_decrypted_envelope_nonblocking(
                 if !ok {
                     log_warn(
                         "transfer",
-                        format!(
-                            "Receiver piece #{} download failed from {} ({}) — requesting Sender host hot-failover",
-                            piece_index + 1,
-                            download_url.chars().take(48).collect::<String>(),
-                            last_dl_err
+                        crate::logger::bi(
+                            format!(
+                                "接收方分片 #{} 下载失败（{}），已请求发送方热切换至健康中转节点",
+                                piece_index + 1,
+                                last_dl_err
+                            ),
+                            format!(
+                                "Receiver piece #{} download failed from {} ({}) — requesting Sender host hot-failover",
+                                piece_index + 1,
+                                download_url.chars().take(48).collect::<String>(),
+                                last_dl_err
+                            ),
                         ),
                     );
                     stream_arc.in_progress_bytes.write().remove(&piece_index);
@@ -7815,12 +8077,21 @@ fn dispatch_decrypted_envelope_nonblocking(
                         return;
                     }
                     if !is_auto_sync {
+                        let saved_p = clean_display_path(&dest);
+                        dl_state.p2p_state.record_batch_commit(
+                            batch_id.as_deref(),
+                            &safe_name,
+                            rel_path.as_deref(),
+                            full_data.len() as u64,
+                            None,
+                            saved_p.clone(),
+                        );
                         dl_state.p2p_state.push_or_merge_file_history(
                             batch_id,
                             "incoming",
                             &format!("{} (跨网)", sender_name),
                             &safe_name,
-                            clean_display_path(&dest),
+                            saved_p,
                             full_data.len() as u64,
                         );
                     }
@@ -8056,10 +8327,17 @@ async fn try_finalize_assembly_if_complete(
         if !write_ok {
             log_error(
                 "transfer",
-                format!(
-                    "Failed to write verified file '{}' to '{}' — refusing to ACK!",
-                    safe_name,
-                    dest.display()
+                crate::logger::bi(
+                    format!(
+                        "应急通道写入已校验文件「{}」至「{}」失败，已拒绝回执确认",
+                        safe_name,
+                        dest.display()
+                    ),
+                    format!(
+                        "Failed to write verified file '{}' to '{}' — refusing to ACK!",
+                        safe_name,
+                        dest.display()
+                    ),
                 ),
             );
             if !asm.is_auto_sync {
@@ -8135,6 +8413,14 @@ async fn try_finalize_assembly_if_complete(
                 updated_at: now_str,
             });
         } else {
+            state.p2p_state.record_batch_commit(
+                asm.batch_id.as_deref(),
+                &safe_name,
+                asm.rel_path.as_deref(),
+                full_data.len() as u64,
+                None,
+                saved_str.clone(),
+            );
             state.p2p_state.push_or_merge_file_history(
                 asm.batch_id.clone(),
                 "incoming",
@@ -8819,6 +9105,124 @@ pub async fn cloud_send_file(
             target_dir,
         )
         .await
+}
+
+#[tauri::command]
+pub async fn verify_transfer_batch(
+    p2p: tauri::State<'_, Arc<P2pState>>,
+    cloud: tauri::State<'_, Arc<CloudRoomState>>,
+    batch_id: String,
+    expected_paths: Vec<String>,
+    rel_paths: HashMap<String, String>,
+    lan_ip: Option<String>,
+    lan_port: Option<u16>,
+    target_id: Option<String>,
+) -> Result<crate::p2p::BatchVerifyResult, String> {
+    let mut expected_files = Vec::with_capacity(expected_paths.len());
+    for raw in &expected_paths {
+        let p = normalize_local_file_path(raw);
+        let file_name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file.bin")
+            .to_string();
+        let size_bytes = tokio::fs::metadata(&p).await.map(|m| m.len()).unwrap_or(0);
+        let rel_path = rel_paths
+            .get(raw)
+            .cloned()
+            .filter(|s| !s.trim().is_empty());
+        expected_files.push(crate::p2p::BatchVerifyItem {
+            file_name,
+            rel_path,
+            size_bytes,
+        });
+    }
+
+    // 1. Try direct LAN HTTP batch verification first (1-5ms)
+    if let (Some(ip), Some(port)) = (lan_ip.as_deref().filter(|s| !s.is_empty()), lan_port) {
+        let url = format!("http://{}:{}/api/v1/verify-batch", ip, port);
+        let auth = p2p.expected_lan_auth_token();
+        let req_body = crate::p2p::BatchVerifyRequest {
+            batch_id: batch_id.clone(),
+            expected_files: expected_files.clone(),
+        };
+        let mut builder = crate::p2p::shared_lan_http_client()
+            .post(&url)
+            .timeout(Duration::from_secs(5))
+            .json(&req_body);
+        if !auth.is_empty() {
+            builder = builder.header("x-cinee-auth", auth);
+        }
+        if let Ok(resp) = builder.send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<crate::p2p::BatchVerifyResult>().await {
+                    return Ok(v);
+                }
+            } else if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                // Pre-v0.42 peer doesn't have /api/v1/verify-batch yet -> treat as gracefully unsupported
+                return Ok(crate::p2p::BatchVerifyResult {
+                    supported: false,
+                    ok: true,
+                    expected_count: expected_files.len(),
+                    verified_count: expected_files.len(),
+                    missing_indices: Vec::new(),
+                    mismatched_indices: Vec::new(),
+                });
+            }
+        }
+    }
+
+    // 2. Fallback to encrypted Cross-Network CloudRoom BatchVerifyReq/Ack
+    let Some((client, topic, cipher_key)) = cloud.current_session_tuple() else {
+        return Ok(crate::p2p::BatchVerifyResult {
+            supported: false,
+            ok: true,
+            expected_count: expected_files.len(),
+            verified_count: expected_files.len(),
+            missing_indices: Vec::new(),
+            mismatched_indices: Vec::new(),
+        });
+    };
+
+    let verify_id = uuid::Uuid::new_v4().to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    cloud
+        .pending_batch_verifiers
+        .write()
+        .insert(verify_id.clone(), tx);
+
+    let my_id = p2p.profile.read().device_id.clone();
+    let req_env = RoomEnvelope::BatchVerifyReq {
+        verify_id: verify_id.clone(),
+        batch_id,
+        target_id,
+        sender_id: my_id,
+        expected_files: expected_files.clone(),
+    };
+    if let Ok(pkt) = encrypt_envelope(&cipher_key, &req_env) {
+        spawn_publish_live_reliable(
+            cloud.inner().clone(),
+            client,
+            topic,
+            pkt,
+            &[800],
+        );
+    }
+
+    match tokio::time::timeout(Duration::from_secs(5), rx).await {
+        Ok(Ok(res)) => Ok(res),
+        _ => {
+            cloud.pending_batch_verifiers.write().remove(&verify_id);
+            Ok(crate::p2p::BatchVerifyResult {
+                supported: false,
+                ok: true,
+                expected_count: expected_files.len(),
+                verified_count: expected_files.len(),
+                missing_indices: Vec::new(),
+                mismatched_indices: Vec::new(),
+            })
+        }
+    }
 }
 
 #[cfg(test)]

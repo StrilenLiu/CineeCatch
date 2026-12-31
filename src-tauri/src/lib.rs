@@ -165,6 +165,128 @@ fn push_dedup_pending_shared_files(pending: &PendingSharedFiles, new_paths: &[St
     }
 }
 
+/// Drain items sent from our embedded iOS Share Extension (`CineeCatchShareExtension.appex`)
+/// Supports BOTH App Group SharedInbox (when Apple-signed) AND `UIPasteboard.general` custom UTI manifest
+/// (works 100% on Sideloadly / AltStore free-account sideloaded IPAs without App Group entitlements!). (v0.42.0 Item #13)
+#[cfg(target_os = "ios")]
+pub(crate) fn drain_ios_share_extension_items(app_handle: &tauri::AppHandle) -> Vec<String> {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use std::ffi::{CStr, CString};
+
+    let stage_dir = crate::storage::shared_inbox_dir(app_handle);
+    let _ = std::fs::create_dir_all(&stage_dir);
+    let mut staged = Vec::new();
+
+    // Channel A: App Group container (works automatically on paid/Apple-signed builds)
+    unsafe {
+        let fm: *mut AnyObject = msg_send![class!(NSFileManager), defaultManager];
+        if !fm.is_null() {
+            if let Ok(grp_c) = CString::new("group.com.strilen.cineecatch") {
+                let grp_ns: *mut AnyObject =
+                    msg_send![class!(NSString), stringWithUTF8String: grp_c.as_ptr()];
+                let grp_url: *mut AnyObject =
+                    msg_send![fm, containerURLForSecurityApplicationGroupIdentifier: grp_ns];
+                if !grp_url.is_null() {
+                    let path_ns: *mut AnyObject = msg_send![grp_url, path];
+                    if !path_ns.is_null() {
+                        let c_ptr: *const std::os::raw::c_char = msg_send![path_ns, UTF8String];
+                        if !c_ptr.is_null() {
+                            let grp_root = std::path::PathBuf::from(
+                                CStr::from_ptr(c_ptr).to_string_lossy().to_string(),
+                            );
+                            let share_dir = grp_root.join("SharedInbox");
+                            if let Ok(rd) = std::fs::read_dir(&share_dir) {
+                                for entry in rd.flatten() {
+                                    let p = entry.path();
+                                    if p.is_file() {
+                                        if let Some(s) = stage_shared_file_overwrite(&stage_dir, &p) {
+                                            let _ = std::fs::remove_file(&p);
+                                            staged.push(s);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Channel B: Zero-entitlement UIPasteboard custom-UTI handoff (works on 100% of Sideloadly sideloads!)
+    unsafe {
+        let pb: *mut AnyObject = msg_send![class!(UIPasteboard), generalPasteboard];
+        if !pb.is_null() {
+            if let Ok(manifest_uti) = CString::new("com.strilen.cineecatch.share-manifest") {
+                let uti_ns: *mut AnyObject =
+                    msg_send![class!(NSString), stringWithUTF8String: manifest_uti.as_ptr()];
+                let data_ns: *mut AnyObject = msg_send![pb, dataForPasteboardType: uti_ns];
+                if !data_ns.is_null() {
+                    let len: usize = msg_send![data_ns, length];
+                    let bytes_ptr: *const u8 = msg_send![data_ns, bytes];
+                    if len > 0 && !bytes_ptr.is_null() {
+                        let slice = std::slice::from_raw_parts(bytes_ptr, len);
+                        if let Ok(entries) =
+                            serde_json::from_slice::<Vec<(String, String)>>(slice)
+                        {
+                            for (idx, (fname, item_uti)) in entries.iter().enumerate() {
+                                if let Ok(c_uti) = CString::new(item_uti.as_str()) {
+                                    let ns_u: *mut AnyObject = msg_send![
+                                        class!(NSString),
+                                        stringWithUTF8String: c_uti.as_ptr()
+                                    ];
+                                    let item_data: *mut AnyObject =
+                                        msg_send![pb, dataForPasteboardType: ns_u];
+                                    if !item_data.is_null() {
+                                        let ilen: usize = msg_send![item_data, length];
+                                        let iptr: *const u8 = msg_send![item_data, bytes];
+                                        if ilen > 0 && !iptr.is_null() {
+                                            let islice = std::slice::from_raw_parts(iptr, ilen);
+                                            let safe = p2p::sanitize_filename_pub(fname);
+                                            let mut dest = stage_dir.join(&safe);
+                                            if staged.iter().any(|x| x == &dest.to_string_lossy()) {
+                                                let p = std::path::Path::new(&safe);
+                                                let stem = p
+                                                    .file_stem()
+                                                    .and_then(|s| s.to_str())
+                                                    .unwrap_or("photo");
+                                                let ext = p
+                                                    .extension()
+                                                    .and_then(|s| s.to_str())
+                                                    .unwrap_or("jpg");
+                                                dest = stage_dir
+                                                    .join(format!("{}_{}.{}", stem, idx + 1, ext));
+                                            }
+                                            if std::fs::write(&dest, islice).is_ok() {
+                                                staged.push(dest.to_string_lossy().to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // Clear custom share items after draining so they are never re-imported!
+                            let empty_arr: *mut AnyObject = msg_send![class!(NSArray), array];
+                            let _: () = msg_send![pb, setItems: empty_arr];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !staged.is_empty() {
+        logger::log_info(
+            "intake",
+            logger::bi(
+                format!("已从 iOS 系统分享扩展导入 {} 个文件", staged.len()),
+                format!("Imported {} file(s) from iOS Share Extension", staged.len()),
+            ),
+        );
+    }
+    staged
+}
+
 pub mod intake {
     use super::PendingSharedFiles;
     #[cfg(target_os = "ios")]
@@ -226,6 +348,13 @@ pub mod intake {
 
         #[cfg(target_os = "ios")]
         {
+            // First drain any files handed off by our iOS Photos / Files Share Extension! (v0.42.0 Item #13)
+            let ext_staged = crate::drain_ios_share_extension_items(&app_handle);
+            for s in ext_staged {
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
             let stage_dir = crate::storage::shared_inbox_dir(&app_handle);
             let _ = std::fs::create_dir_all(&stage_dir);
             if let Ok(doc_dir) = app_handle.path().document_dir() {
@@ -239,7 +368,10 @@ pub mod intake {
                         if let Some(staged) = crate::stage_shared_file_overwrite(&stage_dir, &src) {
                             logger::log_info(
                                 "intake",
-                                format!("Picked up iOS Documents/Inbox file: {}", staged),
+                                logger::bi(
+                                    format!("已接收 iOS 外部打开文件：{}", staged),
+                                    format!("Picked up iOS Documents/Inbox file: {}", staged),
+                                ),
                             );
                             let staged_name = std::path::Path::new(&staged)
                                 .file_name()
@@ -379,16 +511,22 @@ fn stage_ios_security_scoped_url(url_str: &str, stage_dir: &std::path::Path) -> 
                     if let Some(staged) = stage_shared_file_overwrite(stage_dir, &src_path) {
                         logger::log_info(
                             "intake",
-                            format!(
-                                "Staged iOS security-scoped file (accessed={}): {}",
-                                accessed, staged
+                            logger::bi(
+                                format!("已暂存 iOS 外部共享文件（权限={}）：{}", accessed, staged),
+                                format!(
+                                    "Staged iOS security-scoped file (accessed={}): {}",
+                                    accessed, staged
+                                ),
                             ),
                         );
                         result = Some(staged);
                     } else {
                         logger::log_warn(
                             "intake",
-                            format!("iOS security-scoped copy failed for: {}", path_s),
+                            logger::bi(
+                                format!("iOS 外部共享文件复制失败：{}", path_s),
+                                format!("iOS security-scoped copy failed for: {}", path_s),
+                            ),
                         );
                     }
                 }
@@ -471,8 +609,8 @@ pub fn run() {
     let app = builder
         .setup(move |app| {
             let handle = app.handle().clone();
-            logger::init_persistent_logger(&handle);
             let settings_state = SettingsState::new(&handle);
+            logger::init_persistent_logger(&handle);
             let cap_state = CaptureState::new();
             let p2p_state = P2pState::new(handle.clone(), settings_state.clone());
             let cloud_state =
@@ -673,6 +811,7 @@ pub fn run() {
             p2p::copy_files_to_directory,
             p2p::start_native_file_drag,
             p2p::pick_files_and_folders_native,
+            p2p::read_local_image_as_data_url,
             p2p::get_fs_quick_roots,
             p2p::list_fs_entries,
             cloud_room::cloud_get_status,
@@ -683,6 +822,7 @@ pub fn run() {
             cloud_room::cloud_leave_room,
             cloud_room::cloud_send_clipboard,
             cloud_room::cloud_send_file,
+            cloud_room::verify_transfer_batch,
             cloud_room::diagnose_network_and_relays,
             s3_relay::cloud_test_custom_relay,
             storage::load_capture_history,
@@ -697,6 +837,7 @@ pub fn run() {
             settings::get_app_settings,
             settings::save_app_settings,
             logger::get_app_logs,
+            logger::append_frontend_log,
             logger::clear_app_logs,
             logger::export_app_logs_text,
             logger::save_text_file,
@@ -717,16 +858,30 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&stage_dir);
 
             for url in urls {
-                // Handle iOS Shortcuts custom URL scheme: cineecatch://capture-clip | cineecatch://capture-full (Item #1)
+                // Handle custom URL scheme: cineecatch://share-import | cineecatch://capture-clip | cineecatch://capture-full
                 if url.scheme().eq_ignore_ascii_case("cineecatch") {
                     let host = url.host_str().unwrap_or("").to_lowercase();
                     let path_seg = url.path().trim_matches('/').to_lowercase();
+                    if host.contains("share") || path_seg.contains("share") {
+                        #[cfg(target_os = "ios")]
+                        {
+                            let ext_files = drain_ios_share_extension_items(app_handle);
+                            staged_paths.extend(ext_files);
+                        }
+                        continue;
+                    }
                     let action = if host.contains("full") || path_seg.contains("full") {
                         "full"
                     } else {
                         "clip"
                     };
-                    logger::log_info("intake", format!("Received cineecatch:// shortcut action: {}", action));
+                    logger::log_info(
+                        "intake",
+                        logger::bi(
+                            format!("收到快捷指令回调动作：{}", action),
+                            format!("Received cineecatch:// shortcut action: {}", action),
+                        ),
+                    );
                     if let Some(pending) = app_handle.try_state::<Arc<PendingShortcutAction>>() {
                         *pending.0.write() = Some(action.to_string());
                     }
@@ -756,11 +911,23 @@ pub fn run() {
                 if let Some(src_path) = raw_path {
                     if src_path.exists() {
                         if let Some(staged) = stage_shared_file_overwrite(&stage_dir, &src_path) {
-                            logger::log_info("intake", format!("Staged incoming shared file: {}", staged));
+                            logger::log_info(
+                                "intake",
+                                logger::bi(
+                                    format!("已暂存外部传入文件：{}", staged),
+                                    format!("Staged incoming shared file: {}", staged),
+                                ),
+                            );
                             staged_paths.push(staged);
                         } else {
                             let s = src_path.to_string_lossy().to_string();
-                            logger::log_warn("intake", format!("Copy failed, using direct shared path: {}", s));
+                            logger::log_warn(
+                                "intake",
+                                logger::bi(
+                                    format!("复制暂存失败，直接使用原路径：{}", s),
+                                    format!("Copy failed, using direct shared path: {}", s),
+                                ),
+                            );
                             staged_paths.push(s);
                         }
                     }
@@ -821,14 +988,17 @@ pub fn register_desktop_capture_shortcut(
             if event.state() == ShortcutState::Released {
                 let handle = h.clone();
                 let cs = cap_state.clone();
-                let hide = handle
+                let (hide, mon_id) = handle
                     .try_state::<Arc<SettingsState>>()
-                    .map(|s| s.get().hide_main_on_capture)
-                    .unwrap_or(true);
+                    .map(|s| {
+                        let cfg = s.get();
+                        (cfg.hide_main_on_capture, cfg.capture_monitor_id)
+                    })
+                    .unwrap_or((true, None));
                 // Always invoke trigger_region_capture_flow directly from Rust (same deterministic path whether
-                // hide_main_on_capture is ON or OFF; avoids WebView2 occlusion throttling & Win11 focus quirks!)
+                // hide_main_on_capture is ON or OFF; respects user's Settings display selection!)
                 tauri::async_runtime::spawn(async move {
-                    let _ = capture::trigger_region_capture_flow(handle, cs, None, hide).await;
+                    let _ = capture::trigger_region_capture_flow(handle, cs, mon_id, hide).await;
                 });
             }
         })
@@ -954,8 +1124,11 @@ fn setup_desktop_features(
                     "capture" => {
                         let h = app_handle.clone();
                         let cs = tray_cap_state.clone();
+                        let mon_id = h
+                            .try_state::<Arc<SettingsState>>()
+                            .and_then(|s| s.get().capture_monitor_id);
                         tauri::async_runtime::spawn(async move {
-                            let _ = capture::trigger_region_capture_flow(h, cs, None, true).await;
+                            let _ = capture::trigger_region_capture_flow(h, cs, mon_id, true).await;
                         });
                     }
                     "whiteboard" => {
@@ -1017,9 +1190,12 @@ fn setup_desktop_features(
             Err(e) => {
                 logger::log_warn(
                     "tray",
-                    format!(
-                        "System tray icon init unavailable ({}); closing window will minimize to taskbar instead",
-                        e
+                    logger::bi(
+                        format!("系统托盘图标暂不可用（{}），关闭窗口时将自动最小化到任务栏", e),
+                        format!(
+                            "System tray icon init unavailable ({}); closing window will minimize to taskbar instead",
+                            e
+                        ),
                     ),
                 );
             }

@@ -1149,6 +1149,8 @@ fn collect_snap_rects_macos(
             dict: *const c_void,
             rect: *mut CGRect,
         ) -> bool;
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -1208,9 +1210,25 @@ fn collect_snap_rects_macos(
     }
 
     let mut rects = Vec::new();
-    let sf = scale_factor.max(1.0);
-    let mon_x_pts = mon_x_phys as f64 / sf as f64;
-    let mon_y_pts = mon_y_phys as f64 / sf as f64;
+    // Derive exact points-to-pixels scale from live CoreGraphics display bounds so 1x Intel Mac & 2x Retina/Scaled displays NEVER misalign! (v0.42.0 Item #7)
+    let (pts_scale_x, pts_scale_y) = unsafe {
+        let main_b = CGDisplayBounds(CGMainDisplayID());
+        let fallback_sf = scale_factor.max(1.0) as f64;
+        if mon_x_phys == 0 && mon_y_phys == 0 && main_b.size.width >= 320.0 && main_b.size.height >= 240.0 {
+            let sx = mon_w as f64 / main_b.size.width;
+            let sy = mon_h as f64 / main_b.size.height;
+            if (0.5..=4.0).contains(&sx) && (0.5..=4.0).contains(&sy) {
+                (sx, sy)
+            } else {
+                (fallback_sf, fallback_sf)
+            }
+        } else {
+            (fallback_sf, fallback_sf)
+        }
+    };
+    let mon_x_pts = mon_x_phys as f64 / pts_scale_x;
+    let mon_y_pts = mon_y_phys as f64 / pts_scale_y;
+    let sf = pts_scale_x as f32;
 
     unsafe {
         let info_list = CGWindowListCopyWindowInfo(
@@ -1236,7 +1254,7 @@ fn collect_snap_rects_macos(
                     continue;
                 }
 
-                // Filter out invisible / high-overlay system layers (keep normal windows 0..=25)
+                // Keep normal app windows (0..=25) plus popovers/sheets/floating toolbars up to layer 100
                 let mut layer: i32 = 0;
                 let layer_val = CFDictionaryGetValue(dict, k_layer);
                 if !layer_val.is_null() {
@@ -1246,7 +1264,7 @@ fn collect_snap_rects_macos(
                         &mut layer as *mut i32 as *mut c_void,
                     );
                 }
-                if !(0..=25).contains(&layer) {
+                if !(0..=100).contains(&layer) {
                     continue;
                 }
 
@@ -1273,7 +1291,7 @@ fn collect_snap_rects_macos(
                 if !CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut cg_rect) {
                     continue;
                 }
-                if cg_rect.size.width < 24.0 || cg_rect.size.height < 20.0 {
+                if cg_rect.size.width < 20.0 || cg_rect.size.height < 18.0 {
                     continue;
                 }
 
@@ -1284,10 +1302,10 @@ fn collect_snap_rects_macos(
                 }
 
                 // Convert global macOS display points into monitor-local physical pixels
-                let rx_f = ((cg_rect.origin.x - mon_x_pts) * sf as f64) as f32;
-                let ry_f = ((cg_rect.origin.y - mon_y_pts) * sf as f64) as f32;
-                let rw_f = (cg_rect.size.width * sf as f64) as f32;
-                let rh_f = (cg_rect.size.height * sf as f64) as f32;
+                let rx_f = ((cg_rect.origin.x - mon_x_pts) * pts_scale_x) as f32;
+                let ry_f = ((cg_rect.origin.y - mon_y_pts) * pts_scale_y) as f32;
+                let rw_f = (cg_rect.size.width * pts_scale_x) as f32;
+                let rh_f = (cg_rect.size.height * pts_scale_y) as f32;
 
                 let x = rx_f.max(0.0).min(mon_w as f32);
                 let y = ry_f.max(0.0).min(mon_h as f32);
@@ -1296,15 +1314,20 @@ fn collect_snap_rects_macos(
                 let w = x2 - x;
                 let h = y2 - y;
 
-                if w < 24.0 || h < 20.0 {
+                if w < 20.0 || h < 18.0 {
                     continue;
                 }
 
-                // Skip invisible full-screen macOS system/wallpaper/backdrop windows so real app windows underneath snap cleanly! (v0.41.0 Item #6)
+                // Skip invisible full-screen macOS system/wallpaper/backdrop windows so real app windows underneath snap cleanly!
                 let is_fullscreen_sys = w >= mon_w as f32 * 0.96 && h >= mon_h as f32 * 0.92;
                 if matches!(
                     owner.as_str(),
-                    "Window Server" | "Wallpaper" | "Control Center" | "Notification Center"
+                    "Window Server"
+                        | "Wallpaper"
+                        | "Control Center"
+                        | "Notification Center"
+                        | "SystemUIServer"
+                        | "Spotlight"
                 ) && (is_fullscreen_sys || layer == 0)
                 {
                     continue;
@@ -1323,21 +1346,40 @@ fn collect_snap_rects_macos(
                 } else {
                     "Window".to_string()
                 };
-                let kind = if owner == "Dock" || owner == "Window Server" || layer >= 20 {
+                let kind = if owner == "Dock" || owner == "Window Server" || layer == 24 || layer == 25 {
                     "taskbar"
+                } else if layer > 0 && w < mon_w as f32 * 0.65 && h < mon_h as f32 * 0.65 {
+                    // Floating toolbar / sheet / popover sub-region
+                    "element"
                 } else {
                     "window"
                 };
 
-                // Push ONLY clean WHOLE WINDOWS in exact front-to-back Z-order (never shadow them with Titlebar/Content splits!)
+                // Push WHOLE WINDOW in exact front-to-back Z-order
                 rects.push(SnapRect {
                     x,
                     y,
                     width: w,
                     height: h,
-                    label,
+                    label: label.clone(),
                     kind: kind.to_string(),
                 });
+
+                // Also add a crisp Titlebar / Toolbar sub-region (top 36pt, strictly < 24% height!) so BOTH whole-window
+                // AND window sub-region auto-snap work smoothly on Intel & Apple Silicon Macs without shadowing the whole window! (v0.42.0 Item #7)
+                if kind == "window" && w >= 220.0 * sf && h >= 180.0 * sf {
+                    let tb_h = (36.0 * sf).min(h * 0.22);
+                    if tb_h >= 20.0 {
+                        rects.push(SnapRect {
+                            x,
+                            y,
+                            width: w,
+                            height: tb_h,
+                            label: format!("{} · 标题栏", label),
+                            kind: "element".to_string(),
+                        });
+                    }
+                }
                 win_added += 1;
             }
 
@@ -1349,6 +1391,22 @@ fn collect_snap_rects_macos(
             CFRelease(info_list);
         }
     }
+
+    crate::logger::log_info(
+        "capture",
+        crate::logger::bi(
+            format!(
+                "macOS 窗口智能吸附就绪：共采集 {} 个窗口/区域矩形（缩放系数 {:.2}x）",
+                rects.len(),
+                sf
+            ),
+            format!(
+                "macOS smart snap ready: collected {} window/region rects (scale {:.2}x)",
+                rects.len(),
+                sf
+            ),
+        ),
+    );
 
     // Include macOS top Menu Bar as snap target
     rects.push(SnapRect {
@@ -1835,12 +1893,24 @@ pub async fn trigger_region_capture_flow(
         }
 
         let app_for_snap = app.clone();
-        // When user selects Split (-1) or Merged (-2) multi-display mode, Region Capture spans ALL monitors
-        // so user can draw a crop box freely on ANY monitor or across monitor seams!
-        let effective_monitor_id = if monitor_id == Some(-1) {
-            Some(-2)
-        } else {
-            monitor_id
+        // v0.42.0 Item #5: Respect user's Settings monitor selection for BOTH Fullscreen AND Region Capture!
+        // When Settings has no explicit monitor yet (None) and >1 displays exist, default to Multi-Monitor Merged (-2)
+        // so user can freely snap & draw across multiple screens!
+        let persisted_mon = app
+            .try_state::<Arc<crate::settings::SettingsState>>()
+            .and_then(|s| s.get().capture_monitor_id);
+        let requested_mon = monitor_id.or(persisted_mon);
+        let effective_monitor_id = match requested_mon {
+            Some(-1) | Some(-2) => Some(-2),
+            Some(id) if id > 0 => Some(id),
+            _ => {
+                // Auto: multi-display defaults to Merged (-2) for seamless cross-monitor region capture
+                let multi = app
+                    .available_monitors()
+                    .map(|m| m.len() > 1)
+                    .unwrap_or(false);
+                if multi { Some(-2) } else { None }
+            }
         };
         let snap_res = match tokio::time::timeout(
             Duration::from_secs(6),
@@ -1903,7 +1973,7 @@ pub async fn trigger_region_capture_flow(
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .shadow(false)
-                .resizable(false)
+                .resizable(true)
                 .visible(false)
                 .focused(false)
                 .build()
@@ -1924,6 +1994,18 @@ pub async fn trigger_region_capture_flow(
                                 cb_attribute: u32,
                             ) -> i32;
                         }
+                        #[link(name = "user32")]
+                        extern "system" {
+                            fn SetWindowPos(
+                                hwnd: *mut std::ffi::c_void,
+                                hwnd_insert_after: *mut std::ffi::c_void,
+                                x: i32,
+                                y: i32,
+                                cx: i32,
+                                cy: i32,
+                                u_flags: u32,
+                            ) -> i32;
+                        }
                         let disable: i32 = 1;
                         unsafe {
                             let _ = DwmSetWindowAttribute(
@@ -1931,6 +2013,16 @@ pub async fn trigger_region_capture_flow(
                                 3,
                                 &disable as *const i32 as *const std::ffi::c_void,
                                 std::mem::size_of::<i32>() as u32,
+                            );
+                            // Enforce exact multi-monitor bounding box via SetWindowPos so Windows never clamps to 1 display! (v0.42.0 Item #5)
+                            let _ = SetWindowPos(
+                                hwnd.0 as *mut std::ffi::c_void,
+                                (-1isize) as *mut std::ffi::c_void,
+                                mon_x,
+                                mon_y,
+                                phys_w as i32,
+                                phys_h as i32,
+                                0x0010, // SWP_NOACTIVATE
                             );
                         }
                     }
@@ -2003,10 +2095,12 @@ pub async fn trigger_region_capture_flow(
             Err(_) => return Err("创建截图叠加窗口超时".to_string()),
         }
 
-        // Start native 60fps OS cursor tracker on Windows so hover auto-snap & 12x loupe respond
-        // instantaneously with ZERO click required even before WebView2 fires its first DOM pointermove! (v0.34.0 Item #3)
+        // Start native 60fps OS cursor tracker on Windows & macOS so hover auto-snap & 12x loupe respond
+        // instantaneously with ZERO click required even before WebView fires its first DOM pointermove! (v0.42.0 Item #7)
         #[cfg(target_os = "windows")]
         spawn_windows_cursor_tracker(app.clone(), mon_x, mon_y);
+        #[cfg(target_os = "macos")]
+        spawn_macos_cursor_tracker(app.clone(), mon_x, mon_y, sf as f32);
 
         // Fallback safety show in case frontend paint signal is delayed > 900ms
         let fallback_app = app.clone();
@@ -2103,6 +2197,56 @@ fn spawn_windows_cursor_tracker(app: AppHandle, mon_x: i32, mon_y: i32) {
     });
 }
 
+#[cfg(target_os = "macos")]
+fn spawn_macos_cursor_tracker(app: AppHandle, mon_x: i32, mon_y: i32, sf: f32) {
+    tauri::async_runtime::spawn(async move {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGPoint {
+            x: f64,
+            y: f64,
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGEventCreate(source: *const std::ffi::c_void) -> *const std::ffi::c_void;
+            fn CGEventGetLocation(event: *const std::ffi::c_void) -> CGPoint;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFRelease(cf: *const std::ffi::c_void);
+        }
+        let scale = sf.max(1.0) as f64;
+        let started = std::time::Instant::now();
+        let mut last_x = i32::MIN;
+        let mut last_y = i32::MIN;
+        while started.elapsed() < Duration::from_secs(300) {
+            let Some(overlay) = app.get_webview_window("capture-overlay") else {
+                break;
+            };
+            let pt_opt = unsafe {
+                let ev = CGEventCreate(std::ptr::null());
+                if !ev.is_null() {
+                    let p = CGEventGetLocation(ev);
+                    CFRelease(ev);
+                    Some(p)
+                } else {
+                    None
+                }
+            };
+            if let Some(p) = pt_opt {
+                let px = (p.x * scale).round() as i32 - mon_x;
+                let py = (p.y * scale).round() as i32 - mon_y;
+                if px != last_x || py != last_y {
+                    last_x = px;
+                    last_y = py;
+                    let _ = overlay.emit("capture://cursor", (px, py));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+    });
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn activate_capture_overlay(app: AppHandle) {
     let Some(overlay) = app.get_webview_window("capture-overlay") else {
@@ -2118,6 +2262,43 @@ async fn activate_capture_overlay(app: AppHandle) {
     post_cancel_mode_win(&app);
 
     let _ = overlay.show();
+
+    #[cfg(target_os = "macos")]
+    {
+        // Activate app & make overlay key window on the macOS Main Thread so mouse hover & Escape work immediately without clicking! (v0.42.0 Item #7)
+        let app_mac = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            use std::ffi::{c_char, c_void};
+            extern "C" {
+                fn objc_getClass(name: *const c_char) -> *mut c_void;
+                fn sel_registerName(str: *const c_char) -> *mut c_void;
+                fn objc_msgSend(receiver: *mut c_void, sel: *mut c_void, ...) -> *mut c_void;
+            }
+            unsafe {
+                let ns_app_cls = objc_getClass(b"NSApplication\0".as_ptr() as *const c_char);
+                if !ns_app_cls.is_null() {
+                    let sel_shared = sel_registerName(b"sharedApplication\0".as_ptr() as *const c_char);
+                    let ns_app = objc_msgSend(ns_app_cls, sel_shared);
+                    if !ns_app.is_null() {
+                        let sel_act = sel_registerName(b"activateIgnoringOtherApps:\0".as_ptr() as *const c_char);
+                        let msg_bool: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
+                            std::mem::transmute(objc_msgSend as *const c_void);
+                        msg_bool(ns_app, sel_act, 1);
+                    }
+                }
+                if let Some(ov) = app_mac.get_webview_window("capture-overlay") {
+                    if let Ok(ns_win) = ov.ns_window() {
+                        if !ns_win.is_null() {
+                            let sel_mk = sel_registerName(b"makeKeyAndOrderFront:\0".as_ptr() as *const c_char);
+                            let msg_id: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                                std::mem::transmute(objc_msgSend as *const c_void);
+                            msg_id(ns_win, sel_mk, std::ptr::null_mut());
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     #[cfg(target_os = "windows")]
     if let Ok(hwnd) = overlay.hwnd() {

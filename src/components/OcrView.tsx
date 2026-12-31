@@ -1,4 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   ClipboardCheck,
   ClipboardPaste,
@@ -12,6 +14,7 @@ import {
   Send,
   Trash2,
   WrapText,
+  X,
 } from "lucide-react";
 import type {
   AiOcrConfig,
@@ -23,24 +26,48 @@ import {
   copyTextToClipboard,
   formatCineeCatchFilename,
   getOcrCapabilities,
+  isTauriRuntime,
   ocrRecognizeAi,
   ocrRecognizeNative,
   ocrRecognizeWasm,
   pickLocalImageAsDataUrl,
   readImageFromClipboard,
+  readLocalImageAsDataUrl,
   saveImageWithDialog,
   saveTextWithDialog,
 } from "../services/tauriBridge";
 import { getText } from "../i18n";
 
+const OCR_IMAGE_EXTS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "webp",
+  "bmp",
+  "gif",
+  "heic",
+  "heif",
+  "tif",
+  "tiff",
+]);
+
+function isImageFilePath(p: string): boolean {
+  const clean = (p || "").trim();
+  const dot = clean.lastIndexOf(".");
+  if (dot < 0) return false;
+  return OCR_IMAGE_EXTS.has(clean.slice(dot + 1).toLowerCase());
+}
+
 interface OcrViewProps {
   lang: LangCode;
+  isVisible?: boolean;
   sourceImage: string | null;
   autoRunTrigger: number;
   onSetSourceImage: (dataUrl: string | null) => void;
   onSendImageToWhiteboard?: (dataUrl: string) => void;
   onSendImageToAirSync?: (dataUrl: string) => void;
   onSendTextToAirSync: (text: string) => void;
+  onImportFilesToAirSync?: (paths: string[]) => void;
   onToast: (msg: string, kind?: "success" | "error" | "info") => void;
 }
 
@@ -82,12 +109,14 @@ function loadOcrPrefs(): {
 
 export const OcrView: React.FC<OcrViewProps> = ({
   lang,
+  isVisible = true,
   sourceImage,
   autoRunTrigger,
   onSetSourceImage,
   onSendImageToWhiteboard,
   onSendImageToAirSync,
   onSendTextToAirSync,
+  onImportFilesToAirSync,
   onToast,
 }) => {
   const t = getText(lang);
@@ -102,6 +131,12 @@ export const OcrView: React.FC<OcrViewProps> = ({
   const [ocrResult, setOcrResult] = useState<OcrResultPayload | null>(null);
   const [editableText, setEditableText] = useState("");
   const [editingResult, setEditingResult] = useState(false);
+  const [ocrDropHover, setOcrDropHover] = useState(false);
+  const [nonImageDropConfirm, setNonImageDropConfirm] = useState<string[] | null>(
+    null
+  );
+  const isVisibleRef = useRef(isVisible);
+  isVisibleRef.current = isVisible;
   const [imgCtxMenu, setImgCtxMenu] = useState<{ x: number; y: number } | null>(
     null
   );
@@ -156,6 +191,61 @@ export const OcrView: React.FC<OcrViewProps> = ({
     return () =>
       window.removeEventListener("cineecatch://ocr-settings-changed", syncPrefs);
   }, []);
+
+  // v0.42.0 Item #15: Smart Drag-and-Drop onto OCR tab!
+  // - Image file -> import directly into OCR image box & recognize (identical to clicking "Select Image")
+  // - Non-image file(s) -> prompt user to confirm importing into AirSync; on confirm switch to AirSync & stage!
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (disposed || !isVisibleRef.current) return;
+        const payload = event.payload;
+        if (payload.type === "leave") {
+          setOcrDropHover(false);
+          return;
+        }
+        if (payload.type === "over" || payload.type === "enter") {
+          setOcrDropHover(true);
+          return;
+        }
+        if (payload.type === "drop") {
+          setOcrDropHover(false);
+          const droppedPaths = payload.paths || [];
+          if (droppedPaths.length === 0) return;
+          const imgPath = droppedPaths.find((p) => isImageFilePath(p));
+          if (imgPath && droppedPaths.every((p) => isImageFilePath(p))) {
+            try {
+              const { dataUrl, name } = await readLocalImageAsDataUrl(imgPath);
+              onSetSourceImage(dataUrl);
+              onToast(
+                lang === "zh"
+                  ? `已导入待识别图像：${name}`
+                  : `Loaded OCR image: ${name}`,
+                "info"
+              );
+              void runOcr(dataUrl);
+            } catch (err) {
+              onToast(String(err), "error");
+            }
+          } else {
+            setNonImageDropConfirm(droppedPaths);
+          }
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lang, engineMode, wasmLang, aiCfg]);
 
   useEffect(() => {
     // Only auto-run OCR when autoRunTrigger genuinely increments AND image hasn't already been recognized! (Item #8)
@@ -312,7 +402,7 @@ export const OcrView: React.FC<OcrViewProps> = ({
         </button>
 
         <div
-          className="ocr-image-box"
+          className={`ocr-image-box ${ocrDropHover ? "ocr-drop-active" : ""}`}
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -656,6 +746,69 @@ export const OcrView: React.FC<OcrViewProps> = ({
           </button>
         </div>
       )}
+
+      {/* Non-image drop confirmation modal -> optional jump to AirSync (v0.42.0 Item #15) */}
+      {nonImageDropConfirm &&
+        createPortal(
+          <div
+            className="modal-backdrop"
+            onClick={() => setNonImageDropConfirm(null)}
+          >
+            <div
+              className="glass-card ocr-drop-confirm-modal"
+              style={{ maxWidth: 420, padding: "18px 20px" }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="card-header-bar" style={{ marginBottom: 10 }}>
+                <h3 style={{ display: "flex", alignItems: "center", gap: 6, margin: 0, fontSize: 15 }}>
+                  <Send size={16} className="accent-icon" />
+                  {lang === "zh" ? "导入至隔空快传？" : "Import to AirSync?"}
+                </h3>
+                <button
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setNonImageDropConfirm(null)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <p style={{ margin: "0 0 14px", fontSize: 13, lineHeight: 1.55, color: "var(--text-secondary)" }}>
+                {lang === "zh"
+                  ? `拖入的 ${nonImageDropConfirm.length} 个项目不是可识别的图像格式（${nonImageDropConfirm
+                      .slice(0, 2)
+                      .map((p) => p.split(/[\\/]/).pop() || p)
+                      .join("、")}${
+                      nonImageDropConfirm.length > 2 ? " 等" : ""
+                    }），是否将其导入「隔空快传」并自动切换过去？`
+                  : `Dropped ${nonImageDropConfirm.length} non-image item(s) (${nonImageDropConfirm
+                      .slice(0, 2)
+                      .map((p) => p.split(/[\\/]/).pop() || p)
+                      .join(", ")}${
+                      nonImageDropConfirm.length > 2 ? "..." : ""
+                    }). Switch to AirSync and stage them for transfer?`}
+              </p>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                <button
+                  className="btn btn-sm btn-outline"
+                  onClick={() => setNonImageDropConfirm(null)}
+                >
+                  {lang === "zh" ? "取消" : "Cancel"}
+                </button>
+                <button
+                  className="btn btn-sm btn-primary"
+                  onClick={() => {
+                    const files = nonImageDropConfirm;
+                    setNonImageDropConfirm(null);
+                    onImportFilesToAirSync?.(files);
+                  }}
+                >
+                  <Send size={13} />{" "}
+                  {lang === "zh" ? "导入到隔空快传" : "Send to AirSync"}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

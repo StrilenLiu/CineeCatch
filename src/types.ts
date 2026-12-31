@@ -46,6 +46,17 @@ export interface AppSettings {
   custom_s3_secret_key?: string;
   max_history_display?: number;
   hide_offline_peers?: boolean;
+  quick_ocr_popup?: boolean;
+  capture_monitor_id?: number | null;
+}
+
+export interface BatchVerifyResult {
+  supported: boolean;
+  ok: boolean;
+  expected_count: number;
+  verified_count: number;
+  missing_indices: number[];
+  mismatched_indices: number[];
 }
 
 export interface AppCacheStats {

@@ -621,14 +621,14 @@ export const CaptureHubView: React.FC<CaptureHubViewProps> = ({
           </div>
         )}
 
-        {/* iOS Shortcuts Linkage Helper (Item #1) */}
+        {/* iOS Shortcuts Linkage Helper (v0.42.0 Item #17: concise single-line hint) */}
         {platform.os === "ios" && (
           <div className="ios-shortcut-helper" style={{ marginTop: 10 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <span className="muted-text" style={{ fontSize: 12 }}>
                 {lang === "zh"
-                  ? "iOS 快捷指令联动截屏（开启上方「截屏时隐藏窗口」即自动调用）"
-                  : "iOS Shortcuts Capture Linkage (auto-runs when Hide Window is ON)"}
+                  ? "全屏截图可使用iOS系统截屏快捷键"
+                  : "Use iOS system screenshot shortcut for fullscreen capture"}
               </span>
               <div style={{ display: "flex", gap: 6 }}>
                 <button

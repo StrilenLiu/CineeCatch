@@ -130,7 +130,7 @@ export const I18N = {
       pushClipSub: "强制推送当前文本、富文本、图像或文件，并写入收发记录",
       sendFileTitle: "发送照片或文件",
       sendFileSub: "点击选择或直接拖拽文件/文件夹至此发送至已勾选设备",
-      targetDirTitle: "目标保存目录",
+      targetDirTitle: "对方接收保存目录",
       targetDirDefault: "默认目录",
       targetDirAdd: "新建目录标签",
       targetDirPlaceholder: "输入目标设备路径或子目录（如 D:\\Work\\Shots 或 Photos）",
@@ -362,7 +362,7 @@ export const I18N = {
       sendFileTitle: "Send Photos or Files",
       sendFileSub:
         "Click to pick or drag & drop files/folders here to send to checked peers",
-      targetDirTitle: "Target Save Folder",
+      targetDirTitle: "Peer Receive Folder",
       targetDirDefault: "Default",
       targetDirAdd: "Add Folder",
       targetDirPlaceholder: "Target device path or subfolder (e.g. D:\\Work\\Shots)",

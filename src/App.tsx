@@ -19,6 +19,7 @@ import type {
   ThemeMode,
 } from "./types";
 import {
+  appendFrontendLog,
   clearCaptureHistoryDisk,
   cloudPingPresence,
   DEFAULT_APP_SETTINGS,
@@ -132,7 +133,7 @@ export const App: React.FC = () => {
   // Keep OS window title strictly "CineeCatch v0.41.0" & expose data-lang for CSS layout centering (Item #15)
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.41.0";
+      document.title = "CineeCatch v0.42.0";
       document.documentElement.dataset.lang = lang;
     }
   }, [isCaptureOverlay, lang]);
@@ -149,21 +150,22 @@ export const App: React.FC = () => {
     return () => document.removeEventListener("visibilitychange", syncHidden);
   }, [isCaptureOverlay]);
 
-  // Helper: deduplicate incoming shared file paths by filename so repeated WeChat shares replace stale entries cleanly (Item #15)
+  // Helper: deduplicate incoming shared file paths safely without dropping two different photos that share a generic name! (v0.42.0 Item #14)
   const appendDedupSharedFiles = useCallback((files: string[]) => {
     if (!files || files.length === 0) return;
     setIncomingSharedFiles((prev) => {
       const next = [...prev];
-      for (const f of files) {
-        const fname = (f.split(/[\\/]/).pop() || f).toLowerCase();
-        const filtered = next.filter(
-          (ex) => (ex.split(/[\\/]/).pop() || ex).toLowerCase() !== fname
-        );
-        filtered.push(f);
-        next.length = 0;
-        next.push(...filtered);
-      }
-      return next;
+      const incomingFullSet = new Set(files);
+      // Replace stale exact-same-name entries from PREVIOUS shares, while preserving ALL distinct paths in THIS batch!
+      const incomingNames = new Set(
+        files.map((f) => (f.split(/[\\/]/).pop() || f).toLowerCase())
+      );
+      const keptPrev = next.filter((ex) => {
+        if (incomingFullSet.has(ex)) return false;
+        const exName = (ex.split(/[\\/]/).pop() || ex).toLowerCase();
+        return !incomingNames.has(exName);
+      });
+      return [...keptPrev, ...files];
     });
     // v0.37.0 Item #16: ALWAYS force-switch to AirSync tab whenever external files arrive (even on cold start!)
     setActiveTab("airsync");
@@ -283,6 +285,8 @@ export const App: React.FC = () => {
     (message: string, kind: "success" | "error" | "info" = "info") => {
       const id = Date.now() + Math.random();
       setToasts((prev) => [...prev.slice(-3), { id, message, kind }]);
+      // v0.42.0 Item #16: Record every bottom-right toast balloon into persistent rolling cineecatch.log!
+      appendFrontendLog(kind === "error" ? "ERROR" : "INFO", "toast", message);
       window.setTimeout(() => {
         setToasts((prev) => prev.filter((item) => item.id !== id));
       }, 3200);
@@ -350,6 +354,9 @@ export const App: React.FC = () => {
       setAppSettings(cfg);
       setActiveLang(cfg.language || "zh");
       setActiveTheme(cfg.theme || "dark");
+      if (cfg.capture_monitor_id !== undefined) {
+        setSelectedMonitorId(cfg.capture_monitor_id ?? null);
+      }
     });
 
     // v0.36.0 Item #6: Auto-restore persisted Capture Hub history from local storage on launch!
@@ -729,6 +736,7 @@ export const App: React.FC = () => {
         >
           <OcrView
             lang={lang}
+            isVisible={activeTab === "ocr"}
             sourceImage={ocrImage ?? currentCapture}
             autoRunTrigger={ocrAutoTrigger}
             onSetSourceImage={(img) => {
@@ -746,6 +754,9 @@ export const App: React.FC = () => {
             onSendTextToAirSync={(text) => {
               setStagedP2pText(text);
               setActiveTab("airsync");
+            }}
+            onImportFilesToAirSync={(paths) => {
+              appendDedupSharedFiles(paths);
             }}
             onToast={showToast}
           />
@@ -823,6 +834,9 @@ export const App: React.FC = () => {
           setAppSettings(next);
           setActiveLang(next.language);
           setActiveTheme(next.theme);
+          if (next.capture_monitor_id !== undefined) {
+            setSelectedMonitorId(next.capture_monitor_id ?? null);
+          }
         }}
         onToast={showToast}
       />

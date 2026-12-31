@@ -49,7 +49,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.41.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.42.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>彻底根治 Mac Intel（macOS 11 Big Sur）截图涂鸦画框即蓝屏 &amp; 恢复整窗/区域双向智能吸附</strong>：① 查明旧款 Safari 14 / macOS 11.7 不支持 <code>ctx.roundRect()</code> 导致画框触发 React 异常卸载露底蓝屏，并进一步将全屏截图交互层重构为<strong>纯轻量 SVG 矢量叠加层</strong>（零全屏 2D Canvas，导出时仅对裁剪区离线栅格化），同时用跨平台兼容 <code>arcTo</code> 路径替换 <code>roundRect</code>，从物理层根绝蓝屏；② 为 macOS 补齐 60fps 原生鼠标坐标实时追踪（<code>CGEventGetLocation</code>）、精确 CoreGraphics 缩放换算与窗口激活逻辑，同时恢复<strong>整窗自动吸附</strong>与<strong>标题栏/子区域吸附</strong>（悬停边缘吸整窗、悬停标题栏/子控件吸区域，并支持 <code>Tab</code> 键一键切换整窗 / 区域 / 整屏）；③ 设置窗中的「屏幕」选择现同时对<strong>全屏截图与区域画框截图（含多屏合并跨屏框选与全局快捷键）</strong>生效；④ 设置窗新增独立开关控制「截图快捷图转文是否弹出文字小窗」（不再绑定简洁/标准模式）。
+                  </li>
+                  <li>
+                    <strong>修复 iOS 默认目录无权限报错、修复 iCloud 下载授权直存失效、彻底解决多图传输丢文件 &amp; 新增 iOS 相册多选分享扩展</strong>：① 定位并根治 iOS 升级/重装后容器 UUID 变更导致旧路径 <code>/Containers/Data/Application/旧UUID/Documents</code> 无权限写入的致命 Bug（启动与接收时自动重锚至最新容器目录并清理失效书签）；② 全面升级 iOS iCloud 目录书签写入引擎（使用实时解析的 <code>NSURL.path</code>、失效自动校验与刷新、规避 CloudDocs 隐藏点文件限制直写），彻底修复「iCloud已授权」打勾但未生效的问题，并将 iOS 按钮上移至「对方接收保存目录」标题栏「新建目录标签」左侧；③ 修复 iOS 相册多选同名照片（如 <code>image.jpg</code>）在待推送缓存区被误去重丢图的根因，并新增<strong>端到端批次清单完整性校验协议</strong>（任务收尾快速核对整批文件/文件夹的数量、名称与字节大小，发现缺失自动补发无误后才宣告完成）；④ 新增原生 <strong>iOS 系统分享扩展（Share Extension）</strong>，在 iPhone 相册多选照片/视频后点击「共享」即可直接找到「CineeCatch 妙捕」一键导入快传。
+                  </li>
+                  <li>
+                    <strong>传输中断自动重试、多设备并行独立进度条 + 共享总进度条 &amp; 进度条视觉精修</strong>：① 传输遭遇网络波动或接收方未确认落盘时不再傻等停住，自动执行 <strong>3 轮渐进退避重连重试</strong>（1.5s / 3.5s / 6.0s 并同步触发通道刷新），仅在手动停止或 FAT32/权限等硬错误时立即中止；② 同一组文件同时发给多台已勾选设备时升级为<strong>多设备并行发送</strong>，为每台设备独立展示当前文件进度条与操作按钮，底部汇总<strong>一条共享「多设备总进度」条</strong>，全部设备完成核验后才达到 100%；③ 进度条下方按钮统一为标准系统按钮样式（移除胶囊圆角），并修复 Intel Mac 总进度条左侧丢失圆角的 WebKit 裁剪瑕疵；「目标保存目录」更名为「对方接收保存目录」。
+                  </li>
+                  <li>
+                    <strong>统一双语运行日志（2000 条 + 全部气球通知收录 + 筛选胶囊）、OCR 智能拖拽 &amp; 界面精简</strong>：① 中文模式下日志全中文、英文模式下日志全英文，全面收录右下角气球弹窗提示（<code>[toast]</code>）、系统通知（<code>[notify]</code>）及正常传输/网络里程碑事件，单文件自动滚动保留 2000 条，日志查看窗新增<strong>「全部 / 弹窗提示 / 传输网络 / 仅警告与报错」</strong>筛选胶囊；② 拖拽文件到「图转文字 · 待识别图像」窗时，图像文件自动直接导入并识别，非图像文件弹窗询问是否一键导入并跳转「隔空快传」；③ 设置窗探针标题改为「网络穿透与全球中转节点实测探针」，简洁模式下大幅精简探针结果版面并将完整汇总移至右下角气球提示；iOS 截图快捕提示精简为「全屏截图可使用iOS系统截屏快捷键」。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.41.0</h4>
                 <ul>
                   <li>
                     <strong>彻底修复传输进度条卡片被压缩扁平看不清的布局 Bug</strong>：定位到 <code>.flowing-active-border</code> 新增 <code>overflow: hidden</code> 后在 Flexbox 纵排容器中把 <code>min-height</code> 变为 <code>0</code> 导致卡片被压成一条细线；现已为进度条卡片、实时共享剪贴板与排队列表等统一锁定 <code>flex-shrink: 0</code>，任何记录高度下始终完整饱满展示。
@@ -808,7 +826,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.41.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.42.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Permanent Fix for Intel macOS (Big Sur) Annotation Blue-Screen, Dual Whole-Window / Sub-Region Auto-Snap &amp; Multi-Display Region Capture</strong>: Root-caused the Intel macOS 11.7 blue-screen to Safari 14 lacking <code>ctx.roundRect()</code> (crashing React) plus full-screen Metal 2D canvas pressure; replaced <code>roundRect</code> with universal <code>arcTo</code> and rebuilt the live capture overlay on a pure GPU-safe SVG layer (zero full-screen 2D canvas!). Added 60fps native macOS cursor tracking (<code>CGEventGetLocation</code>) and exact CoreGraphics display bounds scaling to restore instant whole-window and sub-region auto-snapping (with <code>Tab</code> cycling). Display selection in Settings now applies to both Fullscreen and Region Capture (including merged multi-display snipping), and a dedicated Settings toggle now controls whether Capture Quick OCR shows a floating popup or copies silently to clipboard.
+                  </li>
+                  <li>
+                    <strong>Fixed iOS Sandbox Container UUID Permission Error, iCloud Downloads Bookmark Writing, Multi-Photo Drops &amp; Added iOS Share Extension</strong>: Automatically detects and re-anchors stale iOS <code>/Containers/Data/Application/&lt;OLD_UUID&gt;</code> paths after upgrades/reinstalls; upgraded iOS security-scoped bookmark resolution to use live <code>NSURL.path</code>, validate stale/revoked bookmarks honestly, and write cleanly to iCloud Drive Downloads (moving the compact iCloud button up into the Peer Receive Folder header row). Fixed multi-photo duplicate-name dropping in staging and added an end-of-batch <strong>Manifest Verification Protocol</strong> (verifying file count, names/paths, and sizes on Receiver with automatic resend of any missing file). Embedded a native <strong>iOS Share Extension</strong> so CineeCatch appears directly in the iOS Photos multi-select Share Sheet.
+                  </li>
+                  <li>
+                    <strong>Automatic Transfer Retry, Parallel Multi-Device Progress Bars + Shared Overall Bar &amp; Visual Polish</strong>: Transient transfer interruptions now automatically retry up to 3 times with progressive backoff (1.5s / 3.5s / 6.0s) instead of stalling; sending files to multiple checked devices now runs concurrently with dedicated per-device current-file progress bars plus a shared bottom overall bar reaching 100% only after every device finishes. Unified progress control buttons to standard system styling, fixed missing left rounded corner on Intel Mac overall batch bars, and renamed Target Save Folder to Peer Receive Folder.
+                  </li>
+                  <li>
+                    <strong>Unified Bilingual Logs (2,000 Entries + Toast/Notice Capture + Filter Pills), Smart OCR Drag-and-Drop &amp; Compact Probe UI</strong>: Logs strictly match active UI language (full Chinese in ZH / full English in EN), capture all bottom-right toasts (<code>[toast]</code>) and OS notifications (<code>[notify]</code>) in a rolling 2,000-entry file, and provide filter pills in the Log Viewer. Dragging images onto the OCR pane imports &amp; recognizes them directly, while non-image drops offer a 1-click confirmation to import into AirSync. Simplified Compact Mode network probe layout and iOS Capture Hub hint text.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.41.0</h4>
                 <ul>
                   <li>
                     <strong>Fixed Squished Transfer Progress Card</strong>: Adding <code>overflow: hidden</code> on flowing borders previously allowed Flexbox to shrink <code>.transfer-progress-banner</code> vertically when transfer history was long; locked <code>flex-shrink: 0</code> across all top cards and banners so progress cards always render at full height.

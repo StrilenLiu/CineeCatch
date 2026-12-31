@@ -4848,6 +4848,16 @@ html[data-window-hidden="true"] *::after {
   }
 }
 
+.prog-track,
+.prog-track-batch {
+  height: 6px !important;
+  border-radius: 99px !important;
+  overflow: hidden !important;
+  isolation: isolate;
+  -webkit-mask-image: -webkit-radial-gradient(white, black);
+  transform: translateZ(0);
+}
+
 .prog-fill,
 .prog-fill-flowing,
 .prog-fill-batch {
@@ -4856,6 +4866,9 @@ html[data-window-hidden="true"] *::after {
   border-radius: 99px !important;
   background: transparent !important;
   animation: none !important;
+  isolation: isolate;
+  -webkit-mask-image: -webkit-radial-gradient(white, black);
+  clip-path: inset(0 round 99px);
 }
 
 /* v0.38.0 Screenshots #2 & #3 Fix: 100% symmetric seamless palindrome flowing gradient on ALL progress bars
@@ -6238,4 +6251,95 @@ button[data-drop-zone="send-files"].drop-active {
   .full-history-list-body {
     padding: 10px 2px 6px !important;
   }
+}
+
+/* v0.42.0 Item #9: Multi-device shared bottom overall progress bar */
+.multi-device-overall-banner {
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+  border-color: rgba(79, 140, 255, 0.35);
+}
+
+/* v0.42.0 Item #11: iOS iCloud authorization button in target-dir header row */
+.target-dir-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ios-icloud-hdr-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.ios-icloud-hdr-btn.bound {
+  border-color: rgba(52, 211, 153, 0.48) !important;
+  color: #34d399 !important;
+  background: rgba(16, 185, 129, 0.1) !important;
+}
+
+@media (max-width: 390px) {
+  .ios-icloud-hdr-btn .ios-icloud-prefix {
+    display: none;
+  }
+}
+
+/* v0.42.0 Item #15: OCR drag-drop active highlight */
+.ocr-image-box.ocr-drop-active {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 2px rgba(79, 140, 255, 0.35), inset 0 0 18px rgba(79, 140, 255, 0.14);
+}
+
+/* v0.42.0 Item #16: Diagnostic Log Viewer filter pills */
+.log-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 0 2px 10px;
+  flex-shrink: 0;
+}
+
+.log-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-sunken);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.log-filter-pill:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.log-filter-pill.active {
+  border-color: var(--accent);
+  background: rgba(79, 140, 255, 0.16);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.log-filter-cnt {
+  font-size: 10.5px;
+  opacity: 0.78;
+}
+
+/* v0.42.0 Item #2: Pure SVG capture overlay ensures zero full-screen Metal 2D canvas on Intel Mac Big Sur */
+.overlay-svg {
+  display: block;
+  touch-action: none;
 }

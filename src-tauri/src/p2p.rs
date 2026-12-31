@@ -412,6 +412,43 @@ pub struct LanPullEntry {
     pub created_at: Instant,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommittedBatchFile {
+    pub file_name: String,
+    #[serde(default)]
+    pub rel_path: Option<String>,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    pub saved_path: String,
+    #[serde(skip)]
+    pub recorded_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchVerifyItem {
+    pub file_name: String,
+    #[serde(default)]
+    pub rel_path: Option<String>,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchVerifyRequest {
+    pub batch_id: String,
+    pub expected_files: Vec<BatchVerifyItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchVerifyResult {
+    pub supported: bool,
+    pub ok: bool,
+    pub expected_count: usize,
+    pub verified_count: usize,
+    pub missing_indices: Vec<usize>,
+    pub mismatched_indices: Vec<usize>,
+}
+
 pub struct P2pState {
     pub profile: RwLock<LocalDeviceProfile>,
     peers: RwLock<HashMap<String, PeerEntry>>,
@@ -434,6 +471,8 @@ pub struct P2pState {
     pub incoming_progress: RwLock<HashMap<String, (u64, u64, u64, bool)>>,
     /// Reverse LAN Pull staging store so firewall-blocked receivers (e.g. Win10) can pull directly from sender at Gigabit LAN speed!
     pub lan_pulls: RwLock<HashMap<String, LanPullEntry>>,
+    /// Receiver-side committed batch manifest store for end-of-batch verification (count, names, sizes) (v0.42.0 Item #14)
+    pub batch_commits: RwLock<HashMap<String, Vec<CommittedBatchFile>>>,
     pub settings_state: Arc<SettingsState>,
     pub app_handle: AppHandle,
 }
@@ -602,6 +641,54 @@ pub fn resolve_default_save_dir(app_handle: &AppHandle) -> PathBuf {
     }
 }
 
+/// Re-anchor a stale iOS sandbox container path (`/private/var/mobile/Containers/Data/Application/<OLD_UUID>/Documents/...`)
+/// onto the LIVE application container root after an iOS upgrade or Sideloadly reinstall! (v0.42.0 Item #18)
+pub fn reanchor_ios_container_path_with_live_doc(
+    raw: &str,
+    live_doc_dir: &Path,
+) -> Option<PathBuf> {
+    const MARKER: &str = "/Containers/Data/Application/";
+    let raw_trimmed = raw.trim();
+    let idx = raw_trimmed.find(MARKER)?;
+    let after_marker = &raw_trimmed[idx + MARKER.len()..];
+    let (old_uuid, rest_after_uuid) = match after_marker.find('/') {
+        Some(pos) => (&after_marker[..pos], &after_marker[pos + 1..]),
+        None => (after_marker, ""),
+    };
+    if old_uuid.is_empty() {
+        return None;
+    }
+    let live_str = live_doc_dir.to_string_lossy();
+    let live_container_root = if let Some(l_idx) = live_str.find(MARKER) {
+        let l_after = &live_str[l_idx + MARKER.len()..];
+        let live_uuid = l_after.split('/').next().unwrap_or("");
+        if live_uuid.is_empty() {
+            return None;
+        }
+        if live_uuid.eq_ignore_ascii_case(old_uuid) {
+            // Same container UUID — no re-anchoring needed
+            return None;
+        }
+        PathBuf::from(format!("{}{}", &live_str[..l_idx + MARKER.len()], live_uuid))
+    } else {
+        // Fallback when live_doc_dir doesn't contain the marker (e.g. unit test temp dir)
+        live_doc_dir.parent().unwrap_or(live_doc_dir).to_path_buf()
+    };
+
+    let clean_sub = rest_after_uuid.trim_start_matches('/');
+    if clean_sub.is_empty() {
+        Some(live_doc_dir.to_path_buf())
+    } else {
+        Some(live_container_root.join(clean_sub))
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn reanchor_ios_container_path(app_handle: &AppHandle, raw: &str) -> Option<PathBuf> {
+    let live_doc = app_handle.path().document_dir().ok()?;
+    reanchor_ios_container_path_with_live_doc(raw, &live_doc)
+}
+
 pub fn resolve_user_save_dir(app_handle: &AppHandle, requested: &str) -> Result<PathBuf, String> {
     let trimmed = requested.trim();
     if trimmed.is_empty() {
@@ -610,8 +697,37 @@ pub fn resolve_user_save_dir(app_handle: &AppHandle, requested: &str) -> Result<
 
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
+        // v0.42.0 Item #18: Automatically heal stale iOS sandbox container UUID paths after upgrade/reinstall!
+        #[cfg(target_os = "ios")]
+        if let Some(reanchored) = reanchor_ios_container_path(app_handle, trimmed) {
+            crate::logger::log_info(
+                "storage",
+                crate::logger::bi(
+                    format!(
+                        "检测到 iOS 升级后应用容器 UUID 变更，已自动修正默认保存目录：{}",
+                        reanchored.display()
+                    ),
+                    format!(
+                        "Detected stale iOS sandbox container UUID after upgrade; re-anchored save folder to: {}",
+                        reanchored.display()
+                    ),
+                ),
+            );
+            // Purge any stale "save_dir" bookmark pointing at the old dead sandbox container UUID!
+            let bms = load_ios_bookmarks(app_handle);
+            if let Some((bm_p, _)) = bms.get("save_dir") {
+                if reanchor_ios_container_path(app_handle, bm_p).is_some() {
+                    remove_ios_bookmark(app_handle, "save_dir");
+                }
+            }
+            if std::fs::create_dir_all(&reanchored).is_ok() {
+                return Ok(reanchored);
+            }
+            return Ok(resolve_default_save_dir(app_handle));
+        }
+
         let req_path = PathBuf::from(trimmed);
-        // On iOS, preserve a user-selected Security-Scoped Bookmark folder cleanly (do NOT munge into Documents/private/var/...)!
+        // On iOS, preserve a user-selected external Security-Scoped Bookmark folder cleanly (do NOT munge into Documents/private/var/...)!
         #[cfg(target_os = "ios")]
         if req_path.is_absolute() {
             let norm_req = trimmed.strip_prefix("/private").unwrap_or(trimmed);
@@ -624,6 +740,10 @@ pub fn resolve_user_save_dir(app_handle: &AppHandle, requested: &str) -> Result<
         }
         if req_path.is_absolute() && std::fs::create_dir_all(&req_path).is_ok() {
             return Ok(req_path);
+        }
+        // Never concatenate an unwritable absolute Unix path (e.g. /private/var/...) beneath Documents!
+        if req_path.is_absolute() {
+            return Ok(resolve_default_save_dir(app_handle));
         }
         let clean_rel = trimmed.trim_start_matches('/').trim_start_matches('\\');
         let base = app_handle
@@ -924,9 +1044,57 @@ impl P2pState {
             active_lan_remotes: RwLock::new(HashMap::new()),
             incoming_progress: RwLock::new(HashMap::new()),
             lan_pulls: RwLock::new(HashMap::new()),
+            batch_commits: RwLock::new(HashMap::new()),
             settings_state,
             app_handle,
         })
+    }
+
+    /// Record a committed received file under its batch_id for end-of-batch manifest verification (v0.42.0 Item #14)
+    pub fn record_batch_commit(
+        &self,
+        batch_id: Option<&str>,
+        file_name: &str,
+        rel_path: Option<&str>,
+        size_bytes: u64,
+        sha256: Option<String>,
+        saved_path: String,
+    ) {
+        let Some(bid) = batch_id.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let mut map = self.batch_commits.write();
+        // Prune stale batch records older than 2 hours
+        map.retain(|_, list| {
+            list.last()
+                .and_then(|f| f.recorded_at)
+                .map(|t| t.elapsed() < Duration::from_secs(7200))
+                .unwrap_or(false)
+        });
+        let entry = map.entry(bid.to_string()).or_default();
+        entry.push(CommittedBatchFile {
+            file_name: file_name.to_string(),
+            rel_path: rel_path.map(|s| s.to_string()),
+            size_bytes,
+            sha256,
+            saved_path,
+            recorded_at: Some(Instant::now()),
+        });
+    }
+
+    /// Verify a completed batch manifest against Receiver's actually committed files on disk (v0.42.0 Item #14)
+    pub fn verify_batch_manifest(
+        &self,
+        batch_id: &str,
+        expected: &[BatchVerifyItem],
+    ) -> BatchVerifyResult {
+        let committed = self
+            .batch_commits
+            .read()
+            .get(batch_id)
+            .cloned()
+            .unwrap_or_default();
+        verify_batch_manifest_core(&committed, expected)
     }
 
     pub fn register_lan_pull(
@@ -1295,6 +1463,7 @@ async fn start_http_server(state: Arc<P2pState>) {
         .route("/api/v1/cancel/:id", post(handle_remote_cancel))
         .route("/api/v1/control/:id", post(handle_remote_control))
         .route("/api/v1/transfer-progress/:id", get(handle_transfer_progress))
+        .route("/api/v1/verify-batch", post(handle_verify_batch))
         .route(
             "/api/v1/clipboard",
             post(handle_clipboard_push).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
@@ -1343,6 +1512,135 @@ async fn handle_transfer_progress(
         }))),
         None => Err(StatusCode::NOT_FOUND),
     }
+}
+
+/// Core batch manifest verifier comparing expected file count, names/rel_paths, and exact byte sizes
+/// against Receiver's committed files (tolerant of duplicate-filename suffixes like `_1` when on disk).
+pub fn verify_batch_manifest_core(
+    committed: &[CommittedBatchFile],
+    expected: &[BatchVerifyItem],
+) -> BatchVerifyResult {
+    let mut used = vec![false; committed.len()];
+    let mut missing_indices = Vec::new();
+    let mut mismatched_indices = Vec::new();
+    let mut verified_count = 0usize;
+
+    let norm_name = |s: &str| sanitize_filename(s).to_ascii_lowercase();
+    let norm_rel = |r: Option<&str>| {
+        r.map(|s| s.replace('\\', "/").trim_matches('/').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    };
+    let stem_and_ext = |fname: &str| -> (String, String) {
+        let p = Path::new(fname);
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(fname)
+            .to_ascii_lowercase();
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        (stem, ext)
+    };
+    let name_matches = |exp_name: &str, got_name: &str| -> bool {
+        let en = norm_name(exp_name);
+        let gn = norm_name(got_name);
+        if en == gn {
+            return true;
+        }
+        let (es, ee) = stem_and_ext(&en);
+        let (gs, ge) = stem_and_ext(&gn);
+        ee == ge && gs.starts_with(&format!("{}_", es))
+    };
+
+    for (idx, exp) in expected.iter().enumerate() {
+        let exp_rel = norm_rel(exp.rel_path.as_deref());
+        // Pass 1: exact name/rel + exact byte size match
+        let exact_match = committed.iter().enumerate().position(|(ci, c)| {
+            if used[ci] {
+                return false;
+            }
+            if c.size_bytes != exp.size_bytes {
+                return false;
+            }
+            let rel_ok = match (&exp_rel, norm_rel(c.rel_path.as_deref())) {
+                (Some(er), Some(cr)) => er == &cr,
+                (None, _) => true,
+                _ => false,
+            };
+            rel_ok && name_matches(&exp.file_name, &c.file_name)
+        });
+        if let Some(ci) = exact_match {
+            used[ci] = true;
+            verified_count += 1;
+            continue;
+        }
+
+        // Pass 2: name matches but byte size mismatched!
+        let size_mismatch = committed.iter().enumerate().position(|(ci, c)| {
+            if used[ci] {
+                return false;
+            }
+            name_matches(&exp.file_name, &c.file_name)
+        });
+        if let Some(ci) = size_mismatch {
+            used[ci] = true;
+            mismatched_indices.push(idx);
+        } else {
+            missing_indices.push(idx);
+        }
+    }
+
+    let ok = missing_indices.is_empty() && mismatched_indices.is_empty();
+    BatchVerifyResult {
+        supported: true,
+        ok,
+        expected_count: expected.len(),
+        verified_count,
+        missing_indices,
+        mismatched_indices,
+    }
+}
+
+async fn handle_verify_batch(
+    State(state): State<Arc<P2pState>>,
+    headers: HeaderMap,
+    Json(req): Json<BatchVerifyRequest>,
+) -> Result<Json<BatchVerifyResult>, (StatusCode, String)> {
+    verify_lan_passphrase_auth(&state, &headers, "")?;
+    let res = state.verify_batch_manifest(&req.batch_id, &req.expected_files);
+    if res.ok {
+        crate::logger::log_info(
+            "transfer",
+            crate::logger::bi(
+                format!(
+                    "局域网批次校验通过：批次 {} 共 {}/{} 个文件数量、名称与大小一致",
+                    req.batch_id, res.verified_count, res.expected_count
+                ),
+                format!(
+                    "LAN batch manifest verified: batch {} ({}/{} files matched count, names & sizes)",
+                    req.batch_id, res.verified_count, res.expected_count
+                ),
+            ),
+        );
+    } else {
+        crate::logger::log_warn(
+            "transfer",
+            crate::logger::bi(
+                format!(
+                    "局域网批次校验发现差异：批次 {} 缺失 {:?}、大小不符 {:?}",
+                    req.batch_id, res.missing_indices, res.mismatched_indices
+                ),
+                format!(
+                    "LAN batch manifest mismatch: batch {} missing {:?}, mismatched {:?}",
+                    req.batch_id, res.missing_indices, res.mismatched_indices
+                ),
+            ),
+        );
+    }
+    Ok(Json(res))
 }
 
 /// Reverse LAN Pull streaming endpoint (v0.28.0):
@@ -2236,6 +2534,181 @@ fn save_ios_bookmark(app_handle: &AppHandle, purpose: &str, path: &str, b64: &st
     }
 }
 
+#[cfg(target_os = "ios")]
+fn remove_ios_bookmark(app_handle: &AppHandle, purpose: &str) {
+    let mut map = load_ios_bookmarks(app_handle);
+    if map.remove(purpose).is_some() {
+        if let Ok(json) = serde_json::to_string_pretty(&map) {
+            let _ = std::fs::write(ios_bookmarks_file(app_handle), json);
+        }
+    }
+}
+
+/// Resolve an iOS Security-Scoped Bookmark and execute `write_fn(&live_dest_path)` while security-scoped access is active.
+/// Automatically uses the LIVE resolved `NSURL.path` (survives iCloud File Provider path shifts), refreshes stale bookmarks,
+/// and logs exact bilingual diagnostics if resolution or writing fails! (v0.42.0 Item #18)
+#[cfg(target_os = "ios")]
+fn with_ios_bookmark_dest<F>(
+    app_handle: &AppHandle,
+    key: &str,
+    stored_bm_path: &str,
+    b64: &str,
+    dest: &Path,
+    write_fn: F,
+) -> bool
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+    use std::ffi::CStr;
+
+    let Ok(bm_bytes) = decode_base64_bytes_clean(b64) else {
+        return false;
+    };
+
+    // Extract relative subpath under the stored bookmarked folder so we always write relative to the LIVE resolved NSURL!
+    let dest_str = dest.to_string_lossy();
+    let norm_dest = dest_str.strip_prefix("/private").unwrap_or(&dest_str);
+    let norm_bm = stored_bm_path
+        .strip_prefix("/private")
+        .unwrap_or(stored_bm_path)
+        .trim_end_matches('/');
+    let rel_sub = if let Some(rest) = norm_dest.strip_prefix(&format!("{}/", norm_bm)) {
+        rest.to_string()
+    } else {
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file.bin")
+            .to_string()
+    };
+
+    let (ok, refreshed_opt, err_detail) = unsafe {
+        let ns_data: *mut AnyObject = msg_send![
+            class!(NSData),
+            dataWithBytes: bm_bytes.as_ptr() as *const std::ffi::c_void,
+            length: bm_bytes.len()
+        ];
+        if ns_data.is_null() {
+            return false;
+        }
+        let mut is_stale = Bool::NO;
+        let mut err: *mut AnyObject = std::ptr::null_mut();
+        let url: *mut AnyObject = msg_send![
+            class!(NSURL),
+            URLByResolvingBookmarkData: ns_data,
+            options: 0usize,
+            relativeToURL: std::ptr::null_mut::<AnyObject>(),
+            bookmarkDataIsStale: &mut is_stale as *mut Bool,
+            error: &mut err as *mut *mut AnyObject
+        ];
+        if url.is_null() {
+            let desc = if !err.is_null() {
+                let d: *mut AnyObject = msg_send![err, localizedDescription];
+                if !d.is_null() {
+                    let p: *const std::ffi::c_char = msg_send![d, UTF8String];
+                    if !p.is_null() {
+                        CStr::from_ptr(p).to_string_lossy().to_string()
+                    } else {
+                        "unknown NSError".to_string()
+                    }
+                } else {
+                    "null NSError desc".to_string()
+                }
+            } else {
+                "URLByResolvingBookmarkData returned nil".to_string()
+            };
+            return {
+                crate::logger::log_warn(
+                    "storage",
+                    crate::logger::bi(
+                        format!("iOS 目录书签 [{}] 解析失败（可能因重装已过期，请重新授权）：{}", key, desc),
+                        format!("iOS folder bookmark [{}] failed to resolve (may be invalidated after reinstall; please re-authorize): {}", key, desc),
+                    ),
+                );
+                false
+            };
+        }
+
+        let started: Bool = msg_send![url, startAccessingSecurityScopedResource];
+        let path_ns: *mut AnyObject = msg_send![url, path];
+        let live_base = if !path_ns.is_null() {
+            let ptr: *const std::ffi::c_char = msg_send![path_ns, UTF8String];
+            if !ptr.is_null() {
+                CStr::from_ptr(ptr).to_string_lossy().to_string()
+            } else {
+                stored_bm_path.to_string()
+            }
+        } else {
+            stored_bm_path.to_string()
+        };
+
+        let live_dest = unique_dest_path_preserve_sub(Path::new(&live_base), &rel_sub);
+        if let Some(parent) = live_dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let res = write_fn(&live_dest);
+
+        // Refresh stale bookmark or updated path while security scope is active
+        let mut refreshed: Option<(String, String)> = None;
+        if is_stale.as_bool() || live_base != stored_bm_path {
+            let mut bm_err: *mut AnyObject = std::ptr::null_mut();
+            let new_bm: *mut AnyObject = msg_send![
+                url,
+                bookmarkDataWithOptions: 0usize,
+                includingResourceValuesForKeys: std::ptr::null_mut::<AnyObject>(),
+                relativeToURL: std::ptr::null_mut::<AnyObject>(),
+                error: &mut bm_err as *mut *mut AnyObject
+            ];
+            if !new_bm.is_null() {
+                let len: usize = msg_send![new_bm, length];
+                let ptr: *const u8 = msg_send![new_bm, bytes];
+                if len > 0 && !ptr.is_null() {
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    refreshed = Some((live_base.clone(), BASE64.encode(slice)));
+                }
+            }
+        }
+
+        if started.as_bool() {
+            let _: () = msg_send![url, stopAccessingSecurityScopedResource];
+        }
+
+        match res {
+            Ok(()) => (true, refreshed, String::new()),
+            Err(e) => (false, refreshed, format!("started={}, live_dest={}, err={}", started.as_bool(), live_dest.display(), e)),
+        }
+    };
+
+    if let Some((new_path, new_b64)) = refreshed_opt {
+        save_ios_bookmark(app_handle, key, &new_path, &new_b64);
+    }
+
+    if !ok {
+        crate::logger::log_warn(
+            "storage",
+            crate::logger::bi(
+                format!("iOS 授权目录 [{}] 写入失败：{}", key, err_detail),
+                format!("iOS bookmarked folder [{}] write failed: {}", key, err_detail),
+            ),
+        );
+    }
+    ok
+}
+
+#[cfg(target_os = "ios")]
+fn unique_dest_path_preserve_sub(base: &Path, rel_sub: &str) -> PathBuf {
+    let rel_p = Path::new(rel_sub);
+    let (dir, fname) = match (rel_p.parent(), rel_p.file_name().and_then(|n| n.to_str())) {
+        (Some(p), Some(f)) if !p.as_os_str().is_empty() => (base.join(p), f),
+        (_, Some(f)) => (base.to_path_buf(), f),
+        _ => (base.to_path_buf(), "file.bin"),
+    };
+    unique_dest_path(&dir, fname)
+}
+
 /// Write a file atomically while activating any matching iOS Security-Scoped Folder Bookmark (for silent iCloud Drive writes!)
 pub async fn write_file_with_ios_bookmark_support(
     app_handle: &AppHandle,
@@ -2245,84 +2718,69 @@ pub async fn write_file_with_ios_bookmark_support(
 ) -> bool {
     #[cfg(target_os = "ios")]
     {
-        use objc2::runtime::{AnyObject, Bool};
-        use objc2::{class, msg_send};
-
         let bookmarks = load_ios_bookmarks(app_handle);
         let dest_str = dest.to_string_lossy();
         let norm_dest = dest_str.strip_prefix("/private").unwrap_or(&dest_str);
         // Strictly match bookmark by purpose AND path prefix so default save_dir and iCloud Downloads NEVER confuse each other!
-        let key_to_try = if is_downloads {
-            bookmarks.get("icloud_downloads").and_then(|(bp, _)| {
-                let nb = bp.strip_prefix("/private").unwrap_or(bp);
+        let matched = if is_downloads {
+            bookmarks.get("icloud_downloads").and_then(|(bp, b64)| {
+                let nb = bp.strip_prefix("/private").unwrap_or(bp).trim_end_matches('/');
                 if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb))) {
-                    Some("icloud_downloads")
+                    Some(("icloud_downloads", bp.clone(), b64.clone()))
                 } else {
                     None
                 }
             })
         } else {
-            bookmarks.get("save_dir").and_then(|(bp, _)| {
-                let nb = bp.strip_prefix("/private").unwrap_or(bp);
+            bookmarks.get("save_dir").and_then(|(bp, b64)| {
+                let nb = bp.strip_prefix("/private").unwrap_or(bp).trim_end_matches('/');
                 if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb))) {
-                    Some("save_dir")
+                    Some(("save_dir", bp.clone(), b64.clone()))
                 } else {
                     None
                 }
             })
         };
 
-        if let Some(key) = key_to_try {
-            if let Some((_, b64)) = bookmarks.get(key) {
-                if let Ok(bm_bytes) = decode_base64_bytes_clean(b64) {
-                    let dest_owned = dest.to_path_buf();
-                    let data_owned = data.to_vec();
-                    let ok = unsafe {
-                        let ns_data: *mut AnyObject = msg_send![
-                            class!(NSData),
-                            dataWithBytes: bm_bytes.as_ptr() as *const std::ffi::c_void,
-                            length: bm_bytes.len()
-                        ];
-                        if !ns_data.is_null() {
-                            let mut is_stale = Bool::NO;
-                            let mut err: *mut AnyObject = std::ptr::null_mut();
-                            let url: *mut AnyObject = msg_send![
-                                class!(NSURL),
-                                URLByResolvingBookmarkData: ns_data,
-                                options: 0usize,
-                                relativeToURL: std::ptr::null_mut::<AnyObject>(),
-                                bookmarkDataIsStale: &mut is_stale as *mut Bool,
-                                error: &mut err as *mut *mut AnyObject
-                            ];
-                            if !url.is_null() {
-                                let started: Bool =
-                                    msg_send![url, startAccessingSecurityScopedResource];
-                                let parent = dest_owned.parent().unwrap_or(&dest_owned);
-                                let _ = std::fs::create_dir_all(parent);
-                                let part = parent.join(format!(
-                                    ".{}.cineecatch_part",
-                                    uuid::Uuid::new_v4()
-                                ));
-                                let wrote = std::fs::write(&part, &data_owned).is_ok()
-                                    && std::fs::rename(&part, &dest_owned).is_ok();
-                                if !wrote {
-                                    let _ = std::fs::remove_file(&part);
-                                }
-                                if started.as_bool() {
-                                    let _: () =
-                                        msg_send![url, stopAccessingSecurityScopedResource];
-                                }
-                                wrote
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    };
-                    if ok {
-                        return true;
-                    }
+        if let Some((key, bp, b64)) = matched {
+            let ah = app_handle.clone();
+            let dest_owned = dest.to_path_buf();
+            let data_owned = data.to_vec();
+            let ok = tokio::task::spawn_blocking(move || {
+                with_ios_bookmark_dest(&ah, key, &bp, &b64, &dest_owned, |live_dest| {
+                    // Direct write avoids iCloud File Provider rejecting hidden `.part` dotfiles!
+                    std::fs::write(live_dest, &data_owned).map_err(|e| e.to_string())
+                })
+            })
+            .await
+            .unwrap_or(false);
+            if ok {
+                return true;
+            }
+            // If iCloud Downloads bookmark failed (e.g. invalidated after Sideloadly reinstall), fall back safely
+            // to live Documents/Downloads + offer iCloud export sheet instead of failing the whole transfer!
+            if is_downloads {
+                let fallback_dir = app_handle
+                    .path()
+                    .document_dir()
+                    .map(|d| d.join("Downloads"))
+                    .unwrap_or_else(|_| resolve_default_save_dir(app_handle));
+                let _ = tokio::fs::create_dir_all(&fallback_dir).await;
+                let fname = dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file.bin");
+                let fb_dest = unique_dest_path(&fallback_dir, fname);
+                if tokio::fs::write(&fb_dest, data).await.is_ok() {
+                    let _ = app_handle.emit(
+                        "p2p://notice",
+                        crate::logger::bi(
+                            "iCloud 下载目录授权已失效（请重新点击「iCloud授权」），本次文件已安全保存至本地「下载」目录",
+                            "iCloud Downloads bookmark expired (please tap Bind iCloud again); saved safely to local Downloads folder",
+                        ),
+                    );
+                    ios_offer_icloud_downloads_export(app_handle, &fb_dest);
+                    return true;
                 }
             }
         }
@@ -2360,91 +2818,80 @@ pub async fn commit_temp_file_with_ios_bookmark_support(
 ) -> bool {
     #[cfg(target_os = "ios")]
     {
-        use objc2::runtime::{AnyObject, Bool};
-        use objc2::{class, msg_send};
-
         let bookmarks = load_ios_bookmarks(app_handle);
         let dest_str = dest.to_string_lossy();
         let norm_dest = dest_str.strip_prefix("/private").unwrap_or(&dest_str);
-        let key_to_try = if is_downloads {
-            bookmarks.get("icloud_downloads").and_then(|(bp, _)| {
-                let nb = bp.strip_prefix("/private").unwrap_or(bp);
-                if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb)))
-                {
-                    Some("icloud_downloads")
+        let matched = if is_downloads {
+            bookmarks.get("icloud_downloads").and_then(|(bp, b64)| {
+                let nb = bp.strip_prefix("/private").unwrap_or(bp).trim_end_matches('/');
+                if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb))) {
+                    Some(("icloud_downloads", bp.clone(), b64.clone()))
                 } else {
                     None
                 }
             })
         } else {
-            bookmarks.get("save_dir").and_then(|(bp, _)| {
-                let nb = bp.strip_prefix("/private").unwrap_or(bp);
-                if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb)))
-                {
-                    Some("save_dir")
+            bookmarks.get("save_dir").and_then(|(bp, b64)| {
+                let nb = bp.strip_prefix("/private").unwrap_or(bp).trim_end_matches('/');
+                if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb))) {
+                    Some(("save_dir", bp.clone(), b64.clone()))
                 } else {
                     None
                 }
             })
         };
 
-        if let Some(key) = key_to_try {
-            if let Some((_, b64)) = bookmarks.get(key) {
-                if let Ok(bm_bytes) = decode_base64_bytes_clean(b64) {
-                    let src_owned = temp_file.to_path_buf();
-                    let dest_owned = dest.to_path_buf();
-                    let ok = tokio::task::spawn_blocking(move || unsafe {
-                        let ns_data: *mut AnyObject = msg_send![
-                            class!(NSData),
-                            dataWithBytes: bm_bytes.as_ptr() as *const std::ffi::c_void,
-                            length: bm_bytes.len()
-                        ];
-                        if ns_data.is_null() {
-                            return false;
-                        }
-                        let mut is_stale = Bool::NO;
-                        let mut err: *mut AnyObject = std::ptr::null_mut();
-                        let url: *mut AnyObject = msg_send![
-                            class!(NSURL),
-                            URLByResolvingBookmarkData: ns_data,
-                            options: 0usize,
-                            relativeToURL: std::ptr::null_mut::<AnyObject>(),
-                            bookmarkDataIsStale: &mut is_stale as *mut Bool,
-                            error: &mut err as *mut *mut AnyObject
-                        ];
-                        if url.is_null() {
-                            return false;
-                        }
-                        let started: Bool =
-                            msg_send![url, startAccessingSecurityScopedResource];
-                        let parent = dest_owned.parent().unwrap_or(&dest_owned);
-                        let _ = std::fs::create_dir_all(parent);
-                        let part = parent.join(format!(
-                            ".{}.cineecatch_part",
-                            uuid::Uuid::new_v4()
-                        ));
-                        let moved = if std::fs::rename(&src_owned, &dest_owned).is_ok() {
-                            true
-                        } else if std::fs::copy(&src_owned, &part).is_ok()
-                            && std::fs::rename(&part, &dest_owned).is_ok()
-                        {
-                            let _ = std::fs::remove_file(&src_owned);
-                            true
-                        } else {
-                            let _ = std::fs::remove_file(&part);
-                            false
-                        };
-                        if started.as_bool() {
-                            let _: () =
-                                msg_send![url, stopAccessingSecurityScopedResource];
-                        }
-                        moved
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if ok {
-                        return true;
+        if let Some((key, bp, b64)) = matched {
+            let ah = app_handle.clone();
+            let src_owned = temp_file.to_path_buf();
+            let dest_owned = dest.to_path_buf();
+            let ok = tokio::task::spawn_blocking(move || {
+                with_ios_bookmark_dest(&ah, key, &bp, &b64, &dest_owned, |live_dest| {
+                    // Try direct copy first (avoids CloudDocs/FileProvider EPERM on cross-device rename & hidden `.part` dotfiles!)
+                    if std::fs::copy(&src_owned, live_dest).is_ok() {
+                        let _ = std::fs::remove_file(&src_owned);
+                        return Ok(());
                     }
+                    if std::fs::rename(&src_owned, live_dest).is_ok() {
+                        return Ok(());
+                    }
+                    // Last-resort direct byte write
+                    let bytes = std::fs::read(&src_owned).map_err(|e| e.to_string())?;
+                    std::fs::write(live_dest, &bytes).map_err(|e| e.to_string())?;
+                    let _ = std::fs::remove_file(&src_owned);
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap_or(false);
+            if ok {
+                return true;
+            }
+            if is_downloads {
+                let fallback_dir = app_handle
+                    .path()
+                    .document_dir()
+                    .map(|d| d.join("Downloads"))
+                    .unwrap_or_else(|_| resolve_default_save_dir(app_handle));
+                let _ = tokio::fs::create_dir_all(&fallback_dir).await;
+                let fname = dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file.bin");
+                let fb_dest = unique_dest_path(&fallback_dir, fname);
+                if tokio::fs::rename(temp_file, &fb_dest).await.is_ok()
+                    || tokio::fs::copy(temp_file, &fb_dest).await.is_ok()
+                {
+                    let _ = tokio::fs::remove_file(temp_file).await;
+                    let _ = app_handle.emit(
+                        "p2p://notice",
+                        crate::logger::bi(
+                            "iCloud 下载目录授权已失效（请重新点击「iCloud授权」），本次文件已安全保存至本地「下载」目录",
+                            "iCloud Downloads bookmark expired (please tap Bind iCloud again); saved safely to local Downloads folder",
+                        ),
+                    );
+                    ios_offer_icloud_downloads_export(app_handle, &fb_dest);
+                    return true;
                 }
             }
         }
@@ -2462,13 +2909,21 @@ pub async fn commit_temp_file_with_ios_bookmark_support(
                 Err(fin_err) => {
                     crate::logger::log_error(
                         "transfer",
-                        format!(
-                            "commit_temp_file final rename failed: src='{}' part='{}' dest='{}' rename_err={} fin_err={}",
-                            temp_file.display(),
-                            part_path.display(),
-                            dest.display(),
-                            rename_err,
-                            fin_err
+                        crate::logger::bi(
+                            format!(
+                                "文件落盘重命名失败：源「{}」→ 目标「{}」（{} / {}）",
+                                temp_file.display(),
+                                dest.display(),
+                                rename_err,
+                                fin_err
+                            ),
+                            format!(
+                                "commit_temp_file final rename failed: src='{}' dest='{}' ({} / {})",
+                                temp_file.display(),
+                                dest.display(),
+                                rename_err,
+                                fin_err
+                            ),
                         ),
                     );
                     let _ = tokio::fs::remove_file(&part_path).await;
@@ -2478,12 +2933,21 @@ pub async fn commit_temp_file_with_ios_bookmark_support(
             Err(copy_err) => {
                 crate::logger::log_error(
                     "transfer",
-                    format!(
-                        "commit_temp_file copy failed: src='{}' dest='{}' rename_err={} copy_err={}",
-                        temp_file.display(),
-                        dest.display(),
-                        rename_err,
-                        copy_err
+                    crate::logger::bi(
+                        format!(
+                            "文件落盘复制失败：源「{}」→ 目标「{}」（{} / {}）",
+                            temp_file.display(),
+                            dest.display(),
+                            rename_err,
+                            copy_err
+                        ),
+                        format!(
+                            "commit_temp_file copy failed: src='{}' dest='{}' ({} / {})",
+                            temp_file.display(),
+                            dest.display(),
+                            rename_err,
+                            copy_err
+                        ),
                     ),
                 );
                 let _ = tokio::fs::remove_file(&part_path).await;
@@ -2507,9 +2971,78 @@ pub async fn commit_temp_file_with_ios_bookmark_support(
 
 #[tauri::command]
 pub fn ios_get_icloud_downloads_bookmark(app_handle: AppHandle) -> Option<String> {
-    load_ios_bookmarks(&app_handle)
+    let entry = load_ios_bookmarks(&app_handle)
         .get("icloud_downloads")
-        .map(|(p, _)| p.clone())
+        .cloned()?;
+    let (stored_path, b64) = entry;
+
+    #[cfg(target_os = "ios")]
+    {
+        use objc2::runtime::{AnyObject, Bool};
+        use objc2::{class, msg_send};
+        use std::ffi::CStr;
+
+        // Verify the saved bookmark ACTUALLY still resolves on iOS (never show false green checkmark after Sideloadly reinstall!) (v0.42.0 Item #18)
+        let Ok(bm_bytes) = decode_base64_bytes_clean(&b64) else {
+            remove_ios_bookmark(&app_handle, "icloud_downloads");
+            return None;
+        };
+        let resolved_live: Option<String> = unsafe {
+            let ns_data: *mut AnyObject = msg_send![
+                class!(NSData),
+                dataWithBytes: bm_bytes.as_ptr() as *const std::ffi::c_void,
+                length: bm_bytes.len()
+            ];
+            if ns_data.is_null() {
+                None
+            } else {
+                let mut is_stale = Bool::NO;
+                let mut err: *mut AnyObject = std::ptr::null_mut();
+                let url: *mut AnyObject = msg_send![
+                    class!(NSURL),
+                    URLByResolvingBookmarkData: ns_data,
+                    options: 0usize,
+                    relativeToURL: std::ptr::null_mut::<AnyObject>(),
+                    bookmarkDataIsStale: &mut is_stale as *mut Bool,
+                    error: &mut err as *mut *mut AnyObject
+                ];
+                if url.is_null() {
+                    None
+                } else {
+                    let started: Bool = msg_send![url, startAccessingSecurityScopedResource];
+                    let path_ns: *mut AnyObject = msg_send![url, path];
+                    let p_str = if !path_ns.is_null() {
+                        let ptr: *const std::ffi::c_char = msg_send![path_ns, UTF8String];
+                        if !ptr.is_null() {
+                            Some(CStr::from_ptr(ptr).to_string_lossy().to_string())
+                        } else {
+                            Some(stored_path.clone())
+                        }
+                    } else {
+                        Some(stored_path.clone())
+                    };
+                    if started.as_bool() {
+                        let _: () = msg_send![url, stopAccessingSecurityScopedResource];
+                    }
+                    if started.as_bool() {
+                        p_str
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        if resolved_live.is_none() {
+            remove_ios_bookmark(&app_handle, "icloud_downloads");
+        }
+        return resolved_live;
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = b64;
+        Some(stored_path)
+    }
 }
 
 /// Present native iOS Files / iCloud Drive folder browser (UIDocumentPickerViewController)
@@ -2869,27 +3402,61 @@ pub async fn resolve_incoming_dest_dir_with_notice(
     default_save_dir: &str,
     target_dir: Option<&str>,
 ) -> (PathBuf, Option<String>) {
-    let mut fallback = PathBuf::from(default_save_dir);
+    // v0.42.0 Item #18: Re-anchor stale iOS container UUID paths automatically BEFORE any bookmark or create_dir check!
+    #[cfg(target_os = "ios")]
+    let effective_default_str = if let Some(reanchored) =
+        reanchor_ios_container_path(app_handle, default_save_dir)
+    {
+        if let Some((bm_p, _)) = load_ios_bookmarks(app_handle).get("save_dir") {
+            if reanchor_ios_container_path(app_handle, bm_p).is_some() {
+                remove_ios_bookmark(app_handle, "save_dir");
+            }
+        }
+        reanchored.to_string_lossy().to_string()
+    } else {
+        default_save_dir.to_string()
+    };
+    #[cfg(not(target_os = "ios"))]
+    let effective_default_str = default_save_dir.to_string();
+
+    let mut fallback = PathBuf::from(&effective_default_str);
     #[cfg(target_os = "ios")]
     let default_is_bookmarked_save_dir = {
-        let norm_def = default_save_dir
+        let norm_def = effective_default_str
             .trim()
             .strip_prefix("/private")
-            .unwrap_or(default_save_dir.trim());
-        load_ios_bookmarks(app_handle)
-            .get("save_dir")
-            .map(|(bp, _)| {
-                let nb = bp.strip_prefix("/private").unwrap_or(bp);
-                !nb.is_empty() && (norm_def == nb || norm_def.starts_with(&format!("{}/", nb)))
-            })
-            .unwrap_or(false)
+            .unwrap_or(effective_default_str.trim())
+            .trim_end_matches('/');
+        // Never treat app's own sandbox container path as an external security-scoped bookmark!
+        let is_own_container = norm_def.contains("/Containers/Data/Application/");
+        !is_own_container
+            && load_ios_bookmarks(app_handle)
+                .get("save_dir")
+                .map(|(bp, _)| {
+                    let nb = bp.strip_prefix("/private").unwrap_or(bp).trim_end_matches('/');
+                    !nb.is_empty() && (norm_def == nb || norm_def.starts_with(&format!("{}/", nb)))
+                })
+                .unwrap_or(false)
     };
     #[cfg(not(target_os = "ios"))]
     let default_is_bookmarked_save_dir = false;
 
-    if !default_is_bookmarked_save_dir && tokio::fs::create_dir_all(&fallback).await.is_err() {
-        fallback = resolve_default_save_dir(app_handle);
-        let _ = tokio::fs::create_dir_all(&fallback).await;
+    if !default_is_bookmarked_save_dir {
+        let writable = if tokio::fs::create_dir_all(&fallback).await.is_ok() {
+            let probe = fallback.join(format!(".cc_w_{}", uuid::Uuid::new_v4()));
+            if tokio::fs::write(&probe, b"").await.is_ok() {
+                let _ = tokio::fs::remove_file(&probe).await;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !writable {
+            fallback = resolve_default_save_dir(app_handle);
+            let _ = tokio::fs::create_dir_all(&fallback).await;
+        }
     }
 
     let Some(raw) = target_dir.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
@@ -2900,10 +3467,22 @@ pub async fn resolve_incoming_dest_dir_with_notice(
     // (including iCloud Drive Downloads on iOS)!
     if raw == "__DOWNLOADS__" || raw.eq_ignore_ascii_case("Downloads") {
         let dl_dir = resolve_os_downloads_dir(app_handle);
+        #[cfg(not(target_os = "ios"))]
         let _ = tokio::fs::create_dir_all(&dl_dir).await;
+        #[cfg(target_os = "ios")]
+        {
+            // Only create_dir_all directly if NOT a security-scoped bookmark (bookmarks create dirs inside security scope!)
+            let is_bm = load_ios_bookmarks(app_handle).contains_key("icloud_downloads");
+            if !is_bm {
+                let _ = tokio::fs::create_dir_all(&dl_dir).await;
+            }
+        }
         crate::logger::log_info(
             "transfer",
-            format!("Using system Downloads folder: {}", dl_dir.display()),
+            crate::logger::bi(
+                format!("使用系统默认下载目录：{}", dl_dir.display()),
+                format!("Using system Downloads folder: {}", dl_dir.display()),
+            ),
         );
         return (dl_dir, None);
     }
@@ -2993,7 +3572,10 @@ pub async fn resolve_incoming_dest_dir_with_notice(
             let _ = tokio::fs::remove_file(&probe).await;
             crate::logger::log_info(
                 "transfer",
-                format!("Using target destination folder: {}", candidate.display()),
+                crate::logger::bi(
+                    format!("使用指定目标保存目录：{}", candidate.display()),
+                    format!("Using target destination folder: {}", candidate.display()),
+                ),
             );
             return (candidate, None);
         }
@@ -3040,6 +3622,7 @@ pub async fn resolve_incoming_dest_dir(
 /// - macOS: native `NSUserNotificationCenter` via `objc2` -> authentic CineeCatch app icon!
 /// - Linux: `notify-send -a "CineeCatch"`.
 pub fn enqueue_system_notification(title: String, body: String) {
+    crate::logger::log_info("notify", format!("{} — {}", title, body));
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         static NOTIFY_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(String, String)>> =
@@ -3197,9 +3780,12 @@ fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>
         if let Err(winrt_err) = dispatch_windows_winrt_toast(&title, &body) {
             crate::logger::log_warn(
                 "notify",
-                format!(
-                    "WinRT toast failed ({}), falling back to Shell_NotifyIconW",
-                    winrt_err
+                crate::logger::bi(
+                    format!("Windows 原生通知发送失败（{}），已回退托盘气泡通知", winrt_err),
+                    format!(
+                        "WinRT toast failed ({}), falling back to Shell_NotifyIconW",
+                        winrt_err
+                    ),
                 ),
             );
             // Fallback only if WinRT is unavailable (e.g. stripped Server/LTSC):
@@ -3831,6 +4417,38 @@ async fn handle_file_upload(
                 channel_label: Some("局域网直连".to_string()),
                 status_detail: None,
             },
+        );
+
+        state.record_batch_commit(
+            batch_id.as_deref(),
+            &safe_name,
+            rel_path_hdr.as_deref(),
+            written,
+            if expected_sha256.is_empty() {
+                None
+            } else {
+                Some(expected_sha256.clone())
+            },
+            saved_str.clone(),
+        );
+        crate::logger::log_info(
+            "transfer",
+            crate::logger::bi(
+                format!(
+                    "局域网直连接收完成：{}（来自「{}」，{:.2} MB → {}）",
+                    safe_name,
+                    sender_name,
+                    written as f64 / (1024.0 * 1024.0),
+                    saved_str
+                ),
+                format!(
+                    "LAN direct receive completed: {} (from {}, {:.2} MB -> {})",
+                    safe_name,
+                    sender_name,
+                    written as f64 / (1024.0 * 1024.0),
+                    saved_str
+                ),
+            ),
         );
 
         state.push_or_merge_file_history(
@@ -4944,6 +5562,26 @@ pub async fn send_file_to_peer_with_target(
             },
         );
 
+        crate::logger::log_info(
+            "transfer",
+            crate::logger::bi(
+                format!(
+                    "局域网直连发送完成：{}（发往「{}」，{:.2} MB，{:.1} MB/s）",
+                    file_name,
+                    peer_name,
+                    total_bytes as f64 / (1024.0 * 1024.0),
+                    (total_bytes as f64 / elapsed) / (1024.0 * 1024.0)
+                ),
+                format!(
+                    "LAN direct send completed: {} (to {}, {:.2} MB, {:.1} MB/s)",
+                    file_name,
+                    peer_name,
+                    total_bytes as f64 / (1024.0 * 1024.0),
+                    (total_bytes as f64 / elapsed) / (1024.0 * 1024.0)
+                ),
+            ),
+        );
+
         p2p.push_or_merge_file_history(
             batch_id,
             "outgoing",
@@ -5544,7 +6182,10 @@ pub async fn copy_files_to_clipboard(
 
         crate::logger::log_info(
             "clipboard",
-            format!("Decoded dropped image '{}' into OS clipboard ({} bytes)", fname, size_bytes),
+            crate::logger::bi(
+                format!("已解码拖入图像「{}」写入系统剪贴板（{} 字节）", fname, size_bytes),
+                format!("Decoded dropped image '{}' into OS clipboard ({} bytes)", fname, size_bytes),
+            ),
         );
 
         let next_live = LiveClipboardState {
@@ -6754,7 +7395,10 @@ fn open_ios_files_app_folder(
             let files_url = encode_ios_shareddocuments_path(&final_fs_path);
             crate::logger::log_info(
                 "ios_files",
-                format!("Opening iOS Files App folder: {} -> {}", final_fs_path, files_url),
+                crate::logger::bi(
+                    format!("调用 iOS 文件 App 打开目录：{}", final_fs_path),
+                    format!("Opening iOS Files App folder: {} -> {}", final_fs_path, files_url),
+                ),
             );
 
             let Ok(cstr) = CString::new(files_url) else { return };
@@ -6977,6 +7621,37 @@ pub fn open_multiple_folders(
     Ok(())
 }
 
+/// Read a local image file directly into a data URL for OCR drag-and-drop (bypasses plugin:fs ACL!) (v0.42.0 Item #15)
+#[tauri::command]
+pub async fn read_local_image_as_data_url(file_path: String) -> Result<(String, String), String> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    let path = normalize_local_file_path(&file_path);
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| format!("读取图像文件失败: {}", e))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image.png")
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "png".to_string());
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "heic" | "heif" => "image/heic",
+        _ => "image/png",
+    };
+    let data_url = format!("data:{};base64,{}", mime, BASE64.encode(&bytes));
+    Ok((data_url, name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7022,5 +7697,83 @@ mod tests {
             let fs = detect_filesystem_type(&temp);
             assert!(fs.is_some());
         }
+    }
+
+    #[test]
+    fn test_ios_container_uuid_reanchor() {
+        let stale = "/private/var/mobile/Containers/Data/Application/02915D35-A5B1-4526-851B-33090EE810AB/Documents/CineeCatch";
+        let live_doc = PathBuf::from(
+            "/private/var/mobile/Containers/Data/Application/AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/Documents",
+        );
+        let healed = reanchor_ios_container_path_with_live_doc(stale, &live_doc).unwrap();
+        assert_eq!(
+            healed.to_string_lossy().replace('\\', "/"),
+            "/private/var/mobile/Containers/Data/Application/AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/Documents/CineeCatch"
+        );
+        // Same UUID returns None (already live)
+        assert!(reanchor_ios_container_path_with_live_doc(
+            "/private/var/mobile/Containers/Data/Application/AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/Documents",
+            &live_doc
+        )
+        .is_none());
+        // External iCloud Drive path returns None (never touched!)
+        assert!(reanchor_ios_container_path_with_live_doc(
+            "/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/Downloads",
+            &live_doc
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_batch_manifest_verification() {
+        let committed = vec![
+            CommittedBatchFile {
+                file_name: "IMG_001.JPG".to_string(),
+                rel_path: None,
+                size_bytes: 1024,
+                sha256: None,
+                saved_path: "/tmp/IMG_001.JPG".to_string(),
+                recorded_at: None,
+            },
+            CommittedBatchFile {
+                file_name: "IMG_002_1.JPG".to_string(),
+                rel_path: None,
+                size_bytes: 2048,
+                sha256: None,
+                saved_path: "/tmp/IMG_002_1.JPG".to_string(),
+                recorded_at: None,
+            },
+        ];
+        let expected_ok = vec![
+            BatchVerifyItem {
+                file_name: "IMG_001.JPG".to_string(),
+                rel_path: None,
+                size_bytes: 1024,
+            },
+            BatchVerifyItem {
+                file_name: "IMG_002.JPG".to_string(),
+                rel_path: None,
+                size_bytes: 2048,
+            },
+        ];
+        let r1 = verify_batch_manifest_core(&committed, &expected_ok);
+        assert!(r1.ok);
+        assert_eq!(r1.verified_count, 2);
+
+        let expected_drop = vec![
+            BatchVerifyItem {
+                file_name: "IMG_001.JPG".to_string(),
+                rel_path: None,
+                size_bytes: 1024,
+            },
+            BatchVerifyItem {
+                file_name: "IMG_003.JPG".to_string(),
+                rel_path: None,
+                size_bytes: 4096,
+            },
+        ];
+        let r2 = verify_batch_manifest_core(&committed, &expected_drop);
+        assert!(!r2.ok);
+        assert_eq!(r2.missing_indices, vec![1]);
     }
 }

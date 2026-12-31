@@ -5,6 +5,7 @@ import { readFile } from "@tauri-apps/plugin-fs";
 import type {
   AppCacheStats,
   AppSettings,
+  BatchVerifyResult,
   CapturedScreenPayload,
   CloudRoomStatus,
   FsDirListing,
@@ -69,6 +70,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   custom_s3_secret_key: "",
   max_history_display: 20,
   hide_offline_peers: true,
+  quick_ocr_popup: false,
+  capture_monitor_id: null,
 };
 
 export async function getPlatformInfo(): Promise<PlatformInfo> {
@@ -141,6 +144,55 @@ export async function macosResetScreenCapturePermission(): Promise<string> {
 export async function getAppLogs(): Promise<LogEntry[]> {
   if (!isTauriRuntime()) return [];
   return invoke<LogEntry[]>("get_app_logs");
+}
+
+export function appendFrontendLog(
+  level: "INFO" | "WARN" | "ERROR",
+  module: string,
+  message: string
+): void {
+  if (!isTauriRuntime() || !message?.trim()) return;
+  invoke<void>("append_frontend_log", { level, module, message }).catch(
+    () => {}
+  );
+}
+
+export async function readLocalImageAsDataUrl(
+  filePath: string
+): Promise<{ dataUrl: string; name: string }> {
+  const [dataUrl, name] = await invoke<[string, string]>(
+    "read_local_image_as_data_url",
+    { filePath }
+  );
+  return { dataUrl, name };
+}
+
+export async function verifyTransferBatch(params: {
+  batchId: string;
+  expectedPaths: string[];
+  relPaths: Record<string, string>;
+  lanIp?: string | null;
+  lanPort?: number | null;
+  targetId?: string | null;
+}): Promise<BatchVerifyResult> {
+  if (!isTauriRuntime()) {
+    return {
+      supported: false,
+      ok: true,
+      expected_count: params.expectedPaths.length,
+      verified_count: params.expectedPaths.length,
+      missing_indices: [],
+      mismatched_indices: [],
+    };
+  }
+  return invoke<BatchVerifyResult>("verify_transfer_batch", {
+    batchId: params.batchId,
+    expectedPaths: params.expectedPaths,
+    relPaths: params.relPaths,
+    lanIp: params.lanIp ?? null,
+    lanPort: params.lanPort ?? null,
+    targetId: params.targetId ?? null,
+  });
 }
 
 export async function clearAppLogs(): Promise<void> {
@@ -489,9 +541,21 @@ export async function stageBrowserFilesToTemp(
 ): Promise<string[]> {
   const arr = Array.from(files);
   const paths: string[] = [];
+  const usedNames = new Map<string, number>();
   const SLICE = 1536 * 1024; // 1.5MB streaming chunks so large iOS videos/photos NEVER OOM WKWebView! (Item #2)
   for (const f of arr) {
-    const fname = f.name || `photo_${Date.now()}.jpg`;
+    const rawName = f.name || `photo_${Date.now()}.jpg`;
+    const key = rawName.toLowerCase();
+    const seen = usedNames.get(key) ?? 0;
+    usedNames.set(key, seen + 1);
+    let fname = rawName;
+    if (seen > 0) {
+      const dot = rawName.lastIndexOf(".");
+      fname =
+        dot > 0
+          ? `${rawName.slice(0, dot)}_${seen}${rawName.slice(dot)}`
+          : `${rawName}_${seen}`;
+    }
     const uploadId = makeId();
     let stagedPath = "";
     const total = f.size;

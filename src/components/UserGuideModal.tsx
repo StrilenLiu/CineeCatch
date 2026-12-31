@@ -102,7 +102,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
                     <strong>第 4 级 · 内置 AES-256 加密信令应急通道（50MB 以内保底）</strong>：极端隔离网络下若上述公共中转均无双方交集，50MB 以内自动切入升级后的顺序背压 + 乱序分片缓冲加密信令通道（支持 EMQX TLS / WSS、Mosquitto TLS、HiveMQ WSS），确保必达。
                   </li>
                   <li>
-                    <strong>「精准归因提示」与实时进度播报</strong>：传输进度条实时显示当前生效通道徽章（局域网直连 / UDP 打洞 / 加密中转节点 / 自有云 / 应急通道）与阶段播报（正在探测、正在打洞、热切换原因等），绝不让人误以为死机；遇异常时明确区分<strong>「本机网络/VPN 异常」「对方设备网络异常」「地域/VPN 节点错位」</strong>或<strong>「平台波动」</strong>；亦可在「软件设置 → 网络穿透与全球中转节点实测」随时一键查看 NAT 类型、VPN 网卡提示及全部 10 个 STUN + 7 个中转节点实时毫秒延迟。
+                    <strong>「精准归因提示」与实时进度播报</strong>：传输进度条实时显示当前生效通道徽章（局域网直连 / UDP 打洞 / 加密中转节点 / 自有云 / 应急通道）与阶段播报（正在探测、正在打洞、热切换原因等），绝不让人误以为死机；遇异常时明确区分<strong>「本机网络/VPN 异常」「对方设备网络异常」「地域/VPN 节点错位」</strong>或<strong>「平台波动」</strong>，并在发生瞬时中断时自动重试重连；多文件批次结束时自动执行<strong>数量、名称与大小全量清单校验</strong>，漏传自动补发；亦可在「软件设置 → 网络穿透与全球中转节点实测探针」随时一键查看 NAT 类型、VPN 网卡提示及全部 10 个 STUN + 7 个中转节点实时毫秒延迟。
                   </li>
                 </ul>
               </section>
@@ -179,6 +179,9 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
                     <kbd>Alt + S</kbd> <span>全局框选截图（默认，可在设置修改）</span>
                   </div>
                   <div>
+                    <kbd>Tab</kbd> <span>框选截屏悬停时在整窗 / 子区域 / 整屏吸附间一键切换</span>
+                  </div>
+                  <div>
                     <kbd>Enter / 双击</kbd> <span>完成截图并写入内存剪贴板</span>
                   </div>
                   <div>
@@ -199,7 +202,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. 软件与作者信息</h4>
                 <p>
-                  <strong>软件名称</strong>：CineeCatch 妙捕 v0.41.0 · 开源协议：GPL-3.0
+                  <strong>软件名称</strong>：CineeCatch 妙捕 v0.42.0 · 开源协议：GPL-3.0
                   License
                 </p>
                 <p>
@@ -375,6 +378,9 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
                     <kbd>Alt + S</kbd> <span>Region screen snip (Default)</span>
                   </div>
                   <div>
+                    <kbd>Tab</kbd> <span>Cycle Whole Window / Sub-Region / Full Screen snap while hovering</span>
+                  </div>
+                  <div>
                     <kbd>Enter / Double-Click</kbd>{" "}
                     <span>Copy snipped image to clipboard</span>
                   </div>
@@ -400,7 +406,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. Credits & Author</h4>
                 <p>
-                  <strong>Application</strong>: CineeCatch v0.41.0 · License:
+                  <strong>Application</strong>: CineeCatch v0.42.0 · License:
                   GPL-3.0
                 </p>
                 <p>

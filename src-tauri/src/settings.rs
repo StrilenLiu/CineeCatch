@@ -59,6 +59,12 @@ pub struct AppSettings {
     /// Hide offline peers in Connected Devices list (Default: true)
     #[serde(default = "default_true_setting")]
     pub hide_offline_peers: bool,
+    /// Control whether clicking Quick OCR icon in capture toolbar shows floating popup (true) or copies silently to clipboard (false) (v0.42.0 Item #10)
+    #[serde(default)]
+    pub quick_ocr_popup: bool,
+    /// Persisted preferred screen-capture monitor ID (None = auto: merged multi-display if >1 monitor, else primary; -1 = split; -2 = merged; >0 = display id) (v0.42.0 Item #5)
+    #[serde(default)]
+    pub capture_monitor_id: Option<i32>,
 }
 
 impl Default for AppSettings {
@@ -97,6 +103,8 @@ impl Default for AppSettings {
                 20
             },
             hide_offline_peers: true,
+            quick_ocr_popup: false,
+            capture_monitor_id: None,
         }
     }
 }
@@ -260,6 +268,9 @@ impl SettingsState {
             }
         }
 
+        // Sync diagnostic log language immediately on startup (v0.42.0 Item #3)
+        crate::logger::set_log_language(&loaded.language);
+
         Arc::new(Self {
             inner: RwLock::new(loaded),
             config_file,
@@ -334,6 +345,7 @@ pub fn save_app_settings(
     }
 
     let saved = state.update(merged)?;
+    crate::logger::set_log_language(&saved.language);
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {

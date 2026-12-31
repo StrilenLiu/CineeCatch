@@ -12,6 +12,7 @@ import {
   ClipboardCheck,
   ClipboardList,
   Clock,
+  Cloud,
   Copy,
   Download,
   ExternalLink,
@@ -58,6 +59,7 @@ import {
   cancelActiveTransfer,
   cleanupStagedFiles,
   cloudGetStatus,
+  cloudPingPresence,
   cloudReconnectRoom,
   cloudRemoveKnownPeer,
   cloudSendClipboard,
@@ -84,7 +86,6 @@ import {
   p2pSendClipboard,
   p2pSendFile,
   p2pSetSyncPeers,
-  p2pShareToPortal,
   pauseActiveTransfer,
   pickDirectoryDialog,
   pickFilesAndFoldersNative,
@@ -98,6 +99,7 @@ import {
   startNativeFileDrag,
   subscribeTauriEvent,
   summarizeStagedPaths,
+  verifyTransferBatch,
 } from "../services/tauriBridge";
 import { getText } from "../i18n";
 import { UnifiedFileBrowserModal } from "./UnifiedFileBrowserModal";
@@ -520,6 +522,24 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     totalFiles: number;
     currentFileName: string;
   } | null>(null);
+  // v0.42.0 Item #9: Parallel multi-device progress tracking (each device has its own live bar + 1 shared overall bar at bottom!)
+  const [multiDeviceBatch, setMultiDeviceBatch] = useState<{
+    batchBase: string;
+    totalFilesPerDevice: number;
+    devices: Record<
+      string,
+      {
+        deviceId: string;
+        deviceName: string;
+        batchId: string;
+        currentIndex: number;
+        filePct: number;
+        completed: boolean;
+        failed: boolean;
+      }
+    >;
+  } | null>(null);
+  const batchTargetNameMapRef = useRef<Map<string, string>>(new Map());
   const [retryJob, setRetryJob] = useState<RetryJob | null>(null);
   const [lastFileBatch, setLastFileBatch] = useState<{
     filePaths: string[];
@@ -1121,21 +1141,26 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         setActiveTransfers((prev) => {
           const existing = prev[tid];
           const cleaned: Record<string, TransferProgressPayload> = { ...prev };
-          // Seamless handoff (Item #6): when file k+1 starts in the same batch & direction,
-          // atomically replace the finished file k entry in the same render frame (ZERO disappear/reappear flicker!).
+          // Seamless handoff (Item #6 + v0.42.0 Item #9): scope cleanup strictly to the SAME batch_id so
+          // parallel transfers to multiple target devices NEVER remove each other's live progress bars!
           if (!existing) {
             for (const [oldId, oldP] of Object.entries(cleaned)) {
               if (oldId === tid) continue;
               const sameBatchFinished =
                 oldP.direction === prog.direction &&
                 (oldP.status === "completed" || oldP.percent >= 100) &&
-                ((prog.batch_id && oldP.batch_id === prog.batch_id) ||
-                  (prog.direction === "outgoing" && oldP.direction === "outgoing"));
+                (prog.batch_id && oldP.batch_id
+                  ? oldP.batch_id === prog.batch_id
+                  : prog.direction === "outgoing" &&
+                    oldP.direction === "outgoing" &&
+                    !prog.batch_id &&
+                    !oldP.batch_id);
               const staleSameFileRetry =
                 prog.direction === "incoming" &&
                 oldP.direction === "incoming" &&
                 prog.file_name &&
-                oldP.file_name === prog.file_name;
+                oldP.file_name === prog.file_name &&
+                oldP.batch_id === prog.batch_id;
               if (sameBatchFinished || staleSameFileRetry) {
                 if (staleSameFileRetry) cancelledTransferIdsRef.current.add(oldId);
                 resumeFloorByFileRef.current.delete(oldId);
@@ -1143,6 +1168,40 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 delete cleaned[oldId];
               }
             }
+          }
+          // Sync live per-device percentage into multiDeviceBatch overall bar!
+          if (prog.direction === "outgoing" && prog.batch_id) {
+            const bid = prog.batch_id;
+            const bIdx = prog.batch_index ?? 0;
+            const pctNow = Math.min(100, Math.max(0, prog.percent));
+            setMultiDeviceBatch((mb) => {
+              if (!mb) return mb;
+              const entryKey = Object.keys(mb.devices).find(
+                (k) => mb.devices[k].batchId === bid
+              );
+              if (!entryKey) return mb;
+              const cur = mb.devices[entryKey];
+              if (cur.completed) return mb;
+              const nextIdx = Math.max(cur.currentIndex, bIdx);
+              const nextPct =
+                nextIdx > cur.currentIndex
+                  ? pctNow
+                  : Math.max(cur.filePct, pctNow);
+              if (nextIdx === cur.currentIndex && Math.abs(nextPct - cur.filePct) < 0.2) {
+                return mb;
+              }
+              return {
+                ...mb,
+                devices: {
+                  ...mb.devices,
+                  [entryKey]: {
+                    ...cur,
+                    currentIndex: nextIdx,
+                    filePct: nextPct,
+                  },
+                },
+              };
+            });
           }
           // Strict monotonic guard keyed by transfer_id so brand-new transfers always start strictly at 0.0%
           const prevFloor = resumeFloorByFileRef.current.get(tid) || 0;
@@ -1218,7 +1277,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
 
     getCurrentWebview()
       .onDragDropEvent(async (event) => {
-        if (disposed) return;
+        // v0.42.0 Item #15: ONLY intercept drag-drop when AirSync is the active visible tab!
+        if (disposed || !isVisibleRef.current) return;
         const payload = event.payload;
         if (payload.type === "leave") {
           setDropHover(null);
@@ -2037,171 +2097,396 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       return;
     }
 
-    // Shared batchId merges all files in this send into ONE TransferRecord (Item #8)
-    const batchId =
-      files.length > 1
-        ? `batch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-        : null;
+    // Build deduplicated unified target list so multi-device sends launch in parallel with dedicated per-device progress bars! (v0.42.0 Item #9)
+    type UnifiedTarget = {
+      deviceId: string;
+      deviceName: string;
+      os: string;
+      lanPeer?: PeerDevice;
+      cloudPeer?: CloudRoomStatus["peers"][number];
+    };
+    const unifiedMap = new Map<string, UnifiedTarget>();
+    for (const lp of lanTargets) {
+      const k = lp.device_id || lp.device_name.trim().toLowerCase();
+      unifiedMap.set(k, {
+        deviceId: lp.device_id,
+        deviceName: lp.device_name,
+        os: lp.os || "",
+        lanPeer: lp,
+      });
+    }
+    for (const cp of cloudTargets) {
+      const existing =
+        unifiedMap.get(cp.device_id) ||
+        Array.from(unifiedMap.values()).find(
+          (u) =>
+            u.deviceName.trim().toLowerCase() ===
+            cp.device_name.trim().toLowerCase()
+        );
+      if (existing) {
+        existing.cloudPeer = cp;
+        if (!existing.os && cp.os) existing.os = cp.os;
+      } else {
+        unifiedMap.set(cp.device_id, {
+          deviceId: cp.device_id,
+          deviceName: cp.device_name,
+          os: cp.os || "",
+          cloudPeer: cp,
+        });
+      }
+    }
+    const targetList = Array.from(unifiedMap.values());
+    const isMultiDevice = targetList.length > 1;
+    const batchBase = `batch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const primaryBatchId = files.length > 1 || isMultiDevice ? batchBase : null;
+
+    // Register per-device batchId -> targetName mapping for accurate per-device bar labeling
+    batchTargetNameMapRef.current.clear();
+    if (isMultiDevice) {
+      const devMap: Record<
+        string,
+        {
+          deviceId: string;
+          deviceName: string;
+          batchId: string;
+          currentIndex: number;
+          filePct: number;
+          completed: boolean;
+          failed: boolean;
+        }
+      > = {};
+      for (const tgt of targetList) {
+        const dbid = `${batchBase}::${tgt.deviceId}`;
+        batchTargetNameMapRef.current.set(dbid, tgt.deviceName);
+        devMap[tgt.deviceId] = {
+          deviceId: tgt.deviceId,
+          deviceName: tgt.deviceName,
+          batchId: dbid,
+          currentIndex: 0,
+          filePct: 0,
+          completed: false,
+          failed: false,
+        };
+      }
+      setMultiDeviceBatch({
+        batchBase,
+        totalFilesPerDevice: files.length,
+        devices: devMap,
+      });
+    } else {
+      setMultiDeviceBatch(null);
+      if (primaryBatchId && targetList[0]) {
+        batchTargetNameMapRef.current.set(primaryBatchId, targetList[0].deviceName);
+      }
+    }
 
     setLastFileBatch({ filePaths: files, directTarget });
     setActiveOutgoingTarget(job.targetSummary);
-    activeOutgoingBatchIdRef.current = batchId;
+    activeOutgoingBatchIdRef.current = primaryBatchId;
     activeOutgoingRunRef.current = { job, currentFileIdx: 0 };
     preemptingFlagRef.current = false;
     setRetryJob(null);
     let currentIdx = 0;
 
+    // v0.42.0 Item #6: Transient error classifier for intelligent automatic retry with progressive backoff
+    const isNonRetryableError = (errStr: string): boolean => {
+      const lc = errStr.toLowerCase();
+      return (
+        errStr.includes("停止") ||
+        lc.includes("cancel") ||
+        errStr.includes("FAT32") ||
+        errStr.includes("未勾选") ||
+        errStr.includes("未信任") ||
+        errStr.includes("口令不匹配") ||
+        errStr.includes("仅限局域网") ||
+        errStr.includes("权限") ||
+        errStr.includes("磁盘空间") ||
+        errStr.includes("不存在")
+      );
+    };
+
     try {
-      let sentAny = false;
       const targetDirToUse = job.targetDir;
 
-      for (let i = 0; i < files.length; i++) {
-        if (batchId && cancelledBatchIdsRef.current.has(batchId)) {
-          throw new Error("传输已停止");
-        }
-        currentIdx = i;
-        if (activeOutgoingRunRef.current) {
-          activeOutgoingRunRef.current.currentFileIdx = i;
-        }
-        const filePath = files[i];
-        const relPath =
-          job.relPaths[filePath] || relPathMapRef.current.get(filePath) || null;
-        if (files.length > 1) {
-          setBatchProgress({
-            currentIndex: i,
-            totalFiles: files.length,
-            currentFileName: baseName(filePath),
-          });
-        } else {
-          setBatchProgress(null);
-        }
-
-        // Proactively warn sender if selected target directory syntax doesn't match target peer's OS (skip built-in __DOWNLOADS__!)
-        if (i === 0 && targetDirToUse && targetDirToUse !== "__DOWNLOADS__") {
-          const isWinPath = /^[A-Za-z]:/.test(targetDirToUse);
-          const isUnixPath =
-            targetDirToUse.startsWith("/") && !targetDirToUse.startsWith("//");
-          const allTargetOses = [
-            ...lanTargets.map((p) => p.os.toLowerCase()),
-            ...cloudTargets.map((cp) =>
-              ((cp as { os?: string }).os || "").toLowerCase()
-            ),
-          ];
-          const hasNonWinTarget = allTargetOses.some(
-            (os) => os && !os.includes("win")
+      // Proactively warn sender if selected target directory syntax doesn't match target peer's OS (skip built-in __DOWNLOADS__!)
+      if (targetDirToUse && targetDirToUse !== "__DOWNLOADS__") {
+        const isWinPath = /^[A-Za-z]:/.test(targetDirToUse);
+        const isUnixPath =
+          targetDirToUse.startsWith("/") && !targetDirToUse.startsWith("//");
+        const allTargetOses = targetList.map((u) => u.os.toLowerCase());
+        const hasNonWinTarget = allTargetOses.some(
+          (os) => os && !os.includes("win")
+        );
+        const hasWinTarget = allTargetOses.some((os) => os.includes("win"));
+        if ((isWinPath && hasNonWinTarget) || (isUnixPath && hasWinTarget)) {
+          onToast(
+            lang === "zh"
+              ? `提示：目标目录「${targetDirToUse}」与对方系统不兼容，将自动保存至对方默认目录`
+              : `Note: "${targetDirToUse}" is incompatible with target OS; saving to peer's default folder`,
+            "info"
           );
-          const hasWinTarget = allTargetOses.some((os) => os.includes("win"));
-          if ((isWinPath && hasNonWinTarget) || (isUnixPath && hasWinTarget)) {
-            onToast(
-              lang === "zh"
-                ? `提示：目标目录「${targetDirToUse}」与对方系统不兼容，将自动保存至对方默认目录`
-                : `Note: "${targetDirToUse}" is incompatible with target OS; saving to peer's default folder`,
-              "info"
-            );
-          }
-        }
-
-        // Per-file automatic 1x retry for transient relay/network hiccups so 3-photo batches never drop!
-        const sendOneFile = async () => {
-          const lanSentKeys = new Set<string>();
-          for (const peer of lanTargets) {
-            const pkey = `${peer.device_name.trim().toLowerCase()}::${peer.os
-              .trim()
-              .toLowerCase()}`;
-            try {
-              await p2pSendFile({
-                ip: peer.ip,
-                port: peer.http_port,
-                peerName: peer.device_name,
-                targetId: peer.device_id,
-                filePath,
-                relPath,
-                pinCode: peerPinInput || undefined,
-                batchId,
-                batchIndex: i,
-                batchTotal: files.length,
-                targetDir: targetDirToUse,
-              });
-              lanSentKeys.add(pkey);
-              lanSentKeys.add(peer.device_id);
-              sentAny = true;
-            } catch (lanErr) {
-              const hasCloudFallback = cloudTargets.some(
-                (cp) =>
-                  cp.device_id === peer.device_id ||
-                  cp.device_name.trim().toLowerCase() ===
-                    peer.device_name.trim().toLowerCase()
-              );
-              if (!hasCloudFallback) {
-                throw lanErr;
-              }
-            }
-          }
-
-          if (currentCloud.connected || directTarget?.kind === "cloud") {
-            const remainingCloud = cloudTargets.filter((cp) => {
-              const cname = cp.device_name.trim().toLowerCase();
-              return (
-                !lanSentKeys.has(cp.device_id) &&
-                !lanSentKeys.has(cname) &&
-                !lanSentKeys.has(
-                  `${cname}::${((cp as { os?: string }).os || "")
-                    .trim()
-                    .toLowerCase()}`
-                )
-              );
-            });
-            if (remainingCloud.length > 0) {
-              for (const cp of remainingCloud) {
-                await cloudSendFile({
-                  filePath,
-                  relPath,
-                  targetId: cp.device_id,
-                  targetLabel: cp.device_name,
-                  batchId,
-                  batchIndex: i,
-                  batchTotal: files.length,
-                  targetDir: targetDirToUse,
-                });
-                sentAny = true;
-              }
-            }
-          }
-        };
-
-        try {
-          await sendOneFile();
-        } catch (firstErr) {
-          const errStr = String(firstErr);
-          if (errStr.includes("停止") || errStr.includes("cancel")) {
-            throw firstErr;
-          }
-          // Brief backoff and 1 automatic retry
-          await new Promise((r) => setTimeout(r, 400));
-          await sendOneFile();
-        }
-
-        // Gentle pacing between consecutive files so HTTPS relay / MQTT never rate-limits rapid iOS photo bursts
-        if (i + 1 < files.length) {
-          await new Promise((r) => setTimeout(r, 180));
         }
       }
 
-      if (!sentAny) {
-        for (const fp of files) {
-          await p2pShareToPortal({ kind: "file", filePath: fp });
+      const sendOneFileToTarget = async (
+        tgt: UnifiedTarget,
+        filePath: string,
+        fileIndex: number,
+        totalFiles: number,
+        deviceBatchId: string | null
+      ) => {
+        const relPath =
+          job.relPaths[filePath] || relPathMapRef.current.get(filePath) || null;
+
+        const attemptSend = async () => {
+          if (tgt.lanPeer) {
+            try {
+              await p2pSendFile({
+                ip: tgt.lanPeer.ip,
+                port: tgt.lanPeer.http_port,
+                peerName: tgt.deviceName,
+                targetId: tgt.deviceId,
+                filePath,
+                relPath,
+                pinCode: peerPinInput || undefined,
+                batchId: deviceBatchId,
+                batchIndex: fileIndex,
+                batchTotal: totalFiles,
+                targetDir: targetDirToUse,
+              });
+              return;
+            } catch (lanErr) {
+              if (!tgt.cloudPeer) throw lanErr;
+            }
+          }
+          if (tgt.cloudPeer || directTarget?.kind === "cloud") {
+            await cloudSendFile({
+              filePath,
+              relPath,
+              targetId: tgt.deviceId,
+              targetLabel: tgt.deviceName,
+              batchId: deviceBatchId,
+              batchIndex: fileIndex,
+              batchTotal: totalFiles,
+              targetDir: targetDirToUse,
+            });
+          }
+        };
+
+        // v0.42.0 Item #6: Automatic 3-round retry with progressive backoff & route healing (1.5s / 3.5s / 6.0s)
+        const backoffMs = [1500, 3500, 6000];
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt <= backoffMs.length; attempt++) {
+          if (
+            (primaryBatchId && cancelledBatchIdsRef.current.has(primaryBatchId)) ||
+            (deviceBatchId && cancelledBatchIdsRef.current.has(deviceBatchId))
+          ) {
+            throw new Error("传输已停止");
+          }
+          try {
+            await attemptSend();
+            return;
+          } catch (err) {
+            lastErr = err;
+            const errStr = String(err);
+            if (isNonRetryableError(errStr) || attempt >= backoffMs.length) {
+              throw err;
+            }
+            const waitMs = backoffMs[attempt];
+            onToast(
+              lang === "zh"
+                ? `「${baseName(filePath)} → ${tgt.deviceName}」网络波动，${(waitMs / 1000).toFixed(1)} 秒后自动重试（第 ${attempt + 1}/${backoffMs.length} 次）…`
+                : `"${baseName(filePath)} → ${tgt.deviceName}" interrupted, auto-retrying in ${(waitMs / 1000).toFixed(1)}s (${attempt + 1}/${backoffMs.length})…`,
+              "info"
+            );
+            cloudPingPresence().catch(() => {});
+            await new Promise((r) => setTimeout(r, waitMs));
+          }
         }
-        onToast(
-          lang === "zh"
-            ? "尚未勾选互联设备，请在「软件设置」配对或勾选目标设备"
-            : "No checked peers; connect in Settings first",
-          "info"
+        throw lastErr;
+      };
+
+      const sendAllFilesToOneTarget = async (tgt: UnifiedTarget) => {
+        const deviceBatchId = isMultiDevice
+          ? `${batchBase}::${tgt.deviceId}`
+          : primaryBatchId;
+
+        for (let i = 0; i < files.length; i++) {
+          if (
+            (primaryBatchId && cancelledBatchIdsRef.current.has(primaryBatchId)) ||
+            (deviceBatchId && cancelledBatchIdsRef.current.has(deviceBatchId))
+          ) {
+            throw new Error("传输已停止");
+          }
+          if (!isMultiDevice) {
+            currentIdx = i;
+            if (activeOutgoingRunRef.current) {
+              activeOutgoingRunRef.current.currentFileIdx = i;
+            }
+            if (files.length > 1) {
+              setBatchProgress({
+                currentIndex: i,
+                totalFiles: files.length,
+                currentFileName: baseName(files[i]),
+              });
+            } else {
+              setBatchProgress(null);
+            }
+          }
+
+          await sendOneFileToTarget(tgt, files[i], i, files.length, deviceBatchId);
+
+          if (isMultiDevice) {
+            setMultiDeviceBatch((mb) => {
+              if (!mb || !mb.devices[tgt.deviceId]) return mb;
+              return {
+                ...mb,
+                devices: {
+                  ...mb.devices,
+                  [tgt.deviceId]: {
+                    ...mb.devices[tgt.deviceId],
+                    currentIndex: i,
+                    filePct: 100,
+                  },
+                },
+              };
+            });
+          }
+
+          if (i + 1 < files.length) {
+            await new Promise((r) => setTimeout(r, 150));
+          }
+        }
+
+        // v0.42.0 Item #14: End-of-Batch Manifest Verification (file count, names/rel_paths, and sizes verified on Receiver!)
+        // If ANY file was dropped or size-mismatched, automatically re-send ONLY the missing/mismatched file(s) and re-verify!
+        if (files.length >= 2 && deviceBatchId) {
+          for (let vRound = 0; vRound < 2; vRound++) {
+            const vRes = await verifyTransferBatch({
+              batchId: deviceBatchId,
+              expectedPaths: files,
+              relPaths: job.relPaths,
+              lanIp: tgt.lanPeer?.ip ?? null,
+              lanPort: tgt.lanPeer?.http_port ?? null,
+              targetId: tgt.deviceId,
+            }).catch(() => null);
+            if (!vRes || !vRes.supported || vRes.ok) {
+              break;
+            }
+            const badIndices = Array.from(
+              new Set([...vRes.missing_indices, ...vRes.mismatched_indices])
+            ).filter((idx) => idx >= 0 && idx < files.length);
+            if (badIndices.length === 0) break;
+            onToast(
+              lang === "zh"
+                ? `批次校验检测到「${tgt.deviceName}」缺失/异常 ${badIndices.length} 个文件，正在自动补发…`
+                : `Batch verify detected ${badIndices.length} missing/mismatched file(s) on ${tgt.deviceName}, auto-resending…`,
+              "info"
+            );
+            for (const missIdx of badIndices) {
+              await sendOneFileToTarget(
+                tgt,
+                files[missIdx],
+                missIdx,
+                files.length,
+                deviceBatchId
+              );
+            }
+            if (vRound === 1) {
+              const finalCheck = await verifyTransferBatch({
+                batchId: deviceBatchId,
+                expectedPaths: files,
+                relPaths: job.relPaths,
+                lanIp: tgt.lanPeer?.ip ?? null,
+                lanPort: tgt.lanPeer?.http_port ?? null,
+                targetId: tgt.deviceId,
+              }).catch(() => null);
+              if (finalCheck && finalCheck.supported && !finalCheck.ok) {
+                throw new Error(
+                  lang === "zh"
+                    ? `批次完整性校验未通过（${tgt.deviceName} 仅确认 ${finalCheck.verified_count}/${finalCheck.expected_count} 个文件）`
+                    : `Batch verification incomplete (${tgt.deviceName} verified ${finalCheck.verified_count}/${finalCheck.expected_count} files)`
+                );
+              }
+            }
+          }
+        }
+
+        if (isMultiDevice) {
+          setMultiDeviceBatch((mb) => {
+            if (!mb || !mb.devices[tgt.deviceId]) return mb;
+            return {
+              ...mb,
+              devices: {
+                ...mb.devices,
+                [tgt.deviceId]: {
+                  ...mb.devices[tgt.deviceId],
+                  currentIndex: Math.max(0, files.length - 1),
+                  filePct: 100,
+                  completed: true,
+                },
+              },
+            };
+          });
+        }
+      };
+
+      if (isMultiDevice) {
+        const results = await Promise.allSettled(
+          targetList.map((tgt) =>
+            sendAllFilesToOneTarget(tgt).catch((err) => {
+              setMultiDeviceBatch((mb) => {
+                if (!mb || !mb.devices[tgt.deviceId]) return mb;
+                return {
+                  ...mb,
+                  devices: {
+                    ...mb.devices,
+                    [tgt.deviceId]: {
+                      ...mb.devices[tgt.deviceId],
+                      failed: true,
+                    },
+                  },
+                };
+              });
+              throw { tgt, err };
+            })
+          )
         );
+        const failures = results.filter(
+          (r): r is PromiseRejectedResult => r.status === "rejected"
+        );
+        const okCount = results.length - failures.length;
+        if (failures.length > 0) {
+          const firstReason = failures[0].reason as {
+            tgt?: UnifiedTarget;
+            err?: unknown;
+          };
+          const errMsg = firstReason?.err
+            ? String(firstReason.err)
+            : String(failures[0].reason);
+          if (okCount === 0) {
+            throw new Error(errMsg);
+          }
+          onToast(
+            lang === "zh"
+              ? `已完成 ${okCount}/${results.length} 台设备传输；部分设备失败：${errMsg}`
+              : `Completed ${okCount}/${results.length} device(s); partial failure: ${errMsg}`,
+            "error"
+          );
+        } else {
+          onToast(
+            lang === "zh"
+              ? `已完成 ${files.length} 个文件的无损校验传输（全部 ${results.length} 台设备已核验完成）`
+              : `Verified & sent ${files.length} file(s) to all ${results.length} device(s)`,
+            "success"
+          );
+        }
       } else {
+        await sendAllFilesToOneTarget(targetList[0]);
         onToast(
           lang === "zh"
             ? `已完成 ${files.length} 个文件的无损校验传输（→ ${job.targetSummary}）`
-            : `Sent ${files.length} file(s) with SHA-256 verification (→ ${job.targetSummary})`,
+            : `Sent ${files.length} file(s) with SHA-256 & manifest verification (→ ${job.targetSummary})`,
           "success"
         );
       }
@@ -2231,6 +2516,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       activeOutgoingBatchIdRef.current = null;
       preemptingFlagRef.current = false;
       setBatchProgress(null);
+      setTimeout(() => {
+        setMultiDeviceBatch((mb) => (mb?.batchBase === batchBase ? null : mb));
+      }, 900);
       // v0.37.0 Item #15: Automatically remove temporary staged copies inside shared_inbox / cineecatch_staged after transfer completes
       // (safely ignores original user files outside cache directories!).
       if (!preemptingFlagRef.current) {
@@ -2401,18 +2689,17 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     return true;
   };
 
+  // v0.42.0 Item #14: Deduplicate strictly by full path (NEVER drop 2 distinct iOS photos that share a generic filename like image.jpg!)
   const stageFilesIntoCache = (files: string[]) => {
     if (files.length === 0) return;
     setPendingSharedQueue((prev) => {
       const next = [...prev];
+      const existingSet = new Set(next);
       for (const f of files) {
-        const fname = baseName(f).toLowerCase();
-        const filtered = next.filter(
-          (ex) => baseName(ex).toLowerCase() !== fname
-        );
-        filtered.push(f);
-        next.length = 0;
-        next.push(...filtered);
+        if (!existingSet.has(f)) {
+          existingSet.add(f);
+          next.push(f);
+        }
       }
       return next;
     });
@@ -2949,12 +3236,58 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             <FolderOpen size={14} className="accent-icon" />{" "}
             <strong>{t.sync.targetDirTitle}</strong>
           </span>
-          <button
-            className="btn btn-sm btn-outline btn-pill target-dir-add-btn"
-            onClick={() => setAddingTargetDir((v) => !v)}
-          >
-            <FolderPlus size={13} /> {t.sync.targetDirAdd}
-          </button>
+          <div className="target-dir-header-actions">
+            {platform.os === "ios" && (
+              <button
+                className={`btn btn-sm btn-outline btn-pill target-dir-add-btn ios-icloud-hdr-btn ${
+                  iosIcloudBound ? "bound" : ""
+                }`}
+                title={
+                  iosIcloudBound
+                    ? `iCloud: ${iosIcloudBound}`
+                    : lang === "zh"
+                    ? "授权一次「iCloud 云盘 → 下载」目录，后续收到下载目录文件将全自动直存"
+                    : "Authorize iCloud Drive → Downloads once for silent auto-save"
+                }
+                onClick={async () => {
+                  try {
+                    const p = await iosPickFolderWithBookmark("icloud_downloads");
+                    if (p) {
+                      setIosIcloudBound(p);
+                      onToast(
+                        lang === "zh"
+                          ? "已绑定 iCloud 云盘下载目录，后续收到文件将自动直存！"
+                          : "Bound iCloud Drive Downloads folder!",
+                        "success"
+                      );
+                    }
+                  } catch (err) {
+                    if (!String(err).includes("CANCELLED")) {
+                      onToast(String(err), "error");
+                    }
+                  }
+                }}
+              >
+                <Cloud size={12} />
+                <span className="ios-icloud-prefix">iCloud</span>
+                <span>
+                  {iosIcloudBound
+                    ? lang === "zh"
+                      ? "已授权"
+                      : "OK"
+                    : lang === "zh"
+                    ? "授权"
+                    : "Bind"}
+                </span>
+              </button>
+            )}
+            <button
+              className="btn btn-sm btn-outline btn-pill target-dir-add-btn"
+              onClick={() => setAddingTargetDir((v) => !v)}
+            >
+              <FolderPlus size={13} /> {t.sync.targetDirAdd}
+            </button>
+          </div>
         </div>
 
         <div className="target-dir-chips">
@@ -2979,42 +3312,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           >
             {lang === "zh" ? "下载目录" : "Downloads"}
           </button>
-          {platform.os === "ios" && (
-            <button
-              className="dir-tag-chip"
-              title={
-                iosIcloudBound
-                  ? `iCloud: ${iosIcloudBound}`
-                  : lang === "zh"
-                  ? "授权一次「iCloud 云盘 → 下载」目录，后续收到下载目录文件将全自动直存"
-                  : "Authorize iCloud Drive → Downloads once for silent auto-save"
-              }
-              onClick={async () => {
-                try {
-                  const p = await iosPickFolderWithBookmark("icloud_downloads");
-                  if (p) {
-                    setIosIcloudBound(p);
-                    onToast(
-                      lang === "zh"
-                        ? "已绑定 iCloud 云盘下载目录，后续收到文件将自动直存！"
-                        : "Bound iCloud Drive Downloads folder!",
-                      "success"
-                    );
-                  }
-                } catch (err) {
-                  onToast(String(err), "error");
-                }
-              }}
-            >
-              {iosIcloudBound
-                ? lang === "zh"
-                  ? "iCloud 下载已授权 ✓"
-                  : "iCloud Downloads ✓"
-                : lang === "zh"
-                ? "授权 iCloud 下载目录"
-                : "Bind iCloud Downloads"}
-            </button>
-          )}
           {targetDirTags.map((dir) => (
             <div
               key={dir}
@@ -3138,9 +3435,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 ? t.sync.sendingProg
                 : t.sync.receivingProg}
               : <strong>{prog.file_name}</strong>
-              {prog.direction === "outgoing" && activeOutgoingTarget && (
-                <span className="prog-target-tag">→ {activeOutgoingTarget}</span>
-              )}
+              {prog.direction === "outgoing" &&
+                (prog.batch_id && batchTargetNameMapRef.current.get(prog.batch_id) ? (
+                  <span className="prog-target-tag">
+                    → {batchTargetNameMapRef.current.get(prog.batch_id)}
+                  </span>
+                ) : activeOutgoingTarget ? (
+                  <span className="prog-target-tag">→ {activeOutgoingTarget}</span>
+                ) : null)}
               {prog.channel_label && (
                 <span
                   className={`prog-channel-pill ${
@@ -3238,6 +3540,24 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </div>
 
           {(() => {
+            // v0.42.0 Item #9: When multi-device parallel batch is active, the shared bottom overall bar
+            // represents all devices combined; individual device cards show per-device file counts cleanly!
+            if (prog.direction === "outgoing" && multiDeviceBatch) {
+              if ((prog.batch_total ?? 1) > 1) {
+                return (
+                  <div className="prog-batch-info" style={{ marginTop: 4 }}>
+                    <span>
+                      {lang === "zh" ? "本设备文件" : "Device file"}:{" "}
+                      <strong>
+                        {Math.min((prog.batch_index ?? 0) + 1, prog.batch_total ?? 1)} /{" "}
+                        {prog.batch_total}
+                      </strong>
+                    </span>
+                  </div>
+                );
+              }
+              return null;
+            }
             // v0.37.0 Item #9: Render Overall Batch Progress Bar on BOTH Sender AND Receiver!
             const effBatchTotal =
               prog.batch_total && prog.batch_total > 1
@@ -3282,17 +3602,18 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             );
           })()}
 
+          {/* v0.42.0 Item #4: Unified system standard buttons below progress bar (removed .btn-pill capsule shape) */}
           <div className="prog-controls-centered">
             {prog.status === "paused" ? (
               <button
-                className="btn btn-sm btn-primary btn-pill"
+                className="btn btn-sm btn-primary"
                 onClick={() => handleResumeTransfer(prog.transfer_id)}
               >
                 <Play size={12} /> {t.sync.resumeBtn}
               </button>
             ) : (
               <button
-                className="btn btn-sm btn-outline btn-pill"
+                className="btn btn-sm btn-outline"
                 onClick={() => handlePauseTransfer(prog.transfer_id)}
               >
                 <Pause size={12} /> {t.sync.pauseBtn}
@@ -3301,7 +3622,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             {prog.direction === "outgoing" ? (
               lastFileBatch && (
                 <button
-                  className="btn btn-sm btn-secondary btn-pill"
+                  className="btn btn-sm btn-secondary"
                   onClick={() => handleRetryStalledTransfer(prog.transfer_id)}
                 >
                   <RotateCcw size={12} /> {t.sync.retryBtn}
@@ -3309,7 +3630,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               )
             ) : (
               <button
-                className="btn btn-sm btn-secondary btn-pill"
+                className="btn btn-sm btn-secondary"
                 onClick={async () => {
                   await refreshStatus();
                   onToast(
@@ -3325,7 +3646,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               </button>
             )}
             <button
-              className="btn btn-sm btn-danger-outline btn-pill"
+              className="btn btn-sm btn-danger-outline"
               onClick={() => handleStopTransfer(prog.transfer_id)}
             >
               <Square size={12} /> {t.sync.stopBtn}
@@ -3334,6 +3655,50 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         </div>
         );
       })}
+
+      {/* v0.42.0 Item #9: Shared Bottom Overall Progress Bar for simultaneous Multi-Device Transfers */}
+      {multiDeviceBatch &&
+        (() => {
+          const devList = Object.values(multiDeviceBatch.devices);
+          if (devList.length < 2) return null;
+          const totalSlots = devList.length * multiDeviceBatch.totalFilesPerDevice;
+          const doneDevices = devList.filter((d) => d.completed).length;
+          let sumFrac = 0;
+          for (const d of devList) {
+            if (d.completed) {
+              sumFrac += multiDeviceBatch.totalFilesPerDevice;
+            } else {
+              sumFrac +=
+                d.currentIndex + Math.min(99.5, Math.max(0, d.filePct)) / 100;
+            }
+          }
+          const allDone = doneDevices === devList.length;
+          const overallPct = allDone
+            ? 100
+            : Math.min(99.9, (sumFrac / Math.max(1, totalSlots)) * 100);
+          return (
+            <div className="glass-card multi-device-overall-banner">
+              <div className="prog-batch-info">
+                <span>
+                  <strong>
+                    {lang === "zh" ? "多设备总进度" : "Multi-Device Overall"}
+                  </strong>
+                  :{" "}
+                  {lang === "zh"
+                    ? `${doneDevices} / ${devList.length} 台设备已完成`
+                    : `${doneDevices} / ${devList.length} devices done`}
+                </span>
+                <strong>{overallPct.toFixed(1)}%</strong>
+              </div>
+              <div className="prog-track prog-track-batch">
+                <div
+                  className="prog-fill prog-fill-batch prog-fill-flowing"
+                  style={{ width: `${overallPct}%` }}
+                />
+              </div>
+            </div>
+          );
+        })()}
 
       {/* Queued File Transfer Tasks Stack (v0.32.0 Item #4: Drag-to-Reorder, Drag-to-Top Preemption & Context Menu) */}
       {transferQueue.length > 0 && (
@@ -3509,7 +3874,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           </div>
           <div className="action-btn-group">
             <button
-              className="btn btn-sm btn-primary btn-pill"
+              className="btn btn-sm btn-primary"
               onClick={async () => {
                 await refreshStatus();
                 onToast(
@@ -3523,7 +3888,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <RotateCcw size={13} /> {t.sync.retryBtn}
             </button>
             <button
-              className="btn btn-sm btn-ghost btn-pill"
+              className="btn btn-sm btn-ghost"
               onClick={() => setIncomingInterrupted(null)}
             >
               <X size={14} />

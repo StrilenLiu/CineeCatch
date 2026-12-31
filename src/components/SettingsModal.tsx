@@ -151,6 +151,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       const rep = await diagnoseNetworkAndRelays();
       setNetDiag(rep);
+      // v0.42.0 Item #12: In Compact Mode, push the full detailed probe summary into the bottom-right toast balloon!
+      if ((form.ui_mode || "compact") === "compact") {
+        onToast(
+          form.language === "zh" ? rep.summary_zh : rep.summary_en,
+          rep.stun.udp_punch_ready ? "success" : "info"
+        );
+      }
     } catch (err) {
       onToast(String(err), "error");
     } finally {
@@ -188,9 +195,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [newSubdirName, setNewSubdirName] = useState("");
   const [iosIcloudDownloadsPath, setIosIcloudDownloadsPath] = useState<string | null>(null);
 
-  // Diagnostic Logs Viewer modal (Item #4)
+  // Diagnostic Logs Viewer modal (Item #4 + v0.42.0 Item #16 filter pills)
   const [showLogsModal, setShowLogsModal] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [logFilter, setLogFilter] = useState<
+    "all" | "toast" | "network" | "errors"
+  >("all");
 
   // Cache stats & clear (v0.37.0 Item #13)
   const [cacheStats, setCacheStats] = useState<AppCacheStats | null>(null);
@@ -651,7 +661,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.41.0)
+            (v0.42.0)
           </h3>
         </div>
 
@@ -762,14 +772,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
 
-              {/* v0.38.0: Live Network, NAT Type, 10-Server CN+Global STUN & 7-Platform Global Relay Pool Diagnostics */}
+              {/* v0.38.0 / v0.42.0 Items #1 & #12: Live Network, NAT Type, STUN & Global Relay Pool Probe */}
               <div className="net-diag-card">
                 <div className="net-diag-head">
                   <span className="net-diag-title">
                     <Activity size={14} className="accent-icon" />
                     {isZh
-                      ? "网络穿透与全球中转节点实测（毫秒探针）"
-                      : "NAT Traversal & Global Relay Live Probe"}
+                      ? "网络穿透与全球中转节点实测探针"
+                      : "NAT Traversal & Global Relay Probe"}
                   </span>
                   <button
                     type="button"
@@ -792,116 +802,158 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
 
-                {netDiag && (
-                  <div className="net-diag-body">
-                    <div
-                      className={`net-diag-summary ${
-                        netDiag.stun.udp_punch_ready
-                          ? "ok"
-                          : netDiag.relays.some((r) => r.ok)
-                          ? "warn"
-                          : "err"
-                      }`}
-                    >
-                      {isZh ? netDiag.summary_zh : netDiag.summary_en}
-                    </div>
+                {netDiag &&
+                  (() => {
+                    const relayOkCnt = netDiag.relays.filter((r) => r.ok).length;
+                    const compactSummary = netDiag.stun.udp_punch_ready
+                      ? isZh
+                        ? "跨网状态极佳：支持 UDP 打洞直连"
+                        : "Cross-net great: UDP direct ready"
+                      : relayOkCnt > 0
+                      ? isZh
+                        ? `跨网可用：${relayOkCnt} 个加密中转待命`
+                        : `Cross-net ready: ${relayOkCnt} relay(s) OK`
+                      : isZh
+                      ? "跨网受限：请检查网络或代理"
+                      : "Cross-net limited: check network/VPN";
+                    const compactNatLabel = (() => {
+                      const raw = isZh
+                        ? netDiag.stun.nat_label_zh
+                        : netDiag.stun.nat_label_en;
+                      if (!isCompact) return raw;
+                      if (isZh) {
+                        if (raw.includes("圆锥型"))
+                          return "圆锥型 NAT 支持 UDP 打洞跨网直连";
+                        if (raw.includes("对称型"))
+                          return "对称型 NAT 自动使用加密中转";
+                        if (raw.includes("受限"))
+                          return "受限型 NAT 优先尝试打洞/中转";
+                        return raw
+                          .replace(/[（(]/g, " ")
+                          .replace(/[）)]/g, "")
+                          .replace(/，[^，。]*$/g, "")
+                          .trim();
+                      }
+                      return raw.replace(/\s*\([^)]*\)/g, "").trim();
+                    })();
+                    return (
+                      <div className="net-diag-body">
+                        <div
+                          className={`net-diag-summary ${
+                            netDiag.stun.udp_punch_ready
+                              ? "ok"
+                              : relayOkCnt > 0
+                              ? "warn"
+                              : "err"
+                          }`}
+                          title={isZh ? netDiag.summary_zh : netDiag.summary_en}
+                        >
+                          {isCompact
+                            ? compactSummary
+                            : isZh
+                            ? netDiag.summary_zh
+                            : netDiag.summary_en}
+                        </div>
 
-                    <div className="net-diag-meta-row">
-                      <span>
-                        <strong>{isZh ? "NAT 类型：" : "NAT Type: "}</strong>
-                        {isZh
-                          ? netDiag.stun.nat_label_zh
-                          : netDiag.stun.nat_label_en}
-                      </span>
-                      {netDiag.stun.public_ip && (
-                        <code>IP: {netDiag.stun.public_ip}</code>
-                      )}
-                      {netDiag.stun.vpn_proxy_detected && (
-                        <span className="net-diag-vpn-tag">
-                          VPN / Proxy: {netDiag.stun.vpn_interface_hint}
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="net-diag-subhead">
-                      {isZh
-                        ? `STUN 穿透节点（${
-                            netDiag.stun.servers.filter((s) => s.ok).length
-                          }/${netDiag.stun.servers.length} 可达${
-                            netDiag.stun.used_dynamic_fallback
-                              ? " · 已触发在线平替"
-                              : ""
-                          }）`
-                        : `STUN Pool (${
-                            netDiag.stun.servers.filter((s) => s.ok).length
-                          }/${netDiag.stun.servers.length} OK)`}
-                    </div>
-                    <div className="net-diag-chip-grid">
-                      {netDiag.stun.servers.map((s) => {
-                        const cls = !s.ok
-                          ? "chip-bad"
-                          : (s.latency_ms ?? 999) <= 150
-                          ? "chip-good"
-                          : "chip-mid";
-                        return (
+                        <div className="net-diag-meta-row">
                           <span
-                            key={s.host_port}
-                            className={`net-diag-chip ${cls}`}
-                            title={`${s.host_port} (${s.region.toUpperCase()})${
-                              s.mapped_addr ? ` → ${s.mapped_addr}` : ""
-                            }${s.error ? ` | ${s.error}` : ""}`}
+                            title={
+                              isZh
+                                ? netDiag.stun.nat_label_zh
+                                : netDiag.stun.nat_label_en
+                            }
                           >
-                            <i className="net-dot" />
-                            <span className="chip-name">{s.label}</span>
-                            <span className="chip-ms">
-                              {s.ok ? `${s.latency_ms}ms` : isZh ? "超时" : "ERR"}
-                            </span>
+                            <strong>{isZh ? "NAT 类型：" : "NAT Type: "}</strong>
+                            {compactNatLabel}
                           </span>
-                        );
-                      })}
-                    </div>
+                          {netDiag.stun.public_ip && (
+                            <code>IP: {netDiag.stun.public_ip}</code>
+                          )}
+                          {netDiag.stun.vpn_proxy_detected && (
+                            <span className="net-diag-vpn-tag">
+                              VPN / Proxy: {netDiag.stun.vpn_interface_hint}
+                            </span>
+                          )}
+                        </div>
 
-                    {!netDiag.lan_only_mode && (
-                      <>
                         <div className="net-diag-subhead">
                           {isZh
-                            ? `全球多平台加密中转池（${
-                                netDiag.relays.filter((r) => r.ok).length
-                              }/${netDiag.relays.length} 可达 · 波动时自动热切换）`
-                            : `Global Encrypted Relay Pool (${
-                                netDiag.relays.filter((r) => r.ok).length
-                              }/${netDiag.relays.length} OK)`}
+                            ? `STUN 穿透节点（${
+                                netDiag.stun.servers.filter((s) => s.ok).length
+                              }/${netDiag.stun.servers.length} 可达${
+                                netDiag.stun.used_dynamic_fallback && !isCompact
+                                  ? " · 已触发在线平替"
+                                  : ""
+                              }）`
+                            : `STUN Pool (${
+                                netDiag.stun.servers.filter((s) => s.ok).length
+                              }/${netDiag.stun.servers.length} OK)`}
                         </div>
                         <div className="net-diag-chip-grid">
-                          {netDiag.relays.map((r) => {
-                            const cls = !r.ok
+                          {netDiag.stun.servers.map((s) => {
+                            const cls = !s.ok
                               ? "chip-bad"
-                              : (r.latency_ms ?? 999) <= 500
+                              : (s.latency_ms ?? 999) <= 150
                               ? "chip-good"
                               : "chip-mid";
                             return (
                               <span
-                                key={r.name}
+                                key={s.host_port}
                                 className={`net-diag-chip ${cls}`}
-                                title={`${r.name} [${r.region}]${
-                                  r.error ? ` | ${r.error}` : ""
-                                }`}
+                                title={`${s.host_port} (${s.region.toUpperCase()})${
+                                  s.mapped_addr ? ` → ${s.mapped_addr}` : ""
+                                }${s.error ? ` | ${s.error}` : ""}`}
                               >
                                 <i className="net-dot" />
-                                <span className="chip-name">{r.name}</span>
+                                <span className="chip-name">{s.label}</span>
                                 <span className="chip-ms">
-                                  {r.ok
-                                    ? `${r.latency_ms}ms`
-                                    : r.error || (isZh ? "不可达" : "ERR")}
+                                  {s.ok ? `${s.latency_ms}ms` : isZh ? "超时" : "ERR"}
                                 </span>
                               </span>
                             );
                           })}
                         </div>
-                      </>
-                    )}
-                  </div>
-                )}
+
+                        {!netDiag.lan_only_mode && (
+                          <>
+                            <div className="net-diag-subhead">
+                              {isZh
+                                ? isCompact
+                                  ? `全球多平台加密中转池 (${relayOkCnt}/${netDiag.relays.length}可达)`
+                                  : `全球多平台加密中转池（${relayOkCnt}/${netDiag.relays.length} 可达 · 波动时自动热切换）`
+                                : `Global Encrypted Relay Pool (${relayOkCnt}/${netDiag.relays.length} OK)`}
+                            </div>
+                            <div className="net-diag-chip-grid">
+                              {netDiag.relays.map((r) => {
+                                const cls = !r.ok
+                                  ? "chip-bad"
+                                  : (r.latency_ms ?? 999) <= 500
+                                  ? "chip-good"
+                                  : "chip-mid";
+                                return (
+                                  <span
+                                    key={r.name}
+                                    className={`net-diag-chip ${cls}`}
+                                    title={`${r.name} [${r.region}]${
+                                      r.error ? ` | ${r.error}` : ""
+                                    }`}
+                                  >
+                                    <i className="net-dot" />
+                                    <span className="chip-name">{r.name}</span>
+                                    <span className="chip-ms">
+                                      {r.ok
+                                        ? `${r.latency_ms}ms`
+                                        : r.error || (isZh ? "不可达" : "ERR")}
+                                    </span>
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()}
               </div>
 
               {/* v0.33.0 Item #4: LAN-Only Privacy Switch — Compact Mode hides (禁用公网中转) and puts it as FIRST LINE of hover tooltip! */}
@@ -1595,12 +1647,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         className="settings-select"
                         title={monitorTip}
                         value={
+                          form.capture_monitor_id ??
                           selectedMonitorId ??
                           (monitors.length > 1 ? -2 : monitors[0]?.id ?? "")
                         }
-                        onChange={(e) =>
-                          onSelectMonitorId?.(Number(e.target.value))
-                        }
+                        onChange={(e) => {
+                          const nextMon = Number(e.target.value);
+                          setForm({ ...form, capture_monitor_id: nextMon });
+                          onSelectMonitorId?.(nextMon);
+                        }}
                       >
                         {monitors.map((m, idx) => (
                           <option key={m.id} value={m.id}>
@@ -1729,6 +1784,48 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 );
               })()}
             </div>
+
+            {/* v0.42.0 Item #10: Dedicated toggle for Capture Quick OCR result popup (decoupled from Compact/Standard mode!) */}
+            {!platform.is_mobile &&
+              (() => {
+                const qOcrFull = isZh
+                  ? "截图快捷图转文弹出文字小窗（关闭则直接复制识别结果到剪贴板）"
+                  : "Show Floating Popup for Capture Quick OCR (when OFF, copies text directly to clipboard)";
+                return (
+                  <div
+                    className="toggle-switch-row"
+                    title={qOcrFull}
+                    style={{
+                      marginTop: 10,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      padding: "7px 10px",
+                      borderRadius: 9,
+                      background: "var(--bg-sunken)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <span style={{ fontSize: 12.5 }}>
+                      {compactText(qOcrFull)}
+                    </span>
+                    <span
+                      className={`ios-toggle ${
+                        form.quick_ocr_popup ? "on" : ""
+                      }`}
+                      onClick={() =>
+                        setForm({
+                          ...form,
+                          quick_ocr_popup: !form.quick_ocr_popup,
+                        })
+                      }
+                    >
+                      <span className="ios-toggle-knob" />
+                    </span>
+                  </div>
+                );
+              })()}
           </div>
 
           {/* Section 4: AirSync Preferences & Save Directory (Desktop & Mobile "保存目录" picker!) */}
@@ -2392,13 +2489,87 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
 
+            <div className="log-filter-bar">
+              {(
+                [
+                  {
+                    id: "all",
+                    label: isZh ? "全部" : "All",
+                    count: logs.length,
+                  },
+                  {
+                    id: "toast",
+                    label: isZh ? "弹窗提示" : "Toasts & Notices",
+                    count: logs.filter(
+                      (e) => e.module === "toast" || e.module === "notify"
+                    ).length,
+                  },
+                  {
+                    id: "network",
+                    label: isZh ? "传输网络" : "Transfer & Network",
+                    count: logs.filter((e) =>
+                      [
+                        "transfer",
+                        "cloud_room",
+                        "storage",
+                        "intake",
+                        "clipboard",
+                      ].includes(e.module)
+                    ).length,
+                  },
+                  {
+                    id: "errors",
+                    label: isZh ? "仅警告与报错" : "Warnings & Errors",
+                    count: logs.filter(
+                      (e) =>
+                        e.level.toUpperCase() === "WARN" ||
+                        e.level.toUpperCase() === "ERROR"
+                    ).length,
+                  },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  className={`log-filter-pill ${
+                    logFilter === f.id ? "active" : ""
+                  }`}
+                  onClick={() => setLogFilter(f.id)}
+                >
+                  {f.label} <span className="log-filter-cnt">{f.count}</span>
+                </button>
+              ))}
+            </div>
+
             <div className="logs-scroll-box">
-              {logs.length === 0 ? (
-                <p className="muted-text" style={{ padding: 12 }}>
-                  {t.settings.logsEmpty}
-                </p>
-              ) : (
-                logs.map((entry, idx) => (
+              {(() => {
+                const filteredLogs = logs.filter((e) => {
+                  if (logFilter === "all") return true;
+                  if (logFilter === "toast") {
+                    return e.module === "toast" || e.module === "notify";
+                  }
+                  if (logFilter === "network") {
+                    return [
+                      "transfer",
+                      "cloud_room",
+                      "storage",
+                      "intake",
+                      "clipboard",
+                    ].includes(e.module);
+                  }
+                  return (
+                    e.level.toUpperCase() === "WARN" ||
+                    e.level.toUpperCase() === "ERROR"
+                  );
+                });
+                if (filteredLogs.length === 0) {
+                  return (
+                    <p className="muted-text" style={{ padding: 12 }}>
+                      {t.settings.logsEmpty}
+                    </p>
+                  );
+                }
+                return filteredLogs.map((entry, idx) => (
                   <div
                     key={`${entry.timestamp}-${idx}`}
                     className={`log-line log-${entry.level.toLowerCase()}`}
@@ -2414,8 +2585,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                     <span className="log-msg">{entry.message}</span>
                   </div>
-                ))
-              )}
+                ));
+              })()}
             </div>
           </div>
         </div>

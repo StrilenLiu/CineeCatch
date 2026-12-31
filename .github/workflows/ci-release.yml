@@ -159,12 +159,20 @@ jobs:
           mkdir -p src-tauri/gen/apple/assets
           cp -R dist/* src-tauri/gen/apple/assets/ || true
 
-          # 3. Replace cli-options-server dependent xcode-script in project.yml and regenerate xcodeproj
+          # 3. Replace cli-options-server dependent xcode-script in project.yml, embed iOS Photos Share Extension (.appex) & regenerate xcodeproj (v0.42.0 Item #13)
           perl -pi -e 's|npm run -- tauri ios xcode-script.*|echo "Using prebuilt libapp.a"|g' src-tauri/gen/apple/project.yml
+          rm -rf src-tauri/gen/apple/ShareExtension
+          cp -R src-tauri/ios-share-extension src-tauri/gen/apple/ShareExtension
+          rm -f src-tauri/gen/apple/ShareExtension/patch_project_yml.py
+          VER_IOS=$(node -p "require('./package.json').version")
+          python3 src-tauri/ios-share-extension/patch_project_yml.py src-tauri/gen/apple/project.yml "$VER_IOS"
           xcodegen generate --spec src-tauri/gen/apple/project.yml --project src-tauri/gen/apple
 
-          # 4. Configure iOS Local Network, Photo Library, Camera, Files App Sharing & ATS permissions
+          # 4. Configure iOS Local Network, Photo Library, Camera, Files App Sharing & ATS permissions (Host App Info.plist only!)
           for PLIST in src-tauri/gen/apple/*/Info.plist; do
+            if [ "$PLIST" = "src-tauri/gen/apple/ShareExtension/Info.plist" ]; then
+              continue
+            fi
             if [ -f "$PLIST" ]; then
               /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" 2>/dev/null || true
               /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 'CineeCatch 妙捕需要访问本地局域网以发现同网设备并高速同步剪贴板与文件。'" "$PLIST"
@@ -218,7 +226,7 @@ jobs:
           done
 
           XCODEPROJ=$(ls -d src-tauri/gen/apple/*.xcodeproj | head -n 1)
-          SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{flag=1;next} flag && NF {print $1; exit}')
+          SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{flag=1;next} flag && NF {print $1}' | grep -v 'ShareExtension' | head -n 1)
           CONFIG=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Build Configurations:/{flag=1;next} /^$/{flag=0} flag {print $1}' | grep -i '^release$' | head -n 1)
           CONFIG=${CONFIG:-release}
           echo "Building Xcode project: $XCODEPROJ | Scheme: $SCHEME | Config: $CONFIG"
@@ -238,6 +246,7 @@ jobs:
 
           APP_DIR=$(find src-tauri/gen/apple/DerivedData/Build/Products -name "*.app" | head -n 1)
           echo "Packaged iOS app bundle found at: $APP_DIR"
+          ls -la "$APP_DIR/PlugIns" || true
           VER=$(node -p "require('./package.json').version")
           mkdir -p ipa_stage/Payload
           cp -R "$APP_DIR" ipa_stage/Payload/
