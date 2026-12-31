@@ -3661,8 +3661,8 @@ select.mini-select:focus {
 }
 
 .peer-item.peer-invited {
-  border-color: rgba(139, 92, 246, 0.55) !important;
-  background: rgba(139, 92, 246, 0.08) !important;
+  border-color: rgba(59, 130, 246, 0.48) !important;
+  background: rgba(59, 130, 246, 0.06) !important;
 }
 
 .peer-item.peer-waiting {
@@ -3679,13 +3679,15 @@ select.mini-select:focus {
   font-weight: 500;
 }
 
+/* v0.43.0 Item #6: Unified clean Green / Blue / Gray / White badge palette (removed distracting purples) */
 .peer-consent-badge.invite {
-  background: rgba(139, 92, 246, 0.22);
-  color: #a78bfa;
+  background: rgba(59, 130, 246, 0.16);
+  color: #60a5fa;
 }
 
 [data-theme="light"] .peer-consent-badge.invite {
-  color: #6d28d9;
+  color: #2563eb;
+  background: rgba(59, 130, 246, 0.12);
 }
 
 .peer-consent-badge.waiting {
@@ -3698,19 +3700,27 @@ select.mini-select:focus {
   color: var(--text-muted);
 }
 
-/* v0.27.0 Real-Time Friend-List Roster: Online = Vibrant Color, Offline = Dimmed Grayscale */
+/* v0.27.0 / v0.43.0 Item #13: Offline peers remain clickable & drop-targetable for auto-queued sending */
 .peer-item {
   transition: filter 0.25s ease, opacity 0.25s ease, border-color 0.25s ease, background 0.25s ease;
 }
 
 .peer-item.peer-offline {
-  filter: grayscale(1) !important;
-  opacity: 0.56 !important;
+  filter: grayscale(0.85) !important;
+  opacity: 0.68 !important;
   background: var(--bg-sunken) !important;
   border: 1px dashed var(--border-subtle) !important;
   color: var(--text-muted) !important;
   box-shadow: none !important;
-  cursor: default !important;
+  cursor: pointer !important;
+}
+
+.peer-item.peer-offline.drop-active,
+.peer-item.peer-offline.selected-offline {
+  filter: none !important;
+  opacity: 0.92 !important;
+  border: 1px solid rgba(59, 130, 246, 0.55) !important;
+  background: rgba(59, 130, 246, 0.08) !important;
 }
 
 .peer-item.peer-offline .peer-title strong {
@@ -3768,11 +3778,10 @@ select.mini-select:focus {
   font-size: 11.5px !important;
 }
 
-/* Item #13: Dual Progress Bar (Current File + Overall Batch Progress) */
+/* Item #13 / v0.43.0 Item #8: Dual Progress Bar (Current File + Overall Batch Progress, clean spacing without dashed line) */
 .prog-batch-block {
-  margin-top: 7px;
-  padding-top: 6px;
-  border-top: 1px dashed var(--border-subtle);
+  margin-top: 8px;
+  padding-top: 2px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -4009,14 +4018,32 @@ select.mini-select:focus {
   justify-content: center !important;
 }
 
-/* Item #9: Centered pill transfer controls */
+/* Item #9 / v0.43.0 Items #5 & #11: Centered equal-width unified capsule transfer controls */
 .prog-controls-centered {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  margin-top: 8px;
+  gap: 8px;
+  margin-top: 9px;
   flex-wrap: wrap;
+}
+
+.prog-controls-centered .btn {
+  min-width: 96px;
+  justify-content: center;
+}
+
+/* v0.43.0 Item #11: Equal-width sibling buttons in dialogs / modals */
+.equal-btn-group {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+
+.equal-btn-group .btn {
+  width: 100%;
+  justify-content: center;
 }
 
 /* Item #10: Animated flowing colorful gradient on ALL progress bars */
@@ -5270,6 +5297,18 @@ button[data-drop-zone="send-files"].drop-active {
   pointer-events: none;
 }
 
+/* v0.43.0 Item #9: Preserved breakpoint progress fill for preempt-paused queued task */
+.prog-fill-queued-paused {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #38bdf8, #3b82f6);
+  opacity: 0.78;
+  transition: width 0.2s ease;
+}
+
 /* ===== v0.32.0 Queue Drag-to-Reorder & Drag-to-Top Preemption Styles ===== */
 .queue-draggable-item {
   cursor: grab;
@@ -5588,41 +5627,43 @@ button[data-drop-zone="send-files"].drop-active {
   border: 1px solid transparent;
 }
 
+/* v0.43.0 Item #6: Clean Green / Blue / Neutral Gray / White badge palette (eliminated clashing purples & amber) */
 .prog-channel-pill.ch-lan {
-  background: rgba(34, 197, 94, 0.16);
+  background: rgba(34, 197, 94, 0.14);
   color: #4ade80;
-  border-color: rgba(34, 197, 94, 0.34);
+  border-color: rgba(34, 197, 94, 0.32);
 }
 
 .prog-channel-pill.ch-udp {
-  background: rgba(56, 189, 248, 0.16);
-  color: #38bdf8;
-  border-color: rgba(56, 189, 248, 0.34);
+  background: rgba(59, 130, 246, 0.16);
+  color: #60a5fa;
+  border-color: rgba(59, 130, 246, 0.34);
 }
 
 .prog-channel-pill.ch-relay {
-  background: rgba(139, 92, 246, 0.16);
-  color: #c084fc;
-  border-color: rgba(139, 92, 246, 0.34);
+  background: rgba(59, 130, 246, 0.12);
+  color: #93c5fd;
+  border-color: rgba(59, 130, 246, 0.28);
 }
 
 .prog-channel-pill.ch-emergency {
-  background: rgba(245, 158, 11, 0.16);
-  color: #fbbf24;
-  border-color: rgba(245, 158, 11, 0.34);
+  background: var(--bg-sunken);
+  color: var(--text-secondary);
+  border-color: var(--border-subtle);
 }
 
 [data-theme="light"] .prog-channel-pill.ch-lan {
   color: #15803d;
 }
 [data-theme="light"] .prog-channel-pill.ch-udp {
-  color: #0369a1;
+  color: #1d4ed8;
 }
 [data-theme="light"] .prog-channel-pill.ch-relay {
-  color: #6d28d9;
+  color: #2563eb;
+  background: rgba(59, 130, 246, 0.1);
 }
 [data-theme="light"] .prog-channel-pill.ch-emergency {
-  color: #b45309;
+  color: var(--text-secondary);
 }
 
 .prog-detail-line {
@@ -5642,15 +5683,15 @@ button[data-drop-zone="send-files"].drop-active {
   padding: 1px 7px;
   border-radius: 99px;
   font-size: 10.5px;
-  font-weight: 600;
-  background: rgba(245, 158, 11, 0.14);
-  color: #fbbf24;
-  border: 1px solid rgba(245, 158, 11, 0.32);
+  font-weight: 500;
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-secondary);
+  border: 1px solid rgba(148, 163, 184, 0.26);
 }
 
 [data-theme="light"] .peer-consent-badge.new-peer {
-  color: #b45309;
-  background: rgba(245, 158, 11, 0.12);
+  color: var(--text-secondary);
+  background: rgba(148, 163, 184, 0.12);
 }
 
 .weak-pass-hint {
@@ -5895,7 +5936,7 @@ button[data-drop-zone="send-files"].drop-active {
   white-space: nowrap;
 }
 
-/* Item #1 (v0.40.0): Smooth remaining time (ETA) prediction pill for large / long-running transfers */
+/* Item #1 (v0.40.0) / v0.43.0 Item #6: Clean neutral Gray/White ETA prediction pill (removed purple) */
 .eta-pill {
   display: inline-flex;
   align-items: center;
@@ -5903,17 +5944,17 @@ button[data-drop-zone="send-files"].drop-active {
   padding: 1px 8px;
   border-radius: 99px;
   font-size: 11px;
-  font-weight: 600;
-  background: rgba(139, 92, 246, 0.14);
-  color: #c4b5fd;
-  border: 1px solid rgba(139, 92, 246, 0.3);
+  font-weight: 500;
+  background: var(--bg-sunken);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
   white-space: nowrap;
 }
 
 [data-theme="light"] .eta-pill {
-  background: rgba(124, 58, 237, 0.1);
-  color: #6d28d9;
-  border-color: rgba(124, 58, 237, 0.26);
+  background: var(--bg-sunken);
+  color: var(--text-secondary);
+  border-color: var(--border-subtle);
 }
 
 /* Item #3 (v0.40.0): Calm, slow, mathematically 0-seam / 0-jump flowing colored borders matching v0.38.0's exact
@@ -6336,6 +6377,13 @@ button[data-drop-zone="send-files"].drop-active {
 .log-filter-cnt {
   font-size: 10.5px;
   opacity: 0.78;
+}
+
+/* v0.43.0 Item #3: Log Viewer chronological sort toggle pill */
+.log-sort-pill {
+  margin-left: auto;
+  border-color: var(--border-input);
+  color: var(--text-primary);
 }
 
 /* v0.42.0 Item #2: Pure SVG capture overlay ensures zero full-screen Metal 2D canvas on Intel Mac Big Sur */

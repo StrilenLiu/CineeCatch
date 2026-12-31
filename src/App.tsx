@@ -133,7 +133,7 @@ export const App: React.FC = () => {
   // Keep OS window title strictly "CineeCatch v0.41.0" & expose data-lang for CSS layout centering (Item #15)
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.42.0";
+      document.title = "CineeCatch v0.43.0";
       document.documentElement.dataset.lang = lang;
     }
   }, [isCaptureOverlay, lang]);

@@ -2076,14 +2076,14 @@ async fn finalize_incoming_stream_file(
             .as_deref()
             .map(|s| s == "__DOWNLOADS__" || s.eq_ignore_ascii_case("Downloads"))
             .unwrap_or(false);
-        let written_ok = commit_temp_file_with_ios_bookmark_support(
+        let Some(actual_saved_path) = commit_temp_file_with_ios_bookmark_support(
             &dl_state.app_handle,
             temp_file,
             &dest,
             is_downloads,
         )
-        .await;
-        if !written_ok {
+        .await
+        else {
             let _ = tokio::fs::remove_file(temp_file).await;
             let _ = tokio::fs::remove_dir_all(piece_dir).await;
             let msg = format!(
@@ -2092,8 +2092,8 @@ async fn finalize_incoming_stream_file(
             );
             emit_fail(msg.clone());
             return Err(msg);
-        }
-        let saved_str = clean_display_path(&dest);
+        };
+        let saved_str = clean_display_path(&actual_saved_path);
         let transport_label = if stream_arc.lan_pull_active.load(Ordering::Relaxed) {
             stream_arc.sender_name.clone()
         } else if stream_arc.udp_p2p_active.load(Ordering::Relaxed) {
@@ -2108,7 +2108,7 @@ async fn finalize_incoming_stream_file(
                     .suppress_outbound_sync(Duration::from_millis(3000));
                 let _ = write_files_clipboard_internal(
                     &dl_state.app_handle,
-                    std::slice::from_ref(&dest),
+                    std::slice::from_ref(&actual_saved_path),
                 );
                 dl_state
                     .p2p_state
@@ -2440,6 +2440,84 @@ impl CloudRoomState {
         self.trigger_cancel_with_batch(transfer_id, None)
     }
 
+    /// Priority preemption pause (v0.43.0 Item #9): halts active upload/download workers & clears
+    /// the current progress card on BOTH sides while PRESERVING `pipe_<resume_key>` pieces on disk
+    /// so resuming the preempted task later continues seamlessly from the exact saved breakpoint!
+    pub fn trigger_preempt_pause(
+        &self,
+        transfer_id: &str,
+        batch_id: Option<String>,
+    ) -> bool {
+        {
+            let mut c = self.cancelled_ids.write();
+            if !c.iter().any(|x| x == transfer_id) {
+                c.push(transfer_id.to_string());
+                if c.len() > 80 {
+                    c.remove(0);
+                }
+            }
+        }
+        self.p2p_state.remove_lan_pull(transfer_id);
+        self.ack_waiters.write().remove(transfer_id);
+        self.stream_waiters.write().remove(transfer_id);
+        let removed_incoming = self.stream_receives.write().remove(transfer_id);
+        let effective_batch_id = batch_id.or_else(|| {
+            removed_incoming
+                .as_ref()
+                .and_then(|s| s.batch_id.clone())
+        });
+        if let Some(ref stream_arc) = removed_incoming {
+            // Stop active receive workers WITHOUT deleting `pipe_<resume_key>` on disk!
+            stream_arc.finalized.store(true, Ordering::SeqCst);
+            let _ = self.app_handle.emit(
+                "p2p://progress",
+                TransferProgressPayload {
+                    transfer_id: transfer_id.to_string(),
+                    file_name: stream_arc.file_name.clone(),
+                    direction: "incoming".to_string(),
+                    transferred_bytes: 0,
+                    total_bytes: stream_arc.total_bytes,
+                    percent: 0.0,
+                    speed_bps: 0,
+                    status: "cancelled".to_string(),
+                    batch_id: effective_batch_id.clone(),
+                    batch_index: stream_arc.batch_index,
+                    batch_total: stream_arc.batch_total,
+                    channel_label: None,
+                    status_detail: None,
+                },
+            );
+        }
+        let had_sender = if let Some(tx) = self.active_controls.write().remove(transfer_id) {
+            let _ = tx.send(TransferControl::Stopped);
+            true
+        } else {
+            removed_incoming.is_some()
+        };
+
+        if let Some((client, topic, key)) = self.current_session_tuple() {
+            let my_id = self.p2p_state.profile.read().device_id.clone();
+            if let Ok(pkt) = encrypt_envelope(
+                &key,
+                &RoomEnvelope::ChunkControl {
+                    transfer_id: transfer_id.to_string(),
+                    sender_id: my_id,
+                    action: "preempt_pause".to_string(),
+                    batch_id: effective_batch_id,
+                },
+            ) {
+                spawn_publish_qos1(client.clone(), topic.clone(), pkt.clone());
+                let c2 = client.clone();
+                let t2 = topic.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let _ = c2.publish(&t2, QoS::AtLeastOnce, false, pkt).await;
+                });
+            }
+        }
+        had_sender
+    }
+
     pub fn trigger_cancel_with_batch(
         &self,
         transfer_id: &str,
@@ -2666,6 +2744,9 @@ impl CloudRoomState {
             .unwrap_or_else(|| self.settings_state.get().relay_endpoint);
 
         let (topic, cipher_key) = derive_topic_and_key(&trimmed);
+
+        // Immediately purge any stale LAN peers discovered under the previous passphrase (v0.43.0 Item #14)
+        self.p2p_state.purge_peers_on_passphrase_change();
 
         {
             let my_id = self.p2p_state.profile.read().device_id.clone();
@@ -5961,6 +6042,80 @@ fn dispatch_decrypted_envelope_nonblocking(
                         );
                     }
                 }
+                "preempt_pause" => {
+                    // Priority preemption pause (v0.43.0 Item #9): halt active workers & clear UI card
+                    // while PRESERVING `pipe_<resume_key>` on disk so later resume continues from the exact breakpoint!
+                    {
+                        let mut c = state.cancelled_ids.write();
+                        if !c.iter().any(|x| x == &transfer_id) {
+                            c.push(transfer_id.clone());
+                            if c.len() > 80 {
+                                c.remove(0);
+                            }
+                        }
+                    }
+                    state
+                        .p2p_state
+                        .set_control(&transfer_id, TransferControl::Stopped);
+                    state.p2p_state.remove_lan_pull(&transfer_id);
+                    state.p2p_state.incoming_progress.write().remove(&transfer_id);
+                    let had_outgoing_waiter = state.stream_waiters.read().contains_key(&transfer_id);
+                    if let Some(tx) = state.active_controls.write().remove(&transfer_id) {
+                        let _ = tx.send(TransferControl::Stopped);
+                    }
+                    let removed_stream = state.stream_receives.write().remove(&transfer_id);
+                    let effective_bid = batch_id
+                        .clone()
+                        .or_else(|| removed_stream.as_ref().and_then(|s| s.batch_id.clone()));
+                    if let Some(stream_arc) = removed_stream {
+                        // Do NOT delete `pipe_<resume_key>`! Keep completed pieces for seamless resume.
+                        stream_arc.finalized.store(true, Ordering::SeqCst);
+                        let _ = state.app_handle.emit(
+                            "p2p://progress",
+                            TransferProgressPayload {
+                                transfer_id: transfer_id.clone(),
+                                file_name: stream_arc.file_name.clone(),
+                                direction: "incoming".to_string(),
+                                transferred_bytes: 0,
+                                total_bytes: stream_arc.total_bytes,
+                                percent: 0.0,
+                                speed_bps: 0,
+                                status: "cancelled".to_string(),
+                                batch_id: effective_bid.clone(),
+                                batch_index: stream_arc.batch_index,
+                                batch_total: stream_arc.batch_total,
+                                channel_label: None,
+                                status_detail: None,
+                            },
+                        );
+                    } else {
+                        let _ = state.app_handle.emit(
+                            "p2p://progress",
+                            TransferProgressPayload {
+                                transfer_id: transfer_id.clone(),
+                                file_name: String::new(),
+                                direction: if had_outgoing_waiter {
+                                    "outgoing".to_string()
+                                } else {
+                                    "incoming".to_string()
+                                },
+                                transferred_bytes: 0,
+                                total_bytes: 0,
+                                percent: 0.0,
+                                speed_bps: 0,
+                                status: "cancelled".to_string(),
+                                batch_id: effective_bid.clone(),
+                                batch_index: None,
+                                batch_total: None,
+                                channel_label: None,
+                                status_detail: None,
+                            },
+                        );
+                    }
+                    if let Some(bid) = effective_bid {
+                        let _ = state.app_handle.emit("p2p://batch-cancelled", bid);
+                    }
+                }
                 _ => {
                     {
                         let mut c = state.cancelled_ids.write();
@@ -6372,16 +6527,24 @@ fn dispatch_decrypted_envelope_nonblocking(
 
                 st.cancelled_ids.write().retain(|id| id != &transfer_id);
 
-                // Early FAT32 4 GiB partition check BEFORE downloading a single byte!
-                if kind == "file" && total_bytes > crate::p2p::FAT32_MAX_FILE_BYTES {
+                // Early destination directory write-permission + FAT32 preflight BEFORE transferring a single byte! (v0.43.0 Item #1)
+                if kind == "file" {
                     let save_dir_str = st.p2p_state.profile.read().save_dir.clone();
-                    let (dest_dir, _) = resolve_incoming_dest_dir_with_notice(
+                    if let Err(preflight_err) = crate::p2p::preflight_incoming_dest_dir(
                         &st.app_handle,
                         &save_dir_str,
                         target_dir.as_deref(),
+                        total_bytes,
                     )
-                    .await;
-                    if let Err(fat_err) = check_dest_fat32_limit(&dest_dir, total_bytes) {
+                    .await
+                    {
+                        crate::logger::log_error(
+                            "transfer",
+                            crate::logger::bi(
+                                format!("接收前目录权限预检未通过（{}）：{}", file_name, preflight_err),
+                                format!("Pre-transfer destination check failed ('{}'): {}", file_name, preflight_err),
+                            ),
+                        );
                         let rej = RoomEnvelope::RelayStreamProgress {
                             transfer_id,
                             target_sender_id: sender_id,
@@ -6400,11 +6563,11 @@ fn dispatch_decrypted_envelope_nonblocking(
                             receiver_relays: Vec::new(),
                             final_sha256: None,
                             done: false,
-                            error: Some(fat_err),
+                            error: Some(preflight_err),
                             notice: None,
                         };
                         if let Ok(pkt) = encrypt_envelope(&k, &rej) {
-                            spawn_publish(c, t, pkt);
+                            spawn_publish_live_reliable(st.clone(), c, t, pkt, &[350]);
                         }
                         return;
                     }
@@ -8065,19 +8228,19 @@ fn dispatch_decrypted_envelope_nonblocking(
                         .as_deref()
                         .map(|s| s == "__DOWNLOADS__" || s.eq_ignore_ascii_case("Downloads"))
                         .unwrap_or(false);
-                    if !crate::p2p::write_file_with_ios_bookmark_support(
+                    let Some(actual_saved_path) = crate::p2p::write_file_with_ios_bookmark_support(
                         &dl_state.app_handle,
                         &dest,
                         &full_data,
                         is_downloads,
                     )
                     .await
-                    {
+                    else {
                         send_rp(0, false, Some("Write file failed".to_string()), None);
                         return;
-                    }
+                    };
                     if !is_auto_sync {
-                        let saved_p = clean_display_path(&dest);
+                        let saved_p = clean_display_path(&actual_saved_path);
                         dl_state.p2p_state.record_batch_commit(
                             batch_id.as_deref(),
                             &safe_name,
@@ -8317,14 +8480,14 @@ async fn try_finalize_assembly_if_complete(
             .as_deref()
             .map(|s| s == "__DOWNLOADS__" || s.eq_ignore_ascii_case("Downloads"))
             .unwrap_or(false);
-        let write_ok = crate::p2p::write_file_with_ios_bookmark_support(
+        let Some(actual_saved_path) = crate::p2p::write_file_with_ios_bookmark_support(
             &state.app_handle,
             &dest,
             &full_data,
             is_downloads,
         )
-        .await;
-        if !write_ok {
+        .await
+        else {
             log_error(
                 "transfer",
                 crate::logger::bi(
@@ -8382,9 +8545,9 @@ async fn try_finalize_assembly_if_complete(
                 );
             }
             return;
-        }
+        };
 
-        let saved_str = clean_display_path(&dest);
+        let saved_str = clean_display_path(&actual_saved_path);
 
         if asm.is_auto_sync {
             if auto_apply {
@@ -8393,7 +8556,7 @@ async fn try_finalize_assembly_if_complete(
                     .suppress_outbound_sync(Duration::from_millis(3000));
                 let _ = write_files_clipboard_internal(
                     &state.app_handle,
-                    std::slice::from_ref(&dest),
+                    std::slice::from_ref(&actual_saved_path),
                 );
                 state
                     .p2p_state

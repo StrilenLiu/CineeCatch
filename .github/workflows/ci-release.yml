@@ -352,6 +352,8 @@ jobs:
           EOF
           npx tauri android init --ci
           npx tauri icon src-tauri/icons/app-icon-mobile.svg
+          # Apply native Android WindowInsets padding (status bar, notch, 3-button nav bar, IME) in MainActivity.kt (v0.43.0 Item #2)
+          python3 -B src-tauri/android-helpers/patch_main_activity.py
           # Register Android Share / "Open With CineeCatch" intents in AndroidManifest.xml
           MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
           if [ -f "$MANIFEST" ] && ! grep -q "android.intent.action.SEND" "$MANIFEST"; then

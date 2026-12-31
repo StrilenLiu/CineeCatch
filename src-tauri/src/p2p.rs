@@ -360,6 +360,9 @@ struct DiscoveryPacket {
     pin_required: bool,
     #[serde(default)]
     blocked_peers: Vec<String>,
+    /// SHA-256 derived room passphrase token so devices with DIFFERENT passphrases NEVER see each other on LAN! (v0.43.0 Item #14)
+    #[serde(default)]
+    auth_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,6 +373,27 @@ struct InfoResponse {
     os: String,
     http_port: u16,
     pin_required: bool,
+    #[serde(default)]
+    auth_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreflightDestRequest {
+    #[serde(default)]
+    pub target_dir: Option<String>,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub file_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreflightDestResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1194,6 +1218,14 @@ impl P2pState {
         compute_lan_auth_token(&pass)
     }
 
+    /// Purge LAN peer cache immediately whenever passphrase changes so devices from old rooms never linger! (v0.43.0 Item #14)
+    pub fn purge_peers_on_passphrase_change(&self) {
+        self.peers.write().clear();
+        let _ = self
+            .app_handle
+            .emit("p2p://peers-updated", Vec::<PeerDevice>::new());
+    }
+
     /// Strict ironclad receiver-side privacy guard (v0.38.0 Option B Security #1 — First-Contact Allowlist!):
     /// 1. Always rejects any explicitly unchecked/blocked device.
     /// 2. Rejects any brand-new unknown device that has NOT been explicitly trusted/checked by the user!
@@ -1463,6 +1495,7 @@ async fn start_http_server(state: Arc<P2pState>) {
         .route("/api/v1/cancel/:id", post(handle_remote_cancel))
         .route("/api/v1/control/:id", post(handle_remote_control))
         .route("/api/v1/transfer-progress/:id", get(handle_transfer_progress))
+        .route("/api/v1/preflight-dest", post(handle_preflight_dest))
         .route("/api/v1/verify-batch", post(handle_verify_batch))
         .route(
             "/api/v1/clipboard",
@@ -1601,6 +1634,148 @@ pub fn verify_batch_manifest_core(
         verified_count,
         missing_indices,
         mismatched_indices,
+    }
+}
+
+/// Pre-transfer destination directory write-permission & FAT32 preflight check (v0.43.0 Item #1):
+/// Runs BEFORE transferring a single byte so permission/disk/FAT32 errors abort in milliseconds!
+pub async fn preflight_incoming_dest_dir(
+    app_handle: &AppHandle,
+    default_save_dir: &str,
+    target_dir: Option<&str>,
+    total_bytes: u64,
+) -> Result<(PathBuf, Option<String>), String> {
+    let (dest_dir, notice) =
+        resolve_incoming_dest_dir_with_notice(app_handle, default_save_dir, target_dir).await;
+
+    if total_bytes > 0 {
+        check_dest_fat32_limit(&dest_dir, total_bytes)?;
+    }
+
+    let is_downloads = target_dir
+        .map(|s| s == "__DOWNLOADS__" || s.eq_ignore_ascii_case("Downloads"))
+        .unwrap_or(false);
+
+    #[cfg(target_os = "ios")]
+    {
+        let bookmarks = load_ios_bookmarks(app_handle);
+        let dest_str = dest_dir.to_string_lossy();
+        let norm_dest = dest_str.strip_prefix("/private").unwrap_or(&dest_str).trim_end_matches('/');
+        let bm_key = if is_downloads { "icloud_downloads" } else { "save_dir" };
+        if let Some((bp, b64)) = bookmarks.get(bm_key) {
+            let nb = bp.strip_prefix("/private").unwrap_or(bp).trim_end_matches('/');
+            if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb))) {
+                let ah = app_handle.clone();
+                let bp_c = bp.clone();
+                let b64_c = b64.clone();
+                let probe_dest = dest_dir.join(format!("cc_probe_{}.tmp", uuid::Uuid::new_v4().simple()));
+                let ok_opt = tokio::task::spawn_blocking(move || {
+                    with_ios_bookmark_dest(&ah, bm_key, &bp_c, &b64_c, &probe_dest, |live_p| {
+                        std::fs::write(live_p, b"ok").map_err(|e| e.to_string())?;
+                        let _ = std::fs::remove_file(live_p);
+                        Ok(())
+                    })
+                })
+                .await
+                .unwrap_or(None);
+                if ok_opt.is_some() {
+                    return Ok((dest_dir, notice));
+                }
+                // For iCloud Downloads, if bookmark expired we cleanly fall back to live Documents/Downloads
+                if is_downloads {
+                    let fb = app_handle
+                        .path()
+                        .document_dir()
+                        .map(|d| d.join("Downloads"))
+                        .unwrap_or_else(|_| resolve_default_save_dir(app_handle));
+                    if tokio::fs::create_dir_all(&fb).await.is_ok() {
+                        return Ok((fb, notice));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = is_downloads;
+
+    if let Err(e) = tokio::fs::create_dir_all(&dest_dir).await {
+        return Err(crate::logger::bi(
+            format!(
+                "接收端目标目录「{}」无法创建或无写入权限（{}），请检查权限或更换保存目录",
+                dest_dir.display(),
+                e
+            ),
+            format!(
+                "Receiver destination folder '{}' cannot be created or is not writable ({})",
+                dest_dir.display(),
+                e
+            ),
+        ));
+    }
+    let probe_path = dest_dir.join(format!(".cc_preflight_{}", uuid::Uuid::new_v4().simple()));
+    match tokio::fs::write(&probe_path, b"ok").await {
+        Ok(()) => {
+            let _ = tokio::fs::remove_file(&probe_path).await;
+            Ok((dest_dir, notice))
+        }
+        Err(e) => Err(crate::logger::bi(
+            format!(
+                "接收端目标目录「{}」无写入权限或磁盘空间不足（{}），已提前取消传输",
+                dest_dir.display(),
+                e
+            ),
+            format!(
+                "Receiver destination folder '{}' lacks write permission or disk space ({}); transfer aborted early",
+                dest_dir.display(),
+                e
+            ),
+        )),
+    }
+}
+
+async fn handle_preflight_dest(
+    State(state): State<Arc<P2pState>>,
+    headers: HeaderMap,
+    Json(req): Json<PreflightDestRequest>,
+) -> Result<Json<PreflightDestResponse>, (StatusCode, String)> {
+    let sender_id = headers
+        .get("x-sender-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let sender_name = headers
+        .get("x-sender-name")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| urlencoding::decode(s).ok().map(|d| d.into_owned()))
+        .unwrap_or_default();
+    verify_lan_passphrase_auth(&state, &headers, sender_id)?;
+    if !state.is_sender_allowed(sender_id, &sender_name) {
+        return Ok(Json(PreflightDestResponse {
+            ok: false,
+            error: Some(
+                "对方尚未勾选信任本设备，已拒绝接收（请在对方设备列表中勾选确认）".to_string(),
+            ),
+            notice: None,
+        }));
+    }
+    let save_dir_str = state.profile.read().save_dir.clone();
+    match preflight_incoming_dest_dir(
+        &state.app_handle,
+        &save_dir_str,
+        req.target_dir.as_deref(),
+        req.total_bytes,
+    )
+    .await
+    {
+        Ok((_, notice)) => Ok(Json(PreflightDestResponse {
+            ok: true,
+            error: None,
+            notice,
+        })),
+        Err(e) => Ok(Json(PreflightDestResponse {
+            ok: false,
+            error: Some(e),
+            notice: None,
+        })),
     }
 }
 
@@ -2005,6 +2180,7 @@ fn spawn_notify_lan_remote_control(
 
 async fn handle_info(State(state): State<Arc<P2pState>>) -> Json<InfoResponse> {
     let prof = state.profile.read().clone();
+    let auth_hash = state.expected_lan_auth_token();
     Json(InfoResponse {
         magic: MAGIC_HEADER.to_string(),
         device_id: prof.device_id,
@@ -2012,6 +2188,7 @@ async fn handle_info(State(state): State<Arc<P2pState>>) -> Json<InfoResponse> {
         os: prof.os,
         http_port: prof.http_port,
         pin_required: !prof.pin_code.is_empty(),
+        auth_hash,
     })
 }
 
@@ -2545,8 +2722,7 @@ fn remove_ios_bookmark(app_handle: &AppHandle, purpose: &str) {
 }
 
 /// Resolve an iOS Security-Scoped Bookmark and execute `write_fn(&live_dest_path)` while security-scoped access is active.
-/// Automatically uses the LIVE resolved `NSURL.path` (survives iCloud File Provider path shifts), refreshes stale bookmarks,
-/// and logs exact bilingual diagnostics if resolution or writing fails! (v0.42.0 Item #18)
+/// Returns `Some(live_dest)` with the EXACT written path on success so Transfer History & "Open Folder" ALWAYS open the exact file location! (v0.43.0 Item #12)
 #[cfg(target_os = "ios")]
 fn with_ios_bookmark_dest<F>(
     app_handle: &AppHandle,
@@ -2555,7 +2731,7 @@ fn with_ios_bookmark_dest<F>(
     b64: &str,
     dest: &Path,
     write_fn: F,
-) -> bool
+) -> Option<PathBuf>
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
@@ -2565,7 +2741,7 @@ where
     use std::ffi::CStr;
 
     let Ok(bm_bytes) = decode_base64_bytes_clean(b64) else {
-        return false;
+        return None;
     };
 
     // Extract relative subpath under the stored bookmarked folder so we always write relative to the LIVE resolved NSURL!
@@ -2584,14 +2760,14 @@ where
             .to_string()
     };
 
-    let (ok, refreshed_opt, err_detail) = unsafe {
+    let (written_path, refreshed_opt, err_detail) = unsafe {
         let ns_data: *mut AnyObject = msg_send![
             class!(NSData),
             dataWithBytes: bm_bytes.as_ptr() as *const std::ffi::c_void,
             length: bm_bytes.len()
         ];
         if ns_data.is_null() {
-            return false;
+            return None;
         }
         let mut is_stale = Bool::NO;
         let mut err: *mut AnyObject = std::ptr::null_mut();
@@ -2619,16 +2795,14 @@ where
             } else {
                 "URLByResolvingBookmarkData returned nil".to_string()
             };
-            return {
-                crate::logger::log_warn(
-                    "storage",
-                    crate::logger::bi(
-                        format!("iOS 目录书签 [{}] 解析失败（可能因重装已过期，请重新授权）：{}", key, desc),
-                        format!("iOS folder bookmark [{}] failed to resolve (may be invalidated after reinstall; please re-authorize): {}", key, desc),
-                    ),
-                );
-                false
-            };
+            crate::logger::log_warn(
+                "storage",
+                crate::logger::bi(
+                    format!("iOS 目录书签 [{}] 解析失败（可能因重装已过期，请重新授权）：{}", key, desc),
+                    format!("iOS folder bookmark [{}] failed to resolve (may be invalidated after reinstall; please re-authorize): {}", key, desc),
+                ),
+            );
+            return None;
         }
 
         let started: Bool = msg_send![url, startAccessingSecurityScopedResource];
@@ -2677,8 +2851,12 @@ where
         }
 
         match res {
-            Ok(()) => (true, refreshed, String::new()),
-            Err(e) => (false, refreshed, format!("started={}, live_dest={}, err={}", started.as_bool(), live_dest.display(), e)),
+            Ok(()) => (Some(live_dest), refreshed, String::new()),
+            Err(e) => (
+                None,
+                refreshed,
+                format!("started={}, live_dest={}, err={}", started.as_bool(), live_dest.display(), e),
+            ),
         }
     };
 
@@ -2686,7 +2864,7 @@ where
         save_ios_bookmark(app_handle, key, &new_path, &new_b64);
     }
 
-    if !ok {
+    if written_path.is_none() {
         crate::logger::log_warn(
             "storage",
             crate::logger::bi(
@@ -2695,7 +2873,7 @@ where
             ),
         );
     }
-    ok
+    written_path
 }
 
 #[cfg(target_os = "ios")]
@@ -2709,13 +2887,14 @@ fn unique_dest_path_preserve_sub(base: &Path, rel_sub: &str) -> PathBuf {
     unique_dest_path(&dir, fname)
 }
 
-/// Write a file atomically while activating any matching iOS Security-Scoped Folder Bookmark (for silent iCloud Drive writes!)
+/// Write a file atomically while activating any matching iOS Security-Scoped Folder Bookmark.
+/// Returns `Some(actual_saved_path)` so callers ALWAYS record the exact visible file path! (v0.43.0 Item #12)
 pub async fn write_file_with_ios_bookmark_support(
     app_handle: &AppHandle,
     dest: &Path,
     data: &[u8],
     is_downloads: bool,
-) -> bool {
+) -> Option<PathBuf> {
     #[cfg(target_os = "ios")]
     {
         let bookmarks = load_ios_bookmarks(app_handle);
@@ -2746,19 +2925,16 @@ pub async fn write_file_with_ios_bookmark_support(
             let ah = app_handle.clone();
             let dest_owned = dest.to_path_buf();
             let data_owned = data.to_vec();
-            let ok = tokio::task::spawn_blocking(move || {
+            let saved_opt = tokio::task::spawn_blocking(move || {
                 with_ios_bookmark_dest(&ah, key, &bp, &b64, &dest_owned, |live_dest| {
-                    // Direct write avoids iCloud File Provider rejecting hidden `.part` dotfiles!
                     std::fs::write(live_dest, &data_owned).map_err(|e| e.to_string())
                 })
             })
             .await
-            .unwrap_or(false);
-            if ok {
-                return true;
+            .unwrap_or(None);
+            if let Some(actual) = saved_opt {
+                return Some(actual);
             }
-            // If iCloud Downloads bookmark failed (e.g. invalidated after Sideloadly reinstall), fall back safely
-            // to live Documents/Downloads + offer iCloud export sheet instead of failing the whole transfer!
             if is_downloads {
                 let fallback_dir = app_handle
                     .path()
@@ -2780,7 +2956,7 @@ pub async fn write_file_with_ios_bookmark_support(
                         ),
                     );
                     ios_offer_icloud_downloads_export(app_handle, &fb_dest);
-                    return true;
+                    return Some(fb_dest);
                 }
             }
         }
@@ -2788,34 +2964,45 @@ pub async fn write_file_with_ios_bookmark_support(
 
     let part_dir = dest.parent().unwrap_or(dest);
     let _ = tokio::fs::create_dir_all(part_dir).await;
-    let part_path = part_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
-    let ok = tokio::fs::write(&part_path, data).await.is_ok()
-        && tokio::fs::rename(&part_path, dest).await.is_ok();
-    if !ok {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return false;
-    }
 
+    // On iOS Documents, write directly to the visible filename (NEVER rename a hidden `.part` dotfile into Documents,
+    // which causes iOS Files App `fileproviderd` to hide or fail to index the new file! v0.43.0 Item #12)
     #[cfg(target_os = "ios")]
-    if is_downloads {
-        let (_, used_fallback) = resolve_os_downloads_dir_with_flag(app_handle);
-        if used_fallback {
-            ios_offer_icloud_downloads_export(app_handle, dest);
+    {
+        if tokio::fs::write(dest, data).await.is_err() {
+            return None;
         }
+        if is_downloads {
+            let (_, used_fallback) = resolve_os_downloads_dir_with_flag(app_handle);
+            if used_fallback {
+                ios_offer_icloud_downloads_export(app_handle, dest);
+            }
+        }
+        return Some(dest.to_path_buf());
     }
-    #[cfg(not(target_os = "ios"))]
-    let _ = (app_handle, is_downloads);
 
-    true
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (app_handle, is_downloads);
+        let part_path = part_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
+        let ok = tokio::fs::write(&part_path, data).await.is_ok()
+            && tokio::fs::rename(&part_path, dest).await.is_ok();
+        if !ok {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return None;
+        }
+        Some(dest.to_path_buf())
+    }
 }
 
 /// Zero-RAM-bloat streaming commit of an already-written temp file to `dest` (handles GB-scale files on Desktop & iOS!)
+/// Returns `Some(actual_saved_path)` verified on disk so Transfer History & "Open Folder" ALWAYS open the exact file! (v0.43.0 Item #12)
 pub async fn commit_temp_file_with_ios_bookmark_support(
     app_handle: &AppHandle,
     temp_file: &Path,
     dest: &Path,
     is_downloads: bool,
-) -> bool {
+) -> Option<PathBuf> {
     #[cfg(target_os = "ios")]
     {
         let bookmarks = load_ios_bookmarks(app_handle);
@@ -2845,17 +3032,12 @@ pub async fn commit_temp_file_with_ios_bookmark_support(
             let ah = app_handle.clone();
             let src_owned = temp_file.to_path_buf();
             let dest_owned = dest.to_path_buf();
-            let ok = tokio::task::spawn_blocking(move || {
+            let saved_opt = tokio::task::spawn_blocking(move || {
                 with_ios_bookmark_dest(&ah, key, &bp, &b64, &dest_owned, |live_dest| {
-                    // Try direct copy first (avoids CloudDocs/FileProvider EPERM on cross-device rename & hidden `.part` dotfiles!)
                     if std::fs::copy(&src_owned, live_dest).is_ok() {
                         let _ = std::fs::remove_file(&src_owned);
                         return Ok(());
                     }
-                    if std::fs::rename(&src_owned, live_dest).is_ok() {
-                        return Ok(());
-                    }
-                    // Last-resort direct byte write
                     let bytes = std::fs::read(&src_owned).map_err(|e| e.to_string())?;
                     std::fs::write(live_dest, &bytes).map_err(|e| e.to_string())?;
                     let _ = std::fs::remove_file(&src_owned);
@@ -2863,9 +3045,9 @@ pub async fn commit_temp_file_with_ios_bookmark_support(
                 })
             })
             .await
-            .unwrap_or(false);
-            if ok {
-                return true;
+            .unwrap_or(None);
+            if let Some(actual) = saved_opt {
+                return Some(actual);
             }
             if is_downloads {
                 let fallback_dir = app_handle
@@ -2879,9 +3061,7 @@ pub async fn commit_temp_file_with_ios_bookmark_support(
                     .and_then(|n| n.to_str())
                     .unwrap_or("file.bin");
                 let fb_dest = unique_dest_path(&fallback_dir, fname);
-                if tokio::fs::rename(temp_file, &fb_dest).await.is_ok()
-                    || tokio::fs::copy(temp_file, &fb_dest).await.is_ok()
-                {
+                if tokio::fs::copy(temp_file, &fb_dest).await.is_ok() {
                     let _ = tokio::fs::remove_file(temp_file).await;
                     let _ = app_handle.emit(
                         "p2p://notice",
@@ -2891,82 +3071,129 @@ pub async fn commit_temp_file_with_ios_bookmark_support(
                         ),
                     );
                     ios_offer_icloud_downloads_export(app_handle, &fb_dest);
-                    return true;
+                    return Some(fb_dest);
                 }
             }
         }
-    }
 
-    let part_dir = dest.parent().unwrap_or(dest);
-    let _ = tokio::fs::create_dir_all(part_dir).await;
-    if let Err(rename_err) = tokio::fs::rename(temp_file, dest).await {
-        let part_path = part_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
-        match tokio::fs::copy(temp_file, &part_path).await {
-            Ok(_) => match tokio::fs::rename(&part_path, dest).await {
-                Ok(_) => {
-                    let _ = tokio::fs::remove_file(temp_file).await;
-                }
-                Err(fin_err) => {
-                    crate::logger::log_error(
-                        "transfer",
-                        crate::logger::bi(
-                            format!(
-                                "文件落盘重命名失败：源「{}」→ 目标「{}」（{} / {}）",
-                                temp_file.display(),
-                                dest.display(),
-                                rename_err,
-                                fin_err
-                            ),
-                            format!(
-                                "commit_temp_file final rename failed: src='{}' dest='{}' ({} / {})",
-                                temp_file.display(),
-                                dest.display(),
-                                rename_err,
-                                fin_err
-                            ),
+        // CRITICAL iOS Files App Visibility Fix (v0.43.0 Item #12):
+        // ALWAYS create a fresh file inside `Documents` via `tokio::fs::copy(temp_file, dest)` + remove temp!
+        // NEVER `rename()` a temp file from `Library/Caches` or `tmp` (or a `.dotfile`) into `Documents`,
+        // because APFS `rename()` preserves cache/hidden xattrs & causes iOS Files App (`fileproviderd`) to NOT display the file!
+        let part_dir = dest.parent().unwrap_or(dest);
+        let _ = tokio::fs::create_dir_all(part_dir).await;
+        match tokio::fs::copy(temp_file, dest).await {
+            Ok(copied_bytes) => {
+                let _ = tokio::fs::remove_file(temp_file).await;
+                crate::logger::log_info(
+                    "storage",
+                    crate::logger::bi(
+                        format!(
+                            "iOS 文件已写入可见目录：{}（{} 字节）",
+                            dest.display(),
+                            copied_bytes
                         ),
-                    );
-                    let _ = tokio::fs::remove_file(&part_path).await;
-                    return false;
+                        format!(
+                            "iOS file committed to visible folder: {} ({} bytes)",
+                            dest.display(),
+                            copied_bytes
+                        ),
+                    ),
+                );
+                if is_downloads {
+                    let (_, used_fallback) = resolve_os_downloads_dir_with_flag(app_handle);
+                    if used_fallback {
+                        ios_offer_icloud_downloads_export(app_handle, dest);
+                    }
                 }
-            },
+                return Some(dest.to_path_buf());
+            }
             Err(copy_err) => {
                 crate::logger::log_error(
                     "transfer",
                     crate::logger::bi(
                         format!(
-                            "文件落盘复制失败：源「{}」→ 目标「{}」（{} / {}）",
+                            "iOS 文件落盘复制失败：源「{}」→ 目标「{}」（{}）",
                             temp_file.display(),
                             dest.display(),
-                            rename_err,
                             copy_err
                         ),
                         format!(
-                            "commit_temp_file copy failed: src='{}' dest='{}' ({} / {})",
+                            "iOS commit_temp_file copy failed: src='{}' dest='{}' ({})",
                             temp_file.display(),
                             dest.display(),
-                            rename_err,
                             copy_err
                         ),
                     ),
                 );
-                let _ = tokio::fs::remove_file(&part_path).await;
-                return false;
+                return None;
             }
         }
     }
 
-    #[cfg(target_os = "ios")]
-    if is_downloads {
-        let (_, used_fallback) = resolve_os_downloads_dir_with_flag(app_handle);
-        if used_fallback {
-            ios_offer_icloud_downloads_export(app_handle, dest);
-        }
-    }
     #[cfg(not(target_os = "ios"))]
-    let _ = (app_handle, is_downloads);
-
-    true
+    {
+        let _ = (app_handle, is_downloads);
+        let part_dir = dest.parent().unwrap_or(dest);
+        let _ = tokio::fs::create_dir_all(part_dir).await;
+        if let Err(rename_err) = tokio::fs::rename(temp_file, dest).await {
+            let part_path = part_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
+            match tokio::fs::copy(temp_file, &part_path).await {
+                Ok(_) => match tokio::fs::rename(&part_path, dest).await {
+                    Ok(_) => {
+                        let _ = tokio::fs::remove_file(temp_file).await;
+                    }
+                    Err(fin_err) => {
+                        crate::logger::log_error(
+                            "transfer",
+                            crate::logger::bi(
+                                format!(
+                                    "文件落盘重命名失败：源「{}」→ 目标「{}」（{} / {}）",
+                                    temp_file.display(),
+                                    dest.display(),
+                                    rename_err,
+                                    fin_err
+                                ),
+                                format!(
+                                    "commit_temp_file final rename failed: src='{}' dest='{}' ({} / {})",
+                                    temp_file.display(),
+                                    dest.display(),
+                                    rename_err,
+                                    fin_err
+                                ),
+                            ),
+                        );
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        return None;
+                    }
+                },
+                Err(copy_err) => {
+                    crate::logger::log_error(
+                        "transfer",
+                        crate::logger::bi(
+                            format!(
+                                "文件落盘复制失败：源「{}」→ 目标「{}」（{} / {}）",
+                                temp_file.display(),
+                                dest.display(),
+                                rename_err,
+                                copy_err
+                            ),
+                            format!(
+                                "commit_temp_file copy failed: src='{}' dest='{}' ({} / {})",
+                                temp_file.display(),
+                                dest.display(),
+                                rename_err,
+                                copy_err
+                            ),
+                        ),
+                    );
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return None;
+                }
+            }
+        }
+        Some(dest.to_path_buf())
+    }
 }
 
 #[tauri::command]
@@ -4323,21 +4550,22 @@ async fn handle_file_upload(
         }
     }
 
-    if staged_in_temp {
-        let ok = commit_temp_file_with_ios_bookmark_support(
+    let final_dest_path = if staged_in_temp || cfg!(target_os = "ios") {
+        let Some(actual) = commit_temp_file_with_ios_bookmark_support(
             &state.app_handle,
             &part_path,
             &dest_path,
             is_downloads_tag,
         )
-        .await;
-        if !ok {
+        .await
+        else {
             let _ = tokio::fs::remove_file(&part_path).await;
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Finalize file into target folder failed".to_string(),
             ));
-        }
+        };
+        actual
     } else {
         tokio::fs::rename(&part_path, &dest_path)
             .await
@@ -4348,9 +4576,10 @@ async fn handle_file_upload(
                     format!("Finalize file failed: {}", e),
                 )
             })?;
-    }
+        dest_path.clone()
+    };
 
-    let saved_str = clean_display_path(&dest_path);
+    let saved_str = clean_display_path(&final_dest_path);
 
     // On iOS, when Downloads tag targeted iCloud Drive but sideloaded sandbox blocked direct write,
     // offer native iCloud Drive Export sheet so 1 tap places it in iCloud Drive -> Downloads! (Item #11)
@@ -4358,7 +4587,7 @@ async fn handle_file_upload(
     if !staged_in_temp && is_downloads_tag && !is_auto_clip_file {
         let (_, used_fallback) = resolve_os_downloads_dir_with_flag(&state.app_handle);
         if used_fallback {
-            ios_offer_icloud_downloads_export(&state.app_handle, &dest_path);
+            ios_offer_icloud_downloads_export(&state.app_handle, &final_dest_path);
         }
     }
     #[cfg(not(target_os = "ios"))]
@@ -4369,7 +4598,7 @@ async fn handle_file_upload(
             state.suppress_outbound_sync(Duration::from_millis(3000));
             let _ = write_files_clipboard_internal(
                 &state.app_handle,
-                std::slice::from_ref(&dest_path),
+                std::slice::from_ref(&final_dest_path),
             );
             state.suppress_outbound_sync(Duration::from_millis(3000));
         }
@@ -4491,6 +4720,7 @@ fn create_discovery_udp_socket() -> Result<tokio::net::UdpSocket, String> {
 }
 
 pub async fn broadcast_presence_once(sock: &tokio::net::UdpSocket, state: &Arc<P2pState>) {
+    let my_auth_hash = state.expected_lan_auth_token();
     let packet = {
         let mut prof = state.profile.write();
         prof.local_ip = detect_best_physical_lan_ip();
@@ -4502,6 +4732,7 @@ pub async fn broadcast_presence_once(sock: &tokio::net::UdpSocket, state: &Arc<P
             http_port: prof.http_port,
             pin_required: !prof.pin_code.is_empty(),
             blocked_peers: state.get_blocked_peers_vec(),
+            auth_hash: my_auth_hash,
         }
     };
 
@@ -4564,6 +4795,12 @@ async fn start_discovery_service(state: Arc<P2pState>) {
                 }
                 let my_id = state.profile.read().device_id.clone();
                 if pkt.device_id == my_id {
+                    continue;
+                }
+                // Strict LAN passphrase isolation (v0.43.0 Item #14):
+                // Devices on the same Wi-Fi with DIFFERENT passphrases NEVER see or leak info to each other!
+                let my_auth = state.expected_lan_auth_token();
+                if !my_auth.is_empty() && pkt.auth_hash != my_auth {
                     continue;
                 }
                 let ip_str = remote.ip().to_string();
@@ -5149,6 +5386,47 @@ pub async fn send_file_to_peer_with_target(
         .and_then(|n| n.to_str())
         .unwrap_or("file.bin")
         .to_string();
+
+    // v0.43.0 Item #1: Pre-transfer destination directory permission & FAT32 preflight BEFORE hashing/streaming!
+    if !is_auto_sync {
+        let (sid_pre, sname_pre) = {
+            let prof = p2p.profile.read();
+            (prof.device_id.clone(), prof.device_name.clone())
+        };
+        let pre_url = format!("http://{}:{}/api/v1/preflight-dest", ip, port);
+        let auth_tok = p2p.expected_lan_auth_token();
+        let mut pre_req = shared_lan_http_client()
+            .post(&pre_url)
+            .timeout(Duration::from_secs(4))
+            .header("x-sender-id", &sid_pre)
+            .header("x-sender-name", urlencoding::encode(&sname_pre).as_ref())
+            .json(&PreflightDestRequest {
+                target_dir: target_dir.clone(),
+                total_bytes,
+                file_name: Some(file_name.clone()),
+            });
+        if !auth_tok.is_empty() {
+            pre_req = pre_req.header("x-cinee-auth", auth_tok);
+        }
+        if let Ok(resp) = pre_req.send().await {
+            if resp.status().is_success() {
+                if let Ok(pf) = resp.json::<PreflightDestResponse>().await {
+                    if !pf.ok {
+                        return Err(pf.error.unwrap_or_else(|| {
+                            "接收端目标目录无写入权限或不可用，已提前取消传输".to_string()
+                        }));
+                    }
+                }
+            } else if resp.status() == reqwest::StatusCode::FORBIDDEN {
+                let txt = resp.text().await.unwrap_or_default();
+                return Err(if txt.trim().is_empty() {
+                    "配对口令不匹配，对方拒绝接收".to_string()
+                } else {
+                    txt
+                });
+            }
+        }
+    }
 
     // Zero-RAM streaming SHA-256 on blocking pool -> supports unlimited multi-GB LAN transfers without OOM!
     let sha_path = path.clone();
@@ -6649,6 +6927,10 @@ pub async fn p2p_add_manual_peer(
     if info.magic != MAGIC_HEADER {
         return Err("协议版本不匹配".to_string());
     }
+    let my_auth = p2p.expected_lan_auth_token();
+    if !my_auth.is_empty() && !info.auth_hash.is_empty() && info.auth_hash != my_auth {
+        return Err("对方设备的加密口令与本机不一致，请先在软件设置中统一配对口令".to_string());
+    }
 
     let peer_dev = PeerDevice {
         device_id: info.device_id.clone(),
@@ -6857,12 +7139,25 @@ pub fn cancel_active_transfer(
     cloud: tauri::State<'_, Arc<crate::cloud_room::CloudRoomState>>,
     transfer_id: String,
     batch_id: Option<String>,
+    preserve_resume: Option<bool>,
 ) -> bool {
+    let keep_resume = preserve_resume.unwrap_or(false);
     let a = p2p.set_control(&transfer_id, TransferControl::Stopped);
-    spawn_notify_lan_remote_control(p2p.inner(), &transfer_id, "stop", batch_id.clone());
-    let b = cloud.trigger_cancel_with_batch(&transfer_id, batch_id.clone());
-    if let Some(bid) = batch_id {
-        let _ = p2p.app_handle.emit("p2p://batch-cancelled", bid);
+    spawn_notify_lan_remote_control(
+        p2p.inner(),
+        &transfer_id,
+        if keep_resume { "preempt_pause" } else { "stop" },
+        batch_id.clone(),
+    );
+    let b = if keep_resume {
+        cloud.trigger_preempt_pause(&transfer_id, batch_id.clone())
+    } else {
+        cloud.trigger_cancel_with_batch(&transfer_id, batch_id.clone())
+    };
+    if !keep_resume {
+        if let Some(bid) = batch_id {
+            let _ = p2p.app_handle.emit("p2p://batch-cancelled", bid);
+        }
     }
     a || b
 }
@@ -7308,19 +7603,22 @@ fn open_ios_files_app_folder(
 
     window
         .run_on_main_thread(move || unsafe {
-            let dir_lc = dir_owned.to_ascii_lowercase();
+            let dir_reanchored = reanchor_ios_container_path(&app_handle, &dir_owned)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| dir_owned.clone());
+            let dir_lc = dir_reanchored.to_ascii_lowercase();
             let is_non_browsable_staging = dir_lc.contains("/shared_inbox")
                 || dir_lc.contains("/cineecatch_staged")
                 || dir_lc.contains("/library/caches")
                 || dir_lc.contains("/application support/")
                 || (dir_lc.contains("/tmp") && !dir_lc.contains("/documents"));
 
-            let effective_dir = if is_non_browsable_staging || dir_owned.trim().is_empty() {
+            let effective_dir = if is_non_browsable_staging || dir_reanchored.trim().is_empty() {
                 resolve_default_save_dir(&app_handle)
                     .to_string_lossy()
                     .to_string()
             } else {
-                dir_owned.clone()
+                dir_reanchored
             };
 
             let norm_target = effective_dir

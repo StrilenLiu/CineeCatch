@@ -3,7 +3,9 @@ import { createPortal } from "react-dom";
 import {
   Activity,
   AlertTriangle,
+  ArrowDownWideNarrow,
   ArrowLeftRight,
+  ArrowUpNarrowWide,
   Bot,
   CheckCircle2,
   ClipboardPaste,
@@ -195,12 +197,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [newSubdirName, setNewSubdirName] = useState("");
   const [iosIcloudDownloadsPath, setIosIcloudDownloadsPath] = useState<string | null>(null);
 
-  // Diagnostic Logs Viewer modal (Item #4 + v0.42.0 Item #16 filter pills)
+  // Diagnostic Logs Viewer modal (Item #4 + v0.42.0 Item #16 filter pills + v0.43.0 Item #3 sort toggle)
   const [showLogsModal, setShowLogsModal] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [logFilter, setLogFilter] = useState<
     "all" | "toast" | "network" | "errors"
   >("all");
+  const [logSortOrder, setLogSortOrder] = useState<"desc" | "asc">("desc");
 
   // Cache stats & clear (v0.37.0 Item #13)
   const [cacheStats, setCacheStats] = useState<AppCacheStats | null>(null);
@@ -661,7 +664,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.42.0)
+            (v0.43.0)
           </h3>
         </div>
 
@@ -807,11 +810,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     const relayOkCnt = netDiag.relays.filter((r) => r.ok).length;
                     const compactSummary = netDiag.stun.udp_punch_ready
                       ? isZh
-                        ? "跨网状态极佳：支持 UDP 打洞直连"
+                        ? "跨网状态极佳：支持UDP打洞跨网直连"
                         : "Cross-net great: UDP direct ready"
                       : relayOkCnt > 0
                       ? isZh
-                        ? `跨网可用：${relayOkCnt} 个加密中转待命`
+                        ? `跨网可用：${relayOkCnt}个加密中转待命`
                         : `Cross-net ready: ${relayOkCnt} relay(s) OK`
                       : isZh
                       ? "跨网受限：请检查网络或代理"
@@ -820,18 +823,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       const raw = isZh
                         ? netDiag.stun.nat_label_zh
                         : netDiag.stun.nat_label_en;
-                      if (!isCompact) return raw;
+                      if (!isCompact) {
+                        return isZh ? raw.replace(/\s+/g, "") : raw;
+                      }
                       if (isZh) {
                         if (raw.includes("圆锥型"))
-                          return "圆锥型 NAT 支持 UDP 打洞跨网直连";
+                          return "圆锥型NAT支持UDP打洞跨网直连";
                         if (raw.includes("对称型"))
-                          return "对称型 NAT 自动使用加密中转";
+                          return "对称型NAT自动使用加密中转";
                         if (raw.includes("受限"))
-                          return "受限型 NAT 优先尝试打洞/中转";
+                          return "受限型NAT优先尝试打洞/中转";
                         return raw
-                          .replace(/[（(]/g, " ")
+                          .replace(/[（(]/g, "")
                           .replace(/[）)]/g, "")
                           .replace(/，[^，。]*$/g, "")
+                          .replace(/\s+/g, "")
                           .trim();
                       }
                       return raw.replace(/\s*\([^)]*\)/g, "").trim();
@@ -863,11 +869,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 : netDiag.stun.nat_label_en
                             }
                           >
-                            <strong>{isZh ? "NAT 类型：" : "NAT Type: "}</strong>
+                            <strong>{isZh ? "NAT类型：" : "NAT Type: "}</strong>
                             {compactNatLabel}
                           </span>
                           {netDiag.stun.public_ip && (
-                            <code>IP: {netDiag.stun.public_ip}</code>
+                            <code>
+                              {isZh
+                                ? `IP:${netDiag.stun.public_ip}`
+                                : `IP: ${netDiag.stun.public_ip}`}
+                            </code>
                           )}
                           {netDiag.stun.vpn_proxy_detected && (
                             <span className="net-diag-vpn-tag">
@@ -878,13 +888,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                         <div className="net-diag-subhead">
                           {isZh
-                            ? `STUN 穿透节点（${
+                            ? `STUN穿透节点(${
                                 netDiag.stun.servers.filter((s) => s.ok).length
-                              }/${netDiag.stun.servers.length} 可达${
+                              }/${netDiag.stun.servers.length}可达${
                                 netDiag.stun.used_dynamic_fallback && !isCompact
-                                  ? " · 已触发在线平替"
+                                  ? "·已触发在线平替"
                                   : ""
-                              }）`
+                              })`
                             : `STUN Pool (${
                                 netDiag.stun.servers.filter((s) => s.ok).length
                               }/${netDiag.stun.servers.length} OK)`}
@@ -919,8 +929,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             <div className="net-diag-subhead">
                               {isZh
                                 ? isCompact
-                                  ? `全球多平台加密中转池 (${relayOkCnt}/${netDiag.relays.length}可达)`
-                                  : `全球多平台加密中转池（${relayOkCnt}/${netDiag.relays.length} 可达 · 波动时自动热切换）`
+                                  ? `全球多平台加密中转池(${relayOkCnt}/${netDiag.relays.length}可达)`
+                                  : `全球多平台加密中转池(${relayOkCnt}/${netDiag.relays.length}可达·波动时自动热切换)`
                                 : `Global Encrypted Relay Pool (${relayOkCnt}/${netDiag.relays.length} OK)`}
                             </div>
                             <div className="net-diag-chip-grid">
@@ -2539,29 +2549,67 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {f.label} <span className="log-filter-cnt">{f.count}</span>
                 </button>
               ))}
+              {/* v0.43.0 Item #3: Ascending / Descending chronological sort pill */}
+              <button
+                type="button"
+                className="log-filter-pill log-sort-pill"
+                title={
+                  isZh
+                    ? logSortOrder === "desc"
+                      ? "当前倒序（最新在前），点击切换正序"
+                      : "当前正序（最早在前），点击切换倒序"
+                    : logSortOrder === "desc"
+                    ? "Newest first — click for oldest first"
+                    : "Oldest first — click for newest first"
+                }
+                onClick={() =>
+                  setLogSortOrder((prev) => (prev === "desc" ? "asc" : "desc"))
+                }
+              >
+                {logSortOrder === "desc" ? (
+                  <>
+                    <ArrowDownWideNarrow size={12} />
+                    <span>{isZh ? "倒序" : "Newest"}</span>
+                  </>
+                ) : (
+                  <>
+                    <ArrowUpNarrowWide size={12} />
+                    <span>{isZh ? "正序" : "Oldest"}</span>
+                  </>
+                )}
+              </button>
             </div>
 
             <div className="logs-scroll-box">
               {(() => {
-                const filteredLogs = logs.filter((e) => {
-                  if (logFilter === "all") return true;
-                  if (logFilter === "toast") {
-                    return e.module === "toast" || e.module === "notify";
-                  }
-                  if (logFilter === "network") {
-                    return [
-                      "transfer",
-                      "cloud_room",
-                      "storage",
-                      "intake",
-                      "clipboard",
-                    ].includes(e.module);
-                  }
-                  return (
-                    e.level.toUpperCase() === "WARN" ||
-                    e.level.toUpperCase() === "ERROR"
-                  );
-                });
+                const filteredLogs = logs
+                  .map((entry, seq) => ({ entry, seq }))
+                  .filter(({ entry: e }) => {
+                    if (logFilter === "all") return true;
+                    if (logFilter === "toast") {
+                      return e.module === "toast" || e.module === "notify";
+                    }
+                    if (logFilter === "network") {
+                      return [
+                        "transfer",
+                        "cloud_room",
+                        "storage",
+                        "intake",
+                        "clipboard",
+                      ].includes(e.module);
+                    }
+                    return (
+                      e.level.toUpperCase() === "WARN" ||
+                      e.level.toUpperCase() === "ERROR"
+                    );
+                  })
+                  .sort((a, b) => {
+                    const cmp = a.entry.timestamp.localeCompare(
+                      b.entry.timestamp
+                    );
+                    const diff = cmp !== 0 ? cmp : a.seq - b.seq;
+                    return logSortOrder === "desc" ? -diff : diff;
+                  });
                 if (filteredLogs.length === 0) {
                   return (
                     <p className="muted-text" style={{ padding: 12 }}>
@@ -2569,9 +2617,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </p>
                   );
                 }
-                return filteredLogs.map((entry, idx) => (
+                return filteredLogs.map(({ entry, seq }) => (
                   <div
-                    key={`${entry.timestamp}-${idx}`}
+                    key={`${entry.timestamp}-${seq}`}
                     className={`log-line log-${entry.level.toLowerCase()}`}
                   >
                     <div className="log-meta-row">

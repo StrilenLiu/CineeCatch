@@ -6,7 +6,80 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
-    <title>CineeCatch v0.15.0</title>
+    <title>CineeCatch v0.43.0</title>
+    <script>
+      // WebView compatibility shims for older Android System WebView builds (v0.43.0 Item #2)
+      (function () {
+        if (typeof globalThis === "undefined") {
+          window.globalThis = window;
+        }
+        if (typeof window.queueMicrotask !== "function") {
+          window.queueMicrotask = function (cb) {
+            Promise.resolve().then(cb);
+          };
+        }
+        if (typeof window.ResizeObserver === "undefined") {
+          window.ResizeObserver = function (cb) {
+            this._cb = cb;
+          };
+          window.ResizeObserver.prototype.observe = function () {};
+          window.ResizeObserver.prototype.unobserve = function () {};
+          window.ResizeObserver.prototype.disconnect = function () {};
+        }
+        if (!String.prototype.replaceAll) {
+          String.prototype.replaceAll = function (search, replacement) {
+            return this.split(search).join(replacement);
+          };
+        }
+        if (!Array.prototype.at) {
+          Array.prototype.at = function (n) {
+            n = Math.trunc(n) || 0;
+            if (n < 0) n += this.length;
+            return n < 0 || n >= this.length ? undefined : this[n];
+          };
+        }
+        if (!Object.hasOwn) {
+          Object.hasOwn = function (obj, prop) {
+            return Object.prototype.hasOwnProperty.call(obj, prop);
+          };
+        }
+        if (!Object.fromEntries) {
+          Object.fromEntries = function (entries) {
+            var out = {};
+            if (entries) {
+              for (var i = 0; i < entries.length; i++) {
+                out[entries[i][0]] = entries[i][1];
+              }
+            }
+            return out;
+          };
+        }
+        // Surface unexpected WebView boot errors instead of leaving a silent blank blue screen
+        var showBootError = function (msg) {
+          var root = document.getElementById("root");
+          if (root && root.childElementCount > 0) return;
+          var box = document.getElementById("__cc_boot_err");
+          if (!box) {
+            box = document.createElement("div");
+            box.id = "__cc_boot_err";
+            box.style.cssText =
+              "position:fixed;inset:16px;z-index:99999;background:#0f172a;color:#e2e8f0;border:1px solid #3b82f6;border-radius:12px;padding:16px;font-family:system-ui,sans-serif;font-size:13px;line-height:1.6;overflow:auto;word-break:break-all;";
+            document.body.appendChild(box);
+          }
+          box.textContent =
+            "CineeCatch 启动兼容提示（请更新系统 WebView / Chrome 内核后重试）：\n" +
+            String(msg || "Unknown error") +
+            "\nUA: " +
+            navigator.userAgent;
+        };
+        window.addEventListener("error", function (ev) {
+          showBootError(ev && (ev.message || (ev.error && ev.error.stack)));
+        });
+        window.addEventListener("unhandledrejection", function (ev) {
+          showBootError(ev && ev.reason && (ev.reason.stack || ev.reason.message || ev.reason));
+        });
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

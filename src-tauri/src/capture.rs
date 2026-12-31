@@ -1104,12 +1104,538 @@ fn macos_request_screen_capture_once() -> bool {
 }
 
 #[cfg(target_os = "macos")]
+fn collect_ax_subelements_for_pid_macos(
+    pid: i32,
+    mon_x_pts: f64,
+    mon_y_pts: f64,
+    pts_scale_x: f64,
+    pts_scale_y: f64,
+    mon_w: u32,
+    mon_h: u32,
+    win_x: f32,
+    win_y: f32,
+    win_w: f32,
+    win_h: f32,
+    win_label: &str,
+    deadline: std::time::Instant,
+) -> Vec<SnapRect> {
+    use std::ffi::{c_char, c_void, CStr};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct AXPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct AXSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+        fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
+        fn AXUIElementCopyAttributeValue(
+            element: *const c_void,
+            attribute: *const c_void,
+            value: *mut *const c_void,
+        ) -> i32;
+        fn AXValueGetValue(value: *const c_void, the_type: i32, value_ptr: *mut c_void) -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFStringGetTypeID() -> usize;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_AX_VALUE_CGPOINT_TYPE: i32 = 1;
+    const K_AX_VALUE_CGSIZE_TYPE: i32 = 2;
+
+    if pid <= 0 || std::time::Instant::now() >= deadline {
+        return Vec::new();
+    }
+    unsafe {
+        if !AXIsProcessTrusted() {
+            return Vec::new();
+        }
+        let app_el = AXUIElementCreateApplication(pid);
+        if app_el.is_null() {
+            return Vec::new();
+        }
+        let mk_key = |s: &[u8]| -> *const c_void {
+            CFStringCreateWithCString(
+                std::ptr::null(),
+                s.as_ptr() as *const c_char,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        let k_windows = mk_key(b"AXWindows\0");
+        let k_children = mk_key(b"AXChildren\0");
+        let k_pos = mk_key(b"AXPosition\0");
+        let k_size = mk_key(b"AXSize\0");
+        let k_role = mk_key(b"AXRole\0");
+        let arr_tid = CFArrayGetTypeID();
+        let str_tid = CFStringGetTypeID();
+
+        let mut out: Vec<SnapRect> = Vec::new();
+        let mut stack: Vec<(*const c_void, u8, bool)> = Vec::new();
+
+        // Read AXWindows array (owned -> will be released after seeding root elements)
+        let mut wins_val: *const c_void = std::ptr::null();
+        let mut owned_arrays: Vec<*const c_void> = Vec::new();
+        if AXUIElementCopyAttributeValue(app_el, k_windows, &mut wins_val) == 0 && !wins_val.is_null() {
+            if CFGetTypeID(wins_val) == arr_tid {
+                let n = CFArrayGetCount(wins_val).min(4);
+                for i in 0..n {
+                    let w_el = CFArrayGetValueAtIndex(wins_val, i);
+                    if !w_el.is_null() {
+                        stack.push((w_el, 0, false));
+                    }
+                }
+                owned_arrays.push(wins_val);
+            } else {
+                CFRelease(wins_val);
+            }
+        }
+
+        let win_area = (win_w * win_h).max(1.0);
+        let mut visited = 0usize;
+        while let Some((el, depth, _)) = stack.pop() {
+            if visited >= 95 || out.len() >= 36 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            visited += 1;
+
+            let mut pos_val: *const c_void = std::ptr::null();
+            let mut size_val: *const c_void = std::ptr::null();
+            let mut pt = AXPoint::default();
+            let mut sz = AXSize::default();
+            let got_pos = AXUIElementCopyAttributeValue(el, k_pos, &mut pos_val) == 0
+                && !pos_val.is_null()
+                && AXValueGetValue(pos_val, K_AX_VALUE_CGPOINT_TYPE, &mut pt as *mut AXPoint as *mut c_void);
+            if !pos_val.is_null() {
+                CFRelease(pos_val);
+            }
+            let got_size = AXUIElementCopyAttributeValue(el, k_size, &mut size_val) == 0
+                && !size_val.is_null()
+                && AXValueGetValue(size_val, K_AX_VALUE_CGSIZE_TYPE, &mut sz as *mut AXSize as *mut c_void);
+            if !size_val.is_null() {
+                CFRelease(size_val);
+            }
+
+            let mut within_win = depth == 0;
+            if got_pos && got_size && sz.width >= 18.0 && sz.height >= 16.0 {
+                let rx = (((pt.x - mon_x_pts) * pts_scale_x) as f32).max(0.0).min(mon_w as f32);
+                let ry = (((pt.y - mon_y_pts) * pts_scale_y) as f32).max(0.0).min(mon_h as f32);
+                let rx2 = (((pt.x + sz.width - mon_x_pts) * pts_scale_x) as f32)
+                    .max(0.0)
+                    .min(mon_w as f32);
+                let ry2 = (((pt.y + sz.height - mon_y_pts) * pts_scale_y) as f32)
+                    .max(0.0)
+                    .min(mon_h as f32);
+                let rw = rx2 - rx;
+                let rh = ry2 - ry;
+                within_win = rx >= win_x - 8.0
+                    && ry >= win_y - 8.0
+                    && rx2 <= win_x + win_w + 8.0
+                    && ry2 <= win_y + win_h + 8.0;
+                let area = rw * rh;
+                if depth > 0 && within_win && rw >= 20.0 && rh >= 18.0 && area < win_area * 0.90 {
+                    let mut role_val: *const c_void = std::ptr::null();
+                    let mut role_str = String::new();
+                    if AXUIElementCopyAttributeValue(el, k_role, &mut role_val) == 0 && !role_val.is_null() {
+                        if CFGetTypeID(role_val) == str_tid {
+                            let mut buf = [0 as c_char; 64];
+                            if CFStringGetCString(
+                                role_val,
+                                buf.as_mut_ptr(),
+                                buf.len() as isize,
+                                K_CF_STRING_ENCODING_UTF8,
+                            ) {
+                                role_str = CStr::from_ptr(buf.as_ptr()).to_string_lossy().to_string();
+                            }
+                        }
+                        CFRelease(role_val);
+                    }
+                    let dup = out.iter().any(|e| {
+                        (e.x - rx).abs() <= 5.0
+                            && (e.y - ry).abs() <= 5.0
+                            && (e.width - rw).abs() <= 5.0
+                            && (e.height - rh).abs() <= 5.0
+                    });
+                    if !dup {
+                        let role_tag = role_str.strip_prefix("AX").unwrap_or(&role_str);
+                        let lbl = if role_tag.is_empty() {
+                            format!("{} · 区域", win_label)
+                        } else {
+                            format!("{} · {}", win_label, role_tag)
+                        };
+                        out.push(SnapRect {
+                            x: rx,
+                            y: ry,
+                            width: rw,
+                            height: rh,
+                            label: lbl,
+                            kind: "element".to_string(),
+                        });
+                    }
+                }
+            }
+
+            if within_win && depth < 4 && owned_arrays.len() < 48 {
+                let mut ch_val: *const c_void = std::ptr::null();
+                if AXUIElementCopyAttributeValue(el, k_children, &mut ch_val) == 0 && !ch_val.is_null() {
+                    if CFGetTypeID(ch_val) == arr_tid {
+                        let cnt = CFArrayGetCount(ch_val).min(18);
+                        for i in (0..cnt).rev() {
+                            let c_el = CFArrayGetValueAtIndex(ch_val, i);
+                            if !c_el.is_null() {
+                                stack.push((c_el, depth + 1, false));
+                            }
+                        }
+                        owned_arrays.push(ch_val);
+                    } else {
+                        CFRelease(ch_val);
+                    }
+                }
+            }
+        }
+
+        for arr in owned_arrays {
+            CFRelease(arr);
+        }
+        for k in [k_windows, k_children, k_pos, k_size, k_role] {
+            if !k.is_null() {
+                CFRelease(k);
+            }
+        }
+        CFRelease(app_el);
+        out
+    }
+}
+
+/// Zero-permission pure-Rust visual UI region & divider segmentation (v0.43.0 Item #7).
+/// Detects toolbars, sidebars, split panes, status bars, inset panels, and cards directly from
+/// the captured `RgbaImage` pixel buffer in ~1–2ms per window so Mac Intel (even without
+/// Accessibility permission) snaps to rich inner UI sub-regions just like Windows!
+#[cfg(any(target_os = "macos", test))]
+fn detect_visual_ui_regions_in_rect(
+    rgba: &RgbaImage,
+    win_x: f32,
+    win_y: f32,
+    win_w: f32,
+    win_h: f32,
+    win_label: &str,
+    max_out: usize,
+) -> Vec<SnapRect> {
+    let (img_w, img_h) = rgba.dimensions();
+    if img_w < 64 || img_h < 64 || max_out == 0 {
+        return Vec::new();
+    }
+    let rx0 = (win_x.round() as i32).clamp(0, img_w as i32) as u32;
+    let ry0 = (win_y.round() as i32).clamp(0, img_h as i32) as u32;
+    let rx1 = ((win_x + win_w).round() as i32).clamp(0, img_w as i32) as u32;
+    let ry1 = ((win_y + win_h).round() as i32).clamp(0, img_h as i32) as u32;
+    let rw = rx1.saturating_sub(rx0);
+    let rh = ry1.saturating_sub(ry0);
+    if rw < 100 || rh < 80 {
+        return Vec::new();
+    }
+
+    let raw = rgba.as_raw();
+    let stride = img_w as usize * 4;
+    let pix_diff = |x1: u32, y1: u32, x2: u32, y2: u32| -> u32 {
+        let i1 = y1 as usize * stride + x1 as usize * 4;
+        let i2 = y2 as usize * stride + x2 as usize * 4;
+        (raw[i1] as i32 - raw[i2] as i32).unsigned_abs()
+            + (raw[i1 + 1] as i32 - raw[i2 + 1] as i32).unsigned_abs()
+            + (raw[i1 + 2] as i32 - raw[i2 + 2] as i32).unsigned_abs()
+    };
+
+    let find_h_splits = |bx: u32, by: u32, bw: u32, bh: u32| -> Vec<u32> {
+        if bw < 64 || bh < 64 {
+            return Vec::new();
+        }
+        let margin_y = 18u32.min(bh / 4);
+        let y_start = by + margin_y;
+        let y_end = (by + bh).saturating_sub(margin_y);
+        if y_end <= y_start + 4 {
+            return Vec::new();
+        }
+        let x_step = (bw / 72).clamp(2, 6);
+        let mut cands: Vec<(u32, u32)> = Vec::new();
+        let mut y = y_start;
+        while y < y_end {
+            let mut strong = 0u32;
+            let mut total = 0u32;
+            let mut x = bx + 6;
+            let x_lim = (bx + bw).saturating_sub(6);
+            while x < x_lim {
+                let d1 = pix_diff(x, y, x, y.saturating_sub(1));
+                let d2 = if y + 1 < img_h {
+                    pix_diff(x, y, x, y + 1)
+                } else {
+                    0
+                };
+                if d1 >= 22 || d2 >= 22 {
+                    strong += 1;
+                }
+                total += 1;
+                x += x_step;
+            }
+            if total >= 8 && strong * 100 >= total * 54 {
+                cands.push((y, strong * 100 / total));
+            }
+            y += 2;
+        }
+        // Merge adjacent rows within 10px, keeping strongest edge in each cluster
+        let mut merged: Vec<(u32, u32)> = Vec::new();
+        for (cy, score) in cands {
+            if let Some(last) = merged.last_mut() {
+                if cy <= last.0 + 10 {
+                    if score > last.1 {
+                        *last = (cy, score);
+                    }
+                    continue;
+                }
+            }
+            merged.push((cy, score));
+        }
+        // Sort by strength, select up to 4 splits spaced >= 28px apart, then sort by y
+        merged.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut chosen: Vec<u32> = Vec::new();
+        for (cy, _) in merged {
+            if chosen.iter().all(|&ey| ey.abs_diff(cy) >= 28) {
+                chosen.push(cy);
+                if chosen.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        chosen.sort_unstable();
+        chosen
+    };
+
+    let find_v_splits = |bx: u32, by: u32, bw: u32, bh: u32| -> Vec<u32> {
+        if bw < 80 || bh < 56 {
+            return Vec::new();
+        }
+        let margin_x = 24u32.min(bw / 4);
+        let x_start = bx + margin_x;
+        let x_end = (bx + bw).saturating_sub(margin_x);
+        if x_end <= x_start + 4 {
+            return Vec::new();
+        }
+        let y_step = (bh / 64).clamp(2, 6);
+        let mut cands: Vec<(u32, u32)> = Vec::new();
+        let mut x = x_start;
+        while x < x_end {
+            let mut strong = 0u32;
+            let mut total = 0u32;
+            let mut y = by + 6;
+            let y_lim = (by + bh).saturating_sub(6);
+            while y < y_lim {
+                let d1 = pix_diff(x, y, x.saturating_sub(1), y);
+                let d2 = if x + 1 < img_w {
+                    pix_diff(x, y, x + 1, y)
+                } else {
+                    0
+                };
+                if d1 >= 22 || d2 >= 22 {
+                    strong += 1;
+                }
+                total += 1;
+                y += y_step;
+            }
+            if total >= 8 && strong * 100 >= total * 52 {
+                cands.push((x, strong * 100 / total));
+            }
+            x += 2;
+        }
+        let mut merged: Vec<(u32, u32)> = Vec::new();
+        for (cx, score) in cands {
+            if let Some(last) = merged.last_mut() {
+                if cx <= last.0 + 10 {
+                    if score > last.1 {
+                        *last = (cx, score);
+                    }
+                    continue;
+                }
+            }
+            merged.push((cx, score));
+        }
+        merged.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut chosen: Vec<u32> = Vec::new();
+        for (cx, _) in merged {
+            if chosen.iter().all(|&ex| ex.abs_diff(cx) >= 34) {
+                chosen.push(cx);
+                if chosen.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        chosen.sort_unstable();
+        chosen
+    };
+
+    let parent_area = (rw as f32) * (rh as f32);
+    let mut results: Vec<SnapRect> = Vec::new();
+    let mut push_region = |x: u32, y: u32, w: u32, h: u32, suffix: &str| {
+        if results.len() >= max_out || w < 32 || h < 22 {
+            return;
+        }
+        let area = (w as f32) * (h as f32);
+        if area >= parent_area * 0.90 {
+            return;
+        }
+        let fx = x as f32;
+        let fy = y as f32;
+        let fw = w as f32;
+        let fh = h as f32;
+        let dup = results.iter().any(|r| {
+            (r.x - fx).abs() <= 6.0
+                && (r.y - fy).abs() <= 6.0
+                && (r.width - fw).abs() <= 6.0
+                && (r.height - fh).abs() <= 6.0
+        });
+        if !dup {
+            results.push(SnapRect {
+                x: fx,
+                y: fy,
+                width: fw,
+                height: fh,
+                label: format!("{} · {}", win_label, suffix),
+                kind: "element".to_string(),
+            });
+        }
+    };
+
+    // Level 1: Horizontal bands across full window (titlebar, toolbar, main body, status bar)
+    let h_splits = find_h_splits(rx0, ry0, rw, rh);
+    let mut h_bands: Vec<(u32, u32, u32, u32)> = Vec::new();
+    if !h_splits.is_empty() {
+        let mut prev_y = ry0;
+        for &sy in &h_splits {
+            let bh = sy.saturating_sub(prev_y);
+            if bh >= 22 {
+                let tag = if prev_y == ry0 && bh <= rh / 4 {
+                    "顶部栏"
+                } else {
+                    "区域"
+                };
+                push_region(rx0, prev_y, rw, bh, tag);
+                h_bands.push((rx0, prev_y, rw, bh));
+            }
+            prev_y = sy;
+        }
+        let tail_h = (ry0 + rh).saturating_sub(prev_y);
+        if tail_h >= 22 {
+            let tag = if tail_h <= rh / 5 { "底部栏" } else { "主区域" };
+            push_region(rx0, prev_y, rw, tail_h, tag);
+            h_bands.push((rx0, prev_y, rw, tail_h));
+        }
+    }
+
+    // Level 1B: Vertical columns across full window (left sidebar + right content + inspector)
+    let v_splits = find_v_splits(rx0, ry0, rw, rh);
+    let mut v_strips: Vec<(u32, u32, u32, u32)> = Vec::new();
+    if !v_splits.is_empty() {
+        let mut prev_x = rx0;
+        for &sx in &v_splits {
+            let bw = sx.saturating_sub(prev_x);
+            if bw >= 34 {
+                let tag = if prev_x == rx0 && bw <= rw / 2 {
+                    "侧边栏"
+                } else {
+                    "分栏"
+                };
+                push_region(prev_x, ry0, bw, rh, tag);
+                v_strips.push((prev_x, ry0, bw, rh));
+            }
+            prev_x = sx;
+        }
+        let tail_w = (rx0 + rw).saturating_sub(prev_x);
+        if tail_w >= 34 {
+            push_region(prev_x, ry0, tail_w, rh, "分栏");
+            v_strips.push((prev_x, ry0, tail_w, rh));
+        }
+    }
+
+    // Level 2A: Split each large horizontal band vertically (e.g., sidebar + content below titlebar!)
+    for (bx, by, bw, bh) in h_bands {
+        if bw < 160 || bh < 80 {
+            continue;
+        }
+        let sub_v = find_v_splits(bx, by, bw, bh);
+        if !sub_v.is_empty() {
+            let mut prev_x = bx;
+            for &sx in &sub_v {
+                let sw = sx.saturating_sub(prev_x);
+                if sw >= 34 {
+                    push_region(prev_x, by, sw, bh, "子区域");
+                }
+                prev_x = sx;
+            }
+            let tail_w = (bx + bw).saturating_sub(prev_x);
+            if tail_w >= 34 {
+                push_region(prev_x, by, tail_w, bh, "子区域");
+            }
+        }
+    }
+
+    // Level 2B: Split each large vertical strip horizontally (e.g., header + body + footer in right pane!)
+    for (bx, by, bw, bh) in v_strips {
+        if bw < 100 || bh < 120 {
+            continue;
+        }
+        let sub_h = find_h_splits(bx, by, bw, bh);
+        if !sub_h.is_empty() {
+            let mut prev_y = by;
+            for &sy in &sub_h {
+                let sh = sy.saturating_sub(prev_y);
+                if sh >= 24 {
+                    push_region(bx, prev_y, bw, sh, "子区域");
+                }
+                prev_y = sy;
+            }
+            let tail_h = (by + bh).saturating_sub(prev_y);
+            if tail_h >= 24 {
+                push_region(bx, prev_y, bw, tail_h, "子区域");
+            }
+        }
+    }
+
+    results
+}
+
+#[cfg(target_os = "macos")]
 fn collect_snap_rects_macos(
     mon_x_phys: i32,
     mon_y_phys: i32,
     mon_w: u32,
     mon_h: u32,
     scale_factor: f32,
+    rgba: Option<&RgbaImage>,
 ) -> Vec<SnapRect> {
     if !macos_preflight_screen_capture() {
         return vec![SnapRect {
@@ -1241,9 +1767,13 @@ fn collect_snap_rects_macos(
             let k_owner = cf_key(b"kCGWindowOwnerName\0");
             let k_name = cf_key(b"kCGWindowName\0");
             let k_alpha = cf_key(b"kCGWindowAlpha\0");
+            let k_pid = cf_key(b"kCGWindowOwnerPID\0");
 
             let count = CFArrayGetCount(info_list);
             let mut win_added = 0usize;
+            let mut visual_budget = 96usize;
+            let ax_deadline = std::time::Instant::now() + std::time::Duration::from_millis(55);
+            let mut ax_queried_pids: Vec<i32> = Vec::new();
 
             for i in 0..count {
                 if win_added >= 48 {
@@ -1339,6 +1869,16 @@ fn collect_snap_rects_macos(
                     continue;
                 }
 
+                let mut owner_pid: i32 = 0;
+                let pid_val = CFDictionaryGetValue(dict, k_pid);
+                if !pid_val.is_null() {
+                    let _ = CFNumberGetValue(
+                        pid_val,
+                        K_CF_NUMBER_SINT32_TYPE,
+                        &mut owner_pid as *mut i32 as *mut c_void,
+                    );
+                }
+
                 let label = if !name.is_empty() && !owner.is_empty() {
                     format!("{} - {}", owner, name)
                 } else if !owner.is_empty() {
@@ -1346,11 +1886,9 @@ fn collect_snap_rects_macos(
                 } else {
                     "Window".to_string()
                 };
+                // Treat standalone floating dialogs, sheets, popovers & panels as snap-able top-level windows too! (v0.43.0 Item #7)
                 let kind = if owner == "Dock" || owner == "Window Server" || layer == 24 || layer == 25 {
                     "taskbar"
-                } else if layer > 0 && w < mon_w as f32 * 0.65 && h < mon_h as f32 * 0.65 {
-                    // Floating toolbar / sheet / popover sub-region
-                    "element"
                 } else {
                     "window"
                 };
@@ -1365,25 +1903,65 @@ fn collect_snap_rects_macos(
                     kind: kind.to_string(),
                 });
 
-                // Also add a crisp Titlebar / Toolbar sub-region (top 36pt, strictly < 24% height!) so BOTH whole-window
-                // AND window sub-region auto-snap work smoothly on Intel & Apple Silicon Macs without shadowing the whole window! (v0.42.0 Item #7)
-                if kind == "window" && w >= 220.0 * sf && h >= 180.0 * sf {
-                    let tb_h = (36.0 * sf).min(h * 0.22);
-                    if tb_h >= 20.0 {
-                        rects.push(SnapRect {
+                // Enrich top visible windows with BOTH native AXUIElement sub-controls (when Accessibility is enabled)
+                // AND zero-permission visual UI divider/panel segmentation directly on the captured pixels! (v0.43.0 Item #7)
+                if kind == "window" && win_added < 8 && w >= 120.0 && h >= 90.0 {
+                    let mut sub_added = 0usize;
+                    if owner_pid > 0 && !ax_queried_pids.contains(&owner_pid) && ax_queried_pids.len() < 4 {
+                        ax_queried_pids.push(owner_pid);
+                        let ax_subs = collect_ax_subelements_for_pid_macos(
+                            owner_pid,
+                            mon_x_pts,
+                            mon_y_pts,
+                            pts_scale_x,
+                            pts_scale_y,
+                            mon_w,
+                            mon_h,
                             x,
                             y,
-                            width: w,
-                            height: tb_h,
-                            label: format!("{} · 标题栏", label),
-                            kind: "element".to_string(),
-                        });
+                            w,
+                            h,
+                            &label,
+                            ax_deadline,
+                        );
+                        sub_added += ax_subs.len();
+                        rects.extend(ax_subs);
+                    }
+                    if visual_budget > 0 {
+                        if let Some(img) = rgba {
+                            let vis_subs = detect_visual_ui_regions_in_rect(
+                                img,
+                                x,
+                                y,
+                                w,
+                                h,
+                                &label,
+                                visual_budget.min(20),
+                            );
+                            visual_budget = visual_budget.saturating_sub(vis_subs.len());
+                            sub_added += vis_subs.len();
+                            rects.extend(vis_subs);
+                        }
+                    }
+                    // Fallback crisp titlebar strip when neither AX nor visual split found one
+                    if sub_added == 0 && w >= 220.0 * sf && h >= 180.0 * sf {
+                        let tb_h = (36.0 * sf).min(h * 0.22);
+                        if tb_h >= 20.0 {
+                            rects.push(SnapRect {
+                                x,
+                                y,
+                                width: w,
+                                height: tb_h,
+                                label: format!("{} · 标题栏", label),
+                                kind: "element".to_string(),
+                            });
+                        }
                     }
                 }
                 win_added += 1;
             }
 
-            for k in [k_bounds, k_layer, k_owner, k_name, k_alpha] {
+            for k in [k_bounds, k_layer, k_owner, k_name, k_alpha, k_pid] {
                 if !k.is_null() {
                     CFRelease(k);
                 }
@@ -1648,7 +2226,7 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<i32>) -> Result<
                                 if idx == 0 {
                                     primary_sf = sf;
                                 }
-                                let rects = collect_snap_rects_macos(mx, my, w, h, sf);
+                                let rects = collect_snap_rects_macos(mx, my, w, h, sf, Some(&rgba));
                                 min_x = min_x.min(mx);
                                 min_y = min_y.min(my);
                                 max_x = max_x.max(mx + w as i32);
@@ -1738,8 +2316,9 @@ fn capture_monitor_snapshot(app: &AppHandle, monitor_id: Option<i32>) -> Result<
         .map(|m| (m.position().x, m.position().y))
         .unwrap_or((0, 0));
 
+    let rgba = dyn_img.to_rgba8();
     let data_url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
-    let snap_rects = collect_snap_rects_macos(monitor_x, monitor_y, w, h, scale_factor);
+    let snap_rects = collect_snap_rects_macos(monitor_x, monitor_y, w, h, scale_factor, Some(&rgba));
     let (raw_cx, raw_cy) = current_cursor_relative(monitor_x, monitor_y);
     let cursor_x = raw_cx.map(|px| px * scale_factor - monitor_x as f32);
     let cursor_y = raw_cy.map(|py| py * scale_factor - monitor_y as f32);
@@ -2515,4 +3094,43 @@ pub fn save_image_file(image_base64: String, file_path: String) -> Result<String
     }
 
     Ok(path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod capture_snap_tests {
+    use super::*;
+
+    #[test]
+    fn visual_ui_segmentation_detects_toolbar_sidebar_and_body() {
+        // Synthesize a 600x400 window with a top 48px toolbar, left 160px sidebar, and right main pane
+        let mut img = RgbaImage::from_pixel(600, 400, image::Rgba([245, 247, 250, 255]));
+        // Top toolbar (dark slate)
+        for y in 0..48 {
+            for x in 0..600 {
+                img.put_pixel(x, y, image::Rgba([30, 41, 59, 255]));
+            }
+        }
+        // Left sidebar below toolbar (mid blue-gray)
+        for y in 48..400 {
+            for x in 0..160 {
+                img.put_pixel(x, y, image::Rgba([203, 213, 225, 255]));
+            }
+        }
+        let regions = detect_visual_ui_regions_in_rect(&img, 0.0, 0.0, 600.0, 400.0, "DemoApp", 20);
+        assert!(
+            regions.iter().any(|r| r.y <= 4.0 && (r.height - 48.0).abs() <= 6.0 && r.width >= 580.0),
+            "expected top toolbar region, got: {:?}",
+            regions
+        );
+        assert!(
+            regions.iter().any(|r| r.x <= 4.0 && (r.width - 160.0).abs() <= 8.0 && r.height >= 330.0),
+            "expected left sidebar region, got: {:?}",
+            regions
+        );
+        assert!(
+            regions.iter().any(|r| (r.x - 160.0).abs() <= 8.0 && (r.width - 440.0).abs() <= 10.0 && r.height >= 330.0),
+            "expected right main pane region, got: {:?}",
+            regions
+        );
+    }
 }

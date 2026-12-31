@@ -49,7 +49,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.42.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.43.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>传输前目录权限预检、局域网口令严格隔离（修复陌生设备误发现隐私漏洞）&amp; 离线设备排队自动发送</strong>：① 发起局域网或跨网文件传输前，先行探测接收方目标目录写入权限与 FAT32 分区限制，无权限时 0 字节秒拒并提示，杜绝传输数分钟后才报错浪费时间；② 局域网 UDP 发现广播包与握手端点全面加入 <strong>SHA-256 口令摘要（<code>auth_hash</code>）</strong>强制校验，不同口令设备不再互见（首次安装的默认随机口令彻底杜绝搜索到同 Wi-Fi 下其他口令机器），切换口令瞬间清空旧局域网缓存；③ 支持直接拖拽或勾选<strong>离线设备</strong>发送文件并排入等待队列，设备一旦上线立即自动唤醒开始传输，且绝不阻塞发往其他在线设备的队列任务。
+                  </li>
+                  <li>
+                    <strong>插队降优先级保留断点续传进度 &amp; 彻底解决 iOS 默认目录收件不可见 + 相册分享跳转</strong>：① 拖动排队任务置顶插队时，向接收方发送专用 <code>preempt_pause</code> 控制帧——干净暂停双方进度条的同时<strong>完整保留磁盘分片缓存</strong>，排队卡片实时记录当前暂停百分比进度条，轮到恢复时直接从断点秒续不再从头重传；② 定位并根治 iOS 端收件后打开文件夹却看不到文件的致命根因：iOS APFS 将 <code>Library/Caches</code> 临时文件直接 <code>rename</code> 进 <code>Documents</code> 会沿用缓存隐藏属性导致「文件」App 屏蔽显示，现 iOS 落盘统一改用全新副本写入并回传真实落盘路径；③ 升级 iOS 相册多选分享扩展（<code>ShareViewController</code>），采用标准 ARM64 ObjC Block 调用 <code>UIApplication.openURL:options:completionHandler:</code> 并新增 <code>LSApplicationQueriesSchemes</code> 与容错「打开 CineeCatch 妙捕」按钮，彻底解决提示导入后未自动拉起主程序的问题。
+                  </li>
+                  <li>
+                    <strong>全面修复 Android 蓝屏兼容 &amp; 顶部状态栏 / 底部三大金刚导航栏遮挡</strong>：① 前端构建目标下探兼容至 <strong>ES2015 / Chrome 64+ / Safari 13+</strong> 并在 <code>index.html</code> 内置轻量 WebView 兼容补丁（<code>ResizeObserver</code> / <code>queueMicrotask</code> / <code>globalThis</code> / <code>replaceAll</code> / <code>Object.hasOwn</code>）及启动异常可视化诊断面板，彻底消灭部分安卓机型安装后停留在纯蓝背景读不出界面的问题；② Android 构建注入原生 <code>MainActivity.kt</code> <code>ViewCompat.setOnApplyWindowInsetsListener</code> 精准避让顶部状态栏、刘海挖孔、底部三大金刚导航栏及软键盘，并自适应浅色/深色系统栏图标反色。
+                  </li>
+                  <li>
+                    <strong>Mac Intel 截图区域/窗口深度智能吸附升级 &amp; 全界面视觉统一精修</strong>：① Mac 截图采集引擎在 <code>CGWindowList</code> 基础上新增<strong>零权限像素级 UI 分割/面板检测引擎</strong>（毫秒级自动识别窗口内的顶部栏、侧边栏、分栏面板、主工作区等精细子区域）及可选原生 <strong>macOS Accessibility（<code>AXUIElement</code>）</strong>子控件采集，并把独立浮动窗口/弹窗纳入顶层吸附，使 Mac Intel 拥有媲美 Windows 的全造型窗口与细腻子区域自动吸附体验；② 进度条下方操作按钮恢复统一简洁胶囊样式（去除红色描边与浅灰特殊背景、同组等宽），去除双进度条中间虚线；统一新增提示标签配色为清爽的<strong>绿 / 蓝 / 灰 / 白</strong>（移除多种杂乱紫色）；日志查看窗新增<strong>正序 / 倒序</strong>切换胶囊；精简设置窗中文探针文案多余空格；所有确认弹窗（如 OCR 非图像拖入提示）实现取消按钮加图标且同组按钮严格等宽。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.42.0</h4>
                 <ul>
                   <li>
                     <strong>彻底根治 Mac Intel（macOS 11 Big Sur）截图涂鸦画框即蓝屏 &amp; 恢复整窗/区域双向智能吸附</strong>：① 查明旧款 Safari 14 / macOS 11.7 不支持 <code>ctx.roundRect()</code> 导致画框触发 React 异常卸载露底蓝屏，并进一步将全屏截图交互层重构为<strong>纯轻量 SVG 矢量叠加层</strong>（零全屏 2D Canvas，导出时仅对裁剪区离线栅格化），同时用跨平台兼容 <code>arcTo</code> 路径替换 <code>roundRect</code>，从物理层根绝蓝屏；② 为 macOS 补齐 60fps 原生鼠标坐标实时追踪（<code>CGEventGetLocation</code>）、精确 CoreGraphics 缩放换算与窗口激活逻辑，同时恢复<strong>整窗自动吸附</strong>与<strong>标题栏/子区域吸附</strong>（悬停边缘吸整窗、悬停标题栏/子控件吸区域，并支持 <code>Tab</code> 键一键切换整窗 / 区域 / 整屏）；③ 设置窗中的「屏幕」选择现同时对<strong>全屏截图与区域画框截图（含多屏合并跨屏框选与全局快捷键）</strong>生效；④ 设置窗新增独立开关控制「截图快捷图转文是否弹出文字小窗」（不再绑定简洁/标准模式）。
@@ -826,7 +844,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.42.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.43.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Pre-Transfer Destination Permission Check, Strict LAN Passphrase Isolation &amp; Offline-Device Auto-Queue</strong>: Transfers now preflight the Receiver's destination directory write permission and FAT32 limit BEFORE sending a single byte, aborting immediately instead of failing after long uploads. Added SHA-256 <code>auth_hash</code> verification to LAN UDP discovery packets and manual peer connections (and purged stale LAN peers on passphrase change) so devices with different passphrases on the same Wi-Fi never discover each other. Files dropped onto or sent to offline devices now queue cleanly and auto-start the instant the peer comes online without blocking online tasks.
+                  </li>
+                  <li>
+                    <strong>Breakpoint-Preserving Queue Preemption, iOS Files App Visibility Fix &amp; iOS Share Extension Launch Fix</strong>: Dragging a queued task to the top now sends a dedicated <code>preempt_pause</code> signal that halts active bars while preserving Receiver piece caches on disk and displaying the saved breakpoint percentage on the paused queue item for seamless resume. Fixed iOS received files appearing invisible in the Files app by always creating fresh copies into <code>Documents</code> (never APFS-renaming from <code>Library/Caches</code>) and returning exact committed paths. Rebuilt the iOS Share Extension launcher with an ARM64 ObjC completion block, <code>LSApplicationQueriesSchemes</code>, and an instant tap fallback button so selecting multiple Photos reliably opens CineeCatch.
+                  </li>
+                  <li>
+                    <strong>Android WebView Blank-Screen Fix &amp; Native System-Bar Insets</strong>: Broadened Vite compilation to ES2015 / Chrome 64+ / Safari 13+ with lightweight WebView shims and a visible boot diagnostic fallback to eliminate blank blue screens on older Android WebViews; patched Android <code>MainActivity.kt</code> with native <code>ViewCompat.setOnApplyWindowInsetsListener</code> padding for status bar, display cutout, bottom 3-button nav bar, and IME with adaptive light/dark system bar icons.
+                  </li>
+                  <li>
+                    <strong>Mac Intel Visual + Accessibility Sub-Region Snapping &amp; UI Polish</strong>: Upgraded macOS capture snapping with a fast zero-permission visual UI divider/panel detector (detecting toolbars, sidebars, split panes, and content zones directly on captured pixels) plus optional native <code>AXUIElement</code> sub-control traversal. Unified progress-bar buttons to clean equal-width neutral pills (no red/grey special styles), removed the dashed divider between dual progress bars, simplified badge colors strictly to Green/Blue/Gray/White, added ascending/descending sort toggle in the Log Viewer, tightened Chinese network probe spacing, and gave dialog buttons equal widths with an icon on Cancel.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.42.0</h4>
                 <ul>
                   <li>
                     <strong>Permanent Fix for Intel macOS (Big Sur) Annotation Blue-Screen, Dual Whole-Window / Sub-Region Auto-Snap &amp; Multi-Display Region Capture</strong>: Root-caused the Intel macOS 11.7 blue-screen to Safari 14 lacking <code>ctx.roundRect()</code> (crashing React) plus full-screen Metal 2D canvas pressure; replaced <code>roundRect</code> with universal <code>arcTo</code> and rebuilt the live capture overlay on a pure GPU-safe SVG layer (zero full-screen 2D canvas!). Added 60fps native macOS cursor tracking (<code>CGEventGetLocation</code>) and exact CoreGraphics display bounds scaling to restore instant whole-window and sub-region auto-snapping (with <code>Tab</code> cycling). Display selection in Settings now applies to both Fullscreen and Region Capture (including merged multi-display snipping), and a dedicated Settings toggle now controls whether Capture Quick OCR shows a floating popup or copies silently to clipboard.

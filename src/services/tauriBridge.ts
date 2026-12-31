@@ -583,12 +583,14 @@ export async function stageBrowserFilesToTemp(
 
 export async function cancelActiveTransfer(
   transferId: string,
-  batchId?: string | null
+  batchId?: string | null,
+  preserveResume = false
 ): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   return invoke<boolean>("cancel_active_transfer", {
     transferId,
     batchId: batchId ?? null,
+    preserveResume,
   });
 }
 

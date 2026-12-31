@@ -786,11 +786,12 @@ export const OcrView: React.FC<OcrViewProps> = ({
                       nonImageDropConfirm.length > 2 ? "..." : ""
                     }). Switch to AirSync and stage them for transfer?`}
               </p>
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <div className="equal-btn-group">
                 <button
                   className="btn btn-sm btn-outline"
                   onClick={() => setNonImageDropConfirm(null)}
                 >
+                  <X size={13} />
                   {lang === "zh" ? "取消" : "Cancel"}
                 </button>
                 <button
@@ -801,7 +802,7 @@ export const OcrView: React.FC<OcrViewProps> = ({
                     onImportFilesToAirSync?.(files);
                   }}
                 >
-                  <Send size={13} />{" "}
+                  <Send size={13} />
                   {lang === "zh" ? "导入到隔空快传" : "Send to AirSync"}
                 </button>
               </div>

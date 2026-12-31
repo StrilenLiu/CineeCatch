@@ -155,6 +155,13 @@ interface QueuedTransferJob {
   targetDir: string | null;
   fileSummary: string;
   pausedByPreempt?: boolean;
+  /** Preserved progress percentage when preempt-paused so UI shows exact breakpoint & resumes cleanly (v0.43.0 Item #9) */
+  pausedPercent?: number;
+  /** When queued for an offline device, automatically starts the instant that peer comes online (v0.43.0 Item #13) */
+  waitingForOfflinePeer?: {
+    deviceId: string;
+    deviceName: string;
+  };
 }
 
 function formatBytes(bytes: number): string {
@@ -495,6 +502,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const [activeTransfers, setActiveTransfers] = useState<
     Record<string, TransferProgressPayload>
   >({});
+  const activeTransfersRef = useRef<Record<string, TransferProgressPayload>>({});
+  activeTransfersRef.current = activeTransfers;
   const [incomingInterrupted, setIncomingInterrupted] = useState<{
     fileName: string;
     percent: number;
@@ -1385,15 +1394,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               (x) => x.device_id === peerId
             );
             if (cp) {
-              if (cp.online === false) {
-                onToast(
-                  lang === "zh"
-                    ? `「${cp.device_name}」当前离线，待上线后再传送`
-                    : `${cp.device_name} is currently offline`,
-                  "info"
-                );
-                return;
-              }
+              // v0.43.0 Item #13: Dropping files onto an offline device queues them to auto-send once online!
               await executeSendFilePaths(expanded, {
                 kind: "cloud",
                 deviceId: cp.device_id,
@@ -1679,19 +1680,41 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   };
 
   /**
-   * Drag-to-Top / Prioritize Immediately (v0.32.0 Item #4):
-   * Pauses/yields the currently transferring top job (moving its remaining files right behind to Queue #1),
-   * cancels its active socket cleanly on both sides, and starts `jobId` IMMEDIATELY!
+   * Drag-to-Top / Prioritize Immediately (v0.32.0 Item #4 & v0.43.0 Item #9):
+   * Preempt-pauses the currently transferring top job while PRESERVING its Receiver piece cache (`pipe_<resume_key>`)
+   * and current progress percentage so resuming continues seamlessly from the saved breakpoint!
    */
   const handlePreemptWithQueuedJob = async (jobId: string) => {
     const list = [...transferQueueRef.current];
     const idx = list.findIndex((j) => j.id === jobId);
     if (idx === -1) return;
+    if (list[idx].waitingForOfflinePeer) {
+      onToast(
+        lang === "zh"
+          ? `「${list[idx].waitingForOfflinePeer?.deviceName}」当前离线，待对方上线后将自动优先发送`
+          : `"${list[idx].waitingForOfflinePeer?.deviceName}" is offline — will auto-start when online`,
+        "info"
+      );
+      return;
+    }
     const [chosen] = list.splice(idx, 1);
     const priorityJob: QueuedTransferJob = { ...chosen, pausedByPreempt: false };
 
     const running = activeOutgoingRunRef.current;
     if (running && isTransferBusyRef.current) {
+      const curTid = activeOutgoingTransferIdRef.current;
+      const curBid = activeOutgoingBatchIdRef.current;
+      // Capture live progress percentage before preempting so queue card reflects exact saved breakpoint!
+      let livePct = 0;
+      if (curTid && activeTransfersRef.current[curTid]) {
+        livePct = activeTransfersRef.current[curTid].percent || 0;
+      } else {
+        for (const p of Object.values(activeTransfersRef.current)) {
+          if (p.direction === "outgoing" && p.percent > livePct) {
+            livePct = p.percent;
+          }
+        }
+      }
       const remFiles = running.job.filePaths.slice(running.currentFileIdx);
       const pausedFiles = remFiles.length > 0 ? remFiles : running.job.filePaths;
       const pausedSummary =
@@ -1706,12 +1729,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         filePaths: pausedFiles,
         fileSummary: pausedSummary,
         pausedByPreempt: true,
+        pausedPercent: livePct > 0.2 ? Math.min(99.5, livePct) : undefined,
       };
       transferQueueRef.current = [priorityJob, pausedJob, ...list];
       setTransferQueue([...transferQueueRef.current]);
       preemptingFlagRef.current = true;
 
-      const curTid = activeOutgoingTransferIdRef.current;
       if (curTid) {
         cancelledTransferIdsRef.current.add(curTid);
         resumeFloorByFileRef.current.delete(curTid);
@@ -1722,11 +1745,16 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           delete next[curTid];
           return next;
         });
-        await cancelActiveTransfer(curTid).catch(() => {});
+        // preserveResume = true keeps Receiver's `pipe_<resume_key>` intact for instant breakpoint resume!
+        await cancelActiveTransfer(curTid, curBid, true).catch(() => {});
       }
       onToast(
         lang === "zh"
-          ? `已将「${priorityJob.fileSummary}」置顶立即传输，原任务已暂停并排至队列第 1 位`
+          ? pausedJob.pausedPercent
+            ? `已将「${priorityJob.fileSummary}」置顶立即传输，原任务已保留 ${pausedJob.pausedPercent.toFixed(1)}% 断点进度（恢复后断点续传）`
+            : `已将「${priorityJob.fileSummary}」置顶立即传输，原任务已暂停并排至队列第 1 位（支持断点续传）`
+          : pausedJob.pausedPercent
+          ? `Prioritized "${priorityJob.fileSummary}" — paused previous task at ${pausedJob.pausedPercent.toFixed(1)}% (will resume from breakpoint)`
           : `Prioritized "${priorityJob.fileSummary}" — previous task paused at Queue #1`,
         "info"
       );
@@ -2533,10 +2561,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     setFileTransferBusy(true);
     try {
       while (transferQueueRef.current.length > 0) {
-        const nextJob = transferQueueRef.current.shift()!;
+        // v0.43.0 Item #13: Skip jobs parked waiting for an offline peer so online transfers never stall!
+        const readyIdx = transferQueueRef.current.findIndex(
+          (j) => !j.waitingForOfflinePeer
+        );
+        if (readyIdx === -1) break;
+        const [nextJob] = transferQueueRef.current.splice(readyIdx, 1);
         setTransferQueue([...transferQueueRef.current]);
         await runSingleFileJob(nextJob);
-        if (transferQueueRef.current.length > 0) {
+        if (transferQueueRef.current.some((j) => !j.waitingForOfflinePeer)) {
           await new Promise((r) => setTimeout(r, 220));
         }
       }
@@ -2562,6 +2595,65 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       }, 900);
     }
   };
+
+  // v0.43.0 Item #13: Auto-wake any queued offline-peer transfer the instant that device comes back online!
+  useEffect(() => {
+    const queue = transferQueueRef.current;
+    if (!queue.some((j) => j.waitingForOfflinePeer)) return;
+    let wokeAny = false;
+    const wokeNames: string[] = [];
+    const nextQueue = queue.map((job) => {
+      const wait = job.waitingForOfflinePeer;
+      if (!wait) return job;
+      const lanMatch = peers.find(
+        (p) =>
+          (p.device_id === wait.deviceId ||
+            p.device_name.trim().toLowerCase() ===
+              wait.deviceName.trim().toLowerCase()) &&
+          p.peer_checked_me !== false
+      );
+      const cloudMatch = cloudStatus.peers.find(
+        (cp) =>
+          cp.online !== false &&
+          (cp.device_id === wait.deviceId ||
+            cp.device_name.trim().toLowerCase() ===
+              wait.deviceName.trim().toLowerCase()) &&
+          cp.peer_checked_me !== false
+      );
+      if (!lanMatch && !cloudMatch) return job;
+      wokeAny = true;
+      if (!wokeNames.includes(wait.deviceName)) {
+        wokeNames.push(wait.deviceName);
+      }
+      return {
+        ...job,
+        waitingForOfflinePeer: undefined,
+        directTarget: lanMatch
+          ? ({ kind: "lan", peer: lanMatch } as DirectTarget)
+          : cloudMatch
+          ? ({
+              kind: "cloud",
+              deviceId: cloudMatch.device_id,
+              deviceName: cloudMatch.device_name,
+            } as DirectTarget)
+          : job.directTarget,
+        snapshotLanIds: lanMatch ? [lanMatch.device_id] : [],
+        snapshotCloudIds: cloudMatch ? [cloudMatch.device_id] : [],
+      };
+    });
+    if (wokeAny) {
+      transferQueueRef.current = nextQueue;
+      setTransferQueue(nextQueue);
+      onToast(
+        lang === "zh"
+          ? `「${wokeNames.join("、")}」已上线，自动开始发送排队文件！`
+          : `${wokeNames.join(", ")} came online — auto-starting queued transfer!`,
+        "success"
+      );
+      void drainTransferQueue();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [peers, cloudStatus.peers]);
 
   const executeSendFilePaths = (
     files: string[],
@@ -2602,7 +2694,23 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             cp.peer_checked_me !== false
         );
 
-    if (lanTargets.length === 0 && cloudTargets.length === 0) {
+    // v0.43.0 Item #13: Detect offline targets (either dragged directly onto an offline card OR checked while offline)
+    const offlineCloudTargets = directTarget
+      ? directTarget.kind === "cloud"
+        ? currentCloud.peers.filter(
+            (cp) =>
+              cp.online === false && cp.device_id === directTarget.deviceId
+          )
+        : []
+      : currentCloud.peers.filter(
+          (cp) => cp.online === false && selCloud.includes(cp.device_id)
+        );
+
+    if (
+      lanTargets.length === 0 &&
+      cloudTargets.length === 0 &&
+      offlineCloudTargets.length === 0
+    ) {
       onToast(
         lang === "zh"
           ? "需双方互相勾选设备后才能传输文件（隐私安全保护）"
@@ -2618,7 +2726,52 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       if (rp) relPaths[fp] = rp;
     }
 
-    // Build human-readable deduplicated target label
+    const fileSummary =
+      files.length === 1
+        ? baseName(files[0])
+        : lang === "zh"
+        ? `${baseName(files[0])} 等 ${files.length} 个文件`
+        : `${baseName(files[0])} (+${files.length - 1} files)`;
+
+    // Queue any offline peer targets so they start automatically the moment that peer comes online! (v0.43.0 Item #13)
+    if (offlineCloudTargets.length > 0) {
+      for (const ocp of offlineCloudTargets) {
+        const offlineJob: QueuedTransferJob = {
+          id: `qjob-offline-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          filePaths: [...files],
+          relPaths,
+          directTarget: {
+            kind: "cloud",
+            deviceId: ocp.device_id,
+            deviceName: ocp.device_name,
+          },
+          snapshotLanIds: [],
+          snapshotCloudIds: [ocp.device_id],
+          targetSummary: ocp.device_name,
+          targetDir: activeTargetDirRef.current.trim() || null,
+          fileSummary,
+          waitingForOfflinePeer: {
+            deviceId: ocp.device_id,
+            deviceName: ocp.device_name,
+          },
+        };
+        transferQueueRef.current.push(offlineJob);
+      }
+      setTransferQueue([...transferQueueRef.current]);
+      const names = offlineCloudTargets.map((x) => x.device_name).join("、");
+      onToast(
+        lang === "zh"
+          ? `「${names}」当前离线，已将「${fileSummary}」加入等待队列，对方上线后立即自动发送`
+          : `"${names}" is offline — queued "${fileSummary}" to auto-send once online`,
+        "info"
+      );
+    }
+
+    if (lanTargets.length === 0 && cloudTargets.length === 0) {
+      return true;
+    }
+
+    // Build human-readable deduplicated target label for online devices
     const targetNames: string[] = [];
     const seenNames = new Set<string>();
     const addTargetName = (name: string) => {
@@ -2646,13 +2799,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         : lang === "zh"
         ? `${targetNames[0]} 等 ${targetNames.length} 台设备`
         : `${targetNames[0]} (+${targetNames.length - 1})`;
-
-    const fileSummary =
-      files.length === 1
-        ? baseName(files[0])
-        : lang === "zh"
-        ? `${baseName(files[0])} 等 ${files.length} 个文件`
-        : `${baseName(files[0])} (+${files.length - 1} files)`;
 
     const job: QueuedTransferJob = {
       id: `qjob-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -3074,13 +3220,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               const dropId = mp.lanPeer?.device_id || mp.cloudPeer?.device_id || mp.key;
               const dropKind = mp.lanPeer ? "lan" : "cloud";
               const isDropTarget =
-                isOnline &&
-                dropHover?.kind === "peer" &&
-                dropHover.peerId === dropId;
+                dropHover?.kind === "peer" && dropHover.peerId === dropId;
               const channelTip = !isOnline
                 ? lang === "zh"
-                  ? "离线 · 设备上线后将自动点亮彩色显示（右键可移除）"
-                  : "Offline — will automatically light up in color when online (right-click to remove)"
+                  ? "离线 · 可直接拖入文件或勾选后发送，设备上线后立即自动发送（右键可移除）"
+                  : "Offline — drop or send files to auto-queue until online (right-click to remove)"
                 : mp.lanPeer && mp.cloudPeer
                 ? `${t.sync.lanTag} (${mp.lanPeer.ip}:${mp.lanPeer.http_port}) + ${t.sync.cloudTag} AES-256`
                 : mp.lanPeer
@@ -3088,7 +3232,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 : `${t.sync.cloudTag} · AES-256`;
 
               const statusClass = !isOnline
-                ? "peer-offline"
+                ? isSelected
+                  ? "peer-offline selected-offline"
+                  : "peer-offline"
                 : isMutualActive
                 ? "selected mutual-flowing"
                 : peerWantsMe
@@ -3132,12 +3278,19 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   }`}
                   onClick={() => {
                     if (!isOnline) {
-                      onToast(
-                        lang === "zh"
-                          ? `「${mp.device_name}」当前离线，待对方上线后将自动点亮`
-                          : `${mp.device_name} is offline — will light up automatically when online`,
-                        "info"
+                      toggleMergedPeer(
+                        mp.lanPeer?.device_id,
+                        mp.cloudPeer?.device_id,
+                        isSelected
                       );
+                      if (!isSelected) {
+                        onToast(
+                          lang === "zh"
+                            ? `已勾选离线设备「${mp.device_name}」：发送文件将自动排队，待上线后立即开始传输`
+                            : `Checked offline "${mp.device_name}": sent files will queue until it comes online`,
+                          "info"
+                        );
+                      }
                       return;
                     }
                     toggleMergedPeer(
@@ -3174,9 +3327,23 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       )}
                     </div>
                     {!isOnline ? (
-                      <span className="peer-consent-badge offline">
-                        {lang === "zh" ? "离线" : "Offline"}
-                      </span>
+                      isDropTarget ? (
+                        <span className="peer-consent-badge invite">
+                          {lang === "zh"
+                            ? "松开加入队列 · 上线后自动发送"
+                            : "Drop to queue until online"}
+                        </span>
+                      ) : isSelected ? (
+                        <span className="peer-consent-badge offline">
+                          {lang === "zh"
+                            ? "离线 · 发送后自动排队待上线"
+                            : "Offline · Sends will queue"}
+                        </span>
+                      ) : (
+                        <span className="peer-consent-badge offline">
+                          {lang === "zh" ? "离线" : "Offline"}
+                        </span>
+                      )
                     ) : isDropTarget ? (
                       isMutualActive ? (
                         <span>{t.sync.dropPeerHint}</span>
@@ -3204,7 +3371,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   <input
                     type="checkbox"
                     checked={isSelected}
-                    disabled={!isOnline}
                     readOnly
                   />
                 </div>
@@ -3602,18 +3768,18 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             );
           })()}
 
-          {/* v0.42.0 Item #4: Unified system standard buttons below progress bar (removed .btn-pill capsule shape) */}
+          {/* v0.43.0 Item #5: Unified capsule-pill neutral outline buttons below progress bar (no red/grey special backgrounds) */}
           <div className="prog-controls-centered">
             {prog.status === "paused" ? (
               <button
-                className="btn btn-sm btn-primary"
+                className="btn btn-sm btn-outline btn-pill"
                 onClick={() => handleResumeTransfer(prog.transfer_id)}
               >
                 <Play size={12} /> {t.sync.resumeBtn}
               </button>
             ) : (
               <button
-                className="btn btn-sm btn-outline"
+                className="btn btn-sm btn-outline btn-pill"
                 onClick={() => handlePauseTransfer(prog.transfer_id)}
               >
                 <Pause size={12} /> {t.sync.pauseBtn}
@@ -3622,7 +3788,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             {prog.direction === "outgoing" ? (
               lastFileBatch && (
                 <button
-                  className="btn btn-sm btn-secondary"
+                  className="btn btn-sm btn-outline btn-pill"
                   onClick={() => handleRetryStalledTransfer(prog.transfer_id)}
                 >
                   <RotateCcw size={12} /> {t.sync.retryBtn}
@@ -3630,7 +3796,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               )
             ) : (
               <button
-                className="btn btn-sm btn-secondary"
+                className="btn btn-sm btn-outline btn-pill"
                 onClick={async () => {
                   await refreshStatus();
                   onToast(
@@ -3646,7 +3812,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               </button>
             )}
             <button
-              className="btn btn-sm btn-danger-outline"
+              className="btn btn-sm btn-outline btn-pill"
               onClick={() => handleStopTransfer(prog.transfer_id)}
             >
               <Square size={12} /> {t.sync.stopBtn}
@@ -3806,6 +3972,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                       <span className="queue-rank-pill">
                         {lang === "zh" ? `排队 #${idx + 1}` : `#${idx + 1}`}
                       </span>
+                      {job.waitingForOfflinePeer && (
+                        <span className="status-pill wait">
+                          {lang === "zh" ? "待上线" : "Offline"}
+                        </span>
+                      )}
                       {job.pausedByPreempt && (
                         <span className="status-pill wait">
                           {lang === "zh" ? "已暂停" : "Paused"}
@@ -3825,10 +3996,18 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     </div>
                     <div className="queue-item-right">
                       <span className="queue-status-text">
-                        {job.pausedByPreempt
+                        {job.waitingForOfflinePeer
                           ? lang === "zh"
-                            ? "已暂停 · 排后等待"
-                            : "Paused · Queued"
+                            ? `等待「${job.waitingForOfflinePeer.deviceName}」上线后自动发送`
+                            : `Waiting for ${job.waitingForOfflinePeer.deviceName} to come online`
+                          : job.pausedByPreempt
+                          ? lang === "zh"
+                            ? job.pausedPercent
+                              ? `已暂停 · 进度 ${job.pausedPercent.toFixed(1)}%（断点续传）`
+                              : "已暂停 · 排后等待（断点续传）"
+                            : job.pausedPercent
+                            ? `Paused · ${job.pausedPercent.toFixed(1)}% (resumable)`
+                            : "Paused · Resumable"
                           : lang === "zh"
                           ? "等待中 · 0%"
                           : "Waiting · 0%"}
@@ -3843,7 +4022,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     </div>
                   </div>
                   <div className="prog-track prog-track-queued">
-                    <div className="prog-fill-queued-idle" />
+                    {job.pausedByPreempt && (job.pausedPercent ?? 0) > 0 ? (
+                      <div
+                        className="prog-fill-queued-paused"
+                        style={{ width: `${Math.min(100, job.pausedPercent!)}%` }}
+                      />
+                    ) : (
+                      <div className="prog-fill-queued-idle" />
+                    )}
                   </div>
                 </div>
               );

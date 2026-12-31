@@ -510,13 +510,13 @@ export const CaptureOverlayWindow: React.FC = () => {
           const rh = r.height / scaleY;
           if (mx < rx || mx > rx + rw || my < ry || my > ry + rh) continue;
           const area = rw * rh;
-          // Element must be inside (or mostly inside) the topmost window & smaller than 68% so it never hijacks the whole window!
+          // Element must be inside (or mostly inside) the topmost window & smaller than 88% so main panes snap cleanly without hijacking whole window!
           const insideWin =
             rx >= tw.x - 4 &&
             ry >= tw.y - 4 &&
             rx + rw <= tw.x + tw.w + 4 &&
             ry + rh <= tw.y + tw.h + 4;
-          if (insideWin && area >= 220 && area <= winArea * 0.68) {
+          if (insideWin && area >= 220 && area <= winArea * 0.88) {
             if (!bestInnerElement || area < bestInnerElement.area) {
               bestInnerElement = {
                 x: rx,
