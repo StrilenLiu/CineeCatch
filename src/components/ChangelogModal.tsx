@@ -35,7 +35,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.39.0（当前版本 · 2026-12）</h4>
+                <h4>🚀 v0.40.0（当前版本 · 2026-12）</h4>
+                <ul>
+                  <li>
+                    <strong>大文件与长耗时传输智能剩余时间预测（ETA）</strong>：发送方与接收方进度条同步引入平滑加权速率估算（EWMA 防抖算法），当大文件传输或跨网慢速传输预计剩余时间较长时，自动在速率旁展示清晰的剩余时间胶囊（如 <code>剩余约 2 分 18 秒</code> / <code>剩余约 45 秒</code>），小文件瞬传时保持简洁不打扰。
+                  </li>
+                  <li>
+                    <strong>运行诊断日志永久磁盘持久化 &amp; 跨版本升级自动继承</strong>：重构底层日志引擎，将诊断日志实时异步追加写入应用数据目录的 <code>cineecatch.log</code>（独立于软件安装目录，与历史收发记录同级），应用重启及每次升级新版本后自动加载继承过往最多 1200 条历史日志并自动滚动压缩防膨胀，仅当用户手动点击「清空日志」时才清空。
+                  </li>
+                  <li>
+                    <strong>精修激活设备框与实时共享剪贴板的缓慢无接缝流动彩色边框</strong>：全面回归 <code>v0.38.0</code> 柔和优雅的天青 → 蔚蓝 → 靛青 → 淡紫渐变色系（去除刺眼粉红与过快跳动），采用严格对齐容器宽度的 <strong>2 周期对称回文平滑波浪</strong>（<code>width: 200%</code> 无 <code>min-width</code> 畸变 + <code>8.5s–9.5s</code> 缓慢匀速漂移），数学级消除循环接缝与跳变，并修复「实时共享剪贴板」在激活状态下的 1.2px 细边与内边距对齐观感。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.39.0</h4>
                 <ul>
                   <li>
                     <strong>彻底根治跨网中转文件 99.5% 必报「接收端写入磁盘失败」的致命根因（如 Win10 ↔ iOS 互传 2.5MB ZIP）</strong>：定位到 <code>finalize_incoming_stream_file</code> 在合并校验通过后、尚未落盘提交前提前删除 <code>piece_dir</code>（连带误删了其中的 <code>merged_*.part</code> 合并临时文件）的严重 Bug；现将合并与回退临时文件完全独立移出 <code>piece_dir</code>，并严格在安全提交目标目录（含 iOS iCloud 书签直存）后再清理分片缓存目录，同时补全详细 OS 写入错误日志，跨网加密中转（<code>envs.sh</code> / <code>tmpfile.link</code> / <code>paste.c-net.org</code> 等）7~9 秒极速落地 100% 成功。
@@ -761,7 +776,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.39.0 (Latest · Dec 2026)</h4>
+                <h4>🚀 v0.40.0 (Latest · Dec 2026)</h4>
+                <ul>
+                  <li>
+                    <strong>Smart Remaining Time Prediction (ETA) for Large &amp; Long Transfers</strong>: Added EWMA-smoothed speed tracking on both Sender and Receiver progress banners so large or slower cross-network transfers automatically display a calm, jitter-free remaining time pill (e.g., <code>~2m 18s left</code> / <code>~45s left</code>) while instant small transfers remain clutter-free.
+                  </li>
+                  <li>
+                    <strong>Persistent Rolling Diagnostic Logs Inherited Across Restarts &amp; Version Upgrades</strong>: Rebuilt the logger to persist rolling entries asynchronously into <code>cineecatch.log</code> inside the app data directory (outside the install folder); launching or upgrading to a new version automatically reloads and inherits up to 1,200 prior log entries with automatic file compaction, clearing only when explicitly cleared by the user.
+                  </li>
+                  <li>
+                    <strong>Calm, Slow, Zero-Seam Flowing Gradient Borders &amp; Restored Live Shared Clipboard Styling</strong>: Restored the refined v0.38.0 sky-cyan → azure → indigo → orchid-violet gradient palette (removing harsh pink and fast jumps), using a mathematically exact 2-period symmetric palindrome across <code>width: 200%</code> with a slow <code>8.5s–9.5s</code> linear drift for zero loop seam and zero jitter, plus restored exact 1.2px border &amp; padding alignment on Live Shared Clipboard.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.39.0</h4>
                 <ul>
                   <li>
                     <strong>Root-Cause Fix for Cross-Network Relay 99.5% &quot;Receiver Disk Write Failed&quot; (Win10 ↔ iOS ZIP)</strong>: Identified and fixed a critical ordering bug in <code>finalize_incoming_stream_file</code> where <code>piece_dir</code> (which contained <code>merged_*.part</code>) was deleted right after SHA-256 verification and before committing to disk; merged &amp; fallback temp files now live outside <code>piece_dir</code>, cleanup runs strictly after disk/iCloud commit succeeds, and OS commit errors are logged verbatim.

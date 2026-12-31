@@ -169,6 +169,34 @@ function formatSpeed(bps?: number): string {
   return `${(bps / (1024 * 1024)).toFixed(2)} MB/s`;
 }
 
+function formatEta(seconds: number, lang: LangCode): string {
+  if (!Number.isFinite(seconds) || seconds < 1) return "";
+  const s = Math.ceil(seconds);
+  if (s < 60) {
+    return lang === "zh" ? `剩余约 ${s} 秒` : `~${s}s left`;
+  }
+  const mins = Math.floor(s / 60);
+  const remS = s % 60;
+  if (mins < 60) {
+    return lang === "zh"
+      ? remS > 0
+        ? `剩余约 ${mins} 分 ${remS} 秒`
+        : `剩余约 ${mins} 分钟`
+      : remS > 0
+      ? `~${mins}m ${remS}s left`
+      : `~${mins}m left`;
+  }
+  const hrs = Math.floor(mins / 60);
+  const remM = mins % 60;
+  return lang === "zh"
+    ? remM > 0
+      ? `剩余约 ${hrs} 小时 ${remM} 分`
+      : `剩余约 ${hrs} 小时`
+    : remM > 0
+    ? `~${hrs}h ${remM}m left`
+    : `~${hrs}h left`;
+}
+
 function baseName(p: string): string {
   return p.split(/[\\/]/).pop() || p;
 }
@@ -471,6 +499,17 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     errorMsg?: string;
   } | null>(null);
   const resumeFloorByFileRef = useRef<Map<string, number>>(new Map());
+  const etaTrackerRef = useRef<
+    Map<
+      string,
+      {
+        startedAt: number;
+        lastBytes: number;
+        lastTs: number;
+        ewmaBps: number;
+      }
+    >
+  >(new Map());
   const uiModeRef = useRef<"standard" | "compact">(uiMode);
   uiModeRef.current = uiMode;
   const lastToastedDetailRef = useRef<Map<string, string>>(new Map());
@@ -923,6 +962,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           if (first) cancelledTransferIdsRef.current.delete(first);
         }
         resumeFloorByFileRef.current.delete(tid);
+        etaTrackerRef.current.delete(tid);
         if (activeOutgoingTransferIdRef.current === tid) {
           activeOutgoingTransferIdRef.current = null;
         }
@@ -956,6 +996,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       if (prog.status === "error") {
         cancelledTransferIdsRef.current.add(tid);
         resumeFloorByFileRef.current.delete(tid);
+        etaTrackerRef.current.delete(tid);
         lastToastedDetailRef.current.delete(tid);
         if (activeOutgoingTransferIdRef.current === tid) {
           activeOutgoingTransferIdRef.current = null;
@@ -986,6 +1027,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         });
       } else if (prog.status === "completed" || prog.percent >= 100) {
         resumeFloorByFileRef.current.delete(tid);
+        etaTrackerRef.current.delete(tid);
         lastToastedDetailRef.current.delete(tid);
         if (activeOutgoingTransferIdRef.current === tid) {
           activeOutgoingTransferIdRef.current = null;
@@ -1023,6 +1065,37 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           activeOutgoingTransferIdRef.current = tid;
         } else if (prog.direction === "incoming") {
           setIncomingInterrupted(null);
+        }
+        // v0.40.0 Item #1: Smooth EWMA speed tracking per transfer_id for jitter-free ETA prediction!
+        if (prog.status === "transferring" && prog.transferred_bytes > 0) {
+          const now = Date.now();
+          const prevTrack = etaTrackerRef.current.get(tid);
+          if (!prevTrack) {
+            etaTrackerRef.current.set(tid, {
+              startedAt: now,
+              lastBytes: prog.transferred_bytes,
+              lastTs: now,
+              ewmaBps: prog.speed_bps > 0 ? prog.speed_bps : 0,
+            });
+          } else {
+            const dtSec = (now - prevTrack.lastTs) / 1000;
+            const dBytes = prog.transferred_bytes - prevTrack.lastBytes;
+            let sampleBps = prog.speed_bps > 0 ? prog.speed_bps : 0;
+            if (dtSec >= 0.25 && dBytes > 0) {
+              const instBps = dBytes / dtSec;
+              sampleBps = sampleBps > 0 ? instBps * 0.6 + sampleBps * 0.4 : instBps;
+            }
+            if (sampleBps > 0) {
+              prevTrack.ewmaBps =
+                prevTrack.ewmaBps > 0
+                  ? prevTrack.ewmaBps * 0.72 + sampleBps * 0.28
+                  : sampleBps;
+            }
+            if (dBytes > 0) {
+              prevTrack.lastBytes = prog.transferred_bytes;
+              prevTrack.lastTs = now;
+            }
+          }
         }
         // v0.39.0 Item #2: In Compact Mode, move channel-switch / retry / verification narration into bottom toast balloons (deduplicated)!
         if (uiModeRef.current === "compact" && prog.status_detail) {
@@ -3093,6 +3166,35 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               {formatSpeed(prog.speed_bps) && (
                 <span className="speed-pill">{formatSpeed(prog.speed_bps)}</span>
               )}
+              {(() => {
+                // v0.40.0 Item #1: Show smooth ETA prediction for large / long-running transfers on BOTH Sender & Receiver
+                if (
+                  prog.status !== "transferring" ||
+                  prog.total_bytes <= 0 ||
+                  prog.transferred_bytes <= 0 ||
+                  prog.percent >= 99.5
+                ) {
+                  return null;
+                }
+                const track = etaTrackerRef.current.get(prog.transfer_id);
+                const effBps =
+                  track && track.ewmaBps > 0 ? track.ewmaBps : prog.speed_bps;
+                if (effBps <= 0) return null;
+                const remBytes = Math.max(
+                  0,
+                  prog.total_bytes - prog.transferred_bytes
+                );
+                const etaSec = remBytes / effBps;
+                const isLarge = prog.total_bytes >= 5 * 1024 * 1024;
+                if (etaSec < (isLarge ? 2 : 5)) return null;
+                const etaText = formatEta(etaSec, lang);
+                if (!etaText) return null;
+                return (
+                  <span className="eta-pill">
+                    <Clock size={11} /> {etaText}
+                  </span>
+                );
+              })()}
               <span>
                 {formatBytes(prog.transferred_bytes)} /{" "}
                 {formatBytes(prog.total_bytes)} ({prog.percent.toFixed(1)}%)

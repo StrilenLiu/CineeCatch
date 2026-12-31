@@ -185,7 +185,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. 软件与作者信息</h4>
                 <p>
-                  <strong>软件名称</strong>：CineeCatch 妙捕 v0.39.0 · 开源协议：GPL-3.0
+                  <strong>软件名称</strong>：CineeCatch 妙捕 v0.40.0 · 开源协议：GPL-3.0
                   License
                 </p>
                 <p>
@@ -386,7 +386,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. Credits & Author</h4>
                 <p>
-                  <strong>Application</strong>: CineeCatch v0.39.0 · License:
+                  <strong>Application</strong>: CineeCatch v0.40.0 · License:
                   GPL-3.0
                 </p>
                 <p>

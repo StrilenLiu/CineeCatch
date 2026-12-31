@@ -5882,8 +5882,30 @@ button[data-drop-zone="send-files"].drop-active {
   white-space: nowrap;
 }
 
-/* Item #8: Unmistakable 60fps GPU-composited flowing colored borders (exact transform: translate3d technique proven
-   silky-smooth across Win10 WebView2, macOS 11-27 WKWebView, iOS Safari & Linux WebKitGTK; pauses at 0% GPU when hidden!) */
+/* Item #1 (v0.40.0): Smooth remaining time (ETA) prediction pill for large / long-running transfers */
+.eta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(139, 92, 246, 0.14);
+  color: #c4b5fd;
+  border: 1px solid rgba(139, 92, 246, 0.3);
+  white-space: nowrap;
+}
+
+[data-theme="light"] .eta-pill {
+  background: rgba(124, 58, 237, 0.1);
+  color: #6d28d9;
+  border-color: rgba(124, 58, 237, 0.26);
+}
+
+/* Item #3 (v0.40.0): Calm, slow, mathematically 0-seam / 0-jump flowing colored borders matching v0.38.0's exact
+   sky-cyan -> azure-blue -> indigo -> lavender-violet palette (exact 2-period symmetric palindrome across width: 200%,
+   NO min-width distortion, NO hot-pink cliff, crisp 1.2px ring, 60fps GPU translate3d, 0% GPU when hidden!) */
 @keyframes ccBorderFlowSlide {
   from {
     transform: translate3d(-50%, 0, 0);
@@ -5913,25 +5935,29 @@ button[data-drop-zone="send-files"].drop-active {
   left: 0 !important;
   right: auto !important;
   width: 200% !important;
-  min-width: 520px !important;
+  min-width: 0 !important;
   padding: 0 !important;
   border-radius: 0 !important;
   background: linear-gradient(
     90deg,
     #38bdf8 0%,
-    #4f8cff 12.5%,
-    #8b5cf6 25%,
-    #ec4899 37.5%,
+    #60a5fa 8.333%,
+    #818cf8 16.667%,
+    #c084fc 25%,
+    #818cf8 33.333%,
+    #60a5fa 41.667%,
     #38bdf8 50%,
-    #4f8cff 62.5%,
-    #8b5cf6 75%,
-    #ec4899 87.5%,
+    #60a5fa 58.333%,
+    #818cf8 66.667%,
+    #c084fc 75%,
+    #818cf8 83.333%,
+    #60a5fa 91.667%,
     #38bdf8 100%
   ) !important;
   background-size: 100% 100% !important;
   -webkit-mask: none !important;
   mask: none !important;
-  animation: ccBorderFlowSlide 3.4s linear infinite !important;
+  animation: ccBorderFlowSlide 8.5s linear infinite !important;
   will-change: transform;
   pointer-events: none;
   z-index: 0 !important;
@@ -5940,8 +5966,8 @@ button[data-drop-zone="send-files"].drop-active {
 .peer-grid.peer-grid-uniform .peer-item.mutual-flowing::after {
   content: "" !important;
   position: absolute !important;
-  inset: 1.5px !important;
-  border-radius: 8.5px !important;
+  inset: 1.2px !important;
+  border-radius: 8.8px !important;
   background: linear-gradient(
       rgba(79, 140, 255, 0.08),
       rgba(79, 140, 255, 0.08)
@@ -5964,7 +5990,7 @@ button[data-drop-zone="send-files"].drop-active {
 .flowing-active-border {
   position: relative !important;
   overflow: hidden !important;
-  border-color: transparent !important;
+  border: none !important;
   isolation: isolate;
 }
 
@@ -5977,25 +6003,29 @@ button[data-drop-zone="send-files"].drop-active {
   left: 0 !important;
   right: auto !important;
   width: 200% !important;
-  min-width: 960px !important;
+  min-width: 0 !important;
   padding: 0 !important;
   border-radius: 0 !important;
   background: linear-gradient(
     90deg,
     #38bdf8 0%,
-    #4f8cff 12.5%,
-    #8b5cf6 25%,
-    #ec4899 37.5%,
+    #4f8cff 8.333%,
+    #8b5cf6 16.667%,
+    #c084fc 25%,
+    #8b5cf6 33.333%,
+    #4f8cff 41.667%,
     #38bdf8 50%,
-    #4f8cff 62.5%,
-    #8b5cf6 75%,
-    #ec4899 87.5%,
+    #4f8cff 58.333%,
+    #8b5cf6 66.667%,
+    #c084fc 75%,
+    #8b5cf6 83.333%,
+    #4f8cff 91.667%,
     #38bdf8 100%
   ) !important;
   background-size: 100% 100% !important;
   -webkit-mask: none !important;
   mask: none !important;
-  animation: ccBorderFlowSlide 3.8s linear infinite !important;
+  animation: ccBorderFlowSlide 9.5s linear infinite !important;
   will-change: transform;
   pointer-events: none;
   z-index: 0 !important;
@@ -6004,8 +6034,8 @@ button[data-drop-zone="send-files"].drop-active {
 .flowing-active-border::after {
   content: "" !important;
   position: absolute !important;
-  inset: 1.5px !important;
-  border-radius: 8.5px !important;
+  inset: 1.2px !important;
+  border-radius: 8.8px !important;
   background: var(--bg-surface-solid) !important;
   pointer-events: none;
   z-index: 0 !important;
@@ -6018,11 +6048,13 @@ button[data-drop-zone="send-files"].drop-active {
 
 .live-clipboard-zone.flowing-active-border {
   border: none !important;
+  padding: 10px 13px !important;
   background: transparent !important;
 }
 
 .live-clipboard-zone.flowing-active-border::after {
-  border-radius: 8.5px !important;
+  inset: 1.2px !important;
+  border-radius: 8.8px !important;
   background: linear-gradient(
       135deg,
       rgba(79, 140, 255, 0.09),
@@ -6033,15 +6065,17 @@ button[data-drop-zone="send-files"].drop-active {
 
 .transfer-progress-banner.flowing-active-border {
   border: none !important;
+  padding: 10px 14px !important;
   background: transparent !important;
 }
 
 .transfer-progress-banner.flowing-active-border::before {
-  animation: ccBorderFlowSlide 3.1s linear infinite !important;
+  animation: ccBorderFlowSlide 8s linear infinite !important;
 }
 
 .transfer-progress-banner.flowing-active-border::after {
-  border-radius: 10.5px !important;
+  inset: 1.2px !important;
+  border-radius: 10.8px !important;
   background: var(--bg-surface-solid) !important;
 }
 
@@ -6054,7 +6088,15 @@ button[data-drop-zone="send-files"].drop-active {
 }
 
 .beam-textarea-wrap.flowing-active-border {
-  padding: 1.5px !important;
+  border: none !important;
+  padding: 1.2px !important;
+}
+
+.beam-textarea-wrap.flowing-active-border::before {
+  top: 0 !important;
+  bottom: 0 !important;
+  left: 0 !important;
+  width: 200% !important;
 }
 
 .beam-textarea-wrap.flowing-active-border::after {
@@ -6063,7 +6105,7 @@ button[data-drop-zone="send-files"].drop-active {
 
 .beam-textarea-wrap.flowing-active-border .resizable-beam-textarea {
   border: none !important;
-  border-radius: 8.5px !important;
+  border-radius: 8.8px !important;
   background: var(--bg-input) !important;
 }
 

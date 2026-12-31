@@ -471,6 +471,7 @@ pub fn run() {
     let app = builder
         .setup(move |app| {
             let handle = app.handle().clone();
+            logger::init_persistent_logger(&handle);
             let settings_state = SettingsState::new(&handle);
             let cap_state = CaptureState::new();
             let p2p_state = P2pState::new(handle.clone(), settings_state.clone());
