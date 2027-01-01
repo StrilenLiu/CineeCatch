@@ -676,7 +676,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.46.0)
+            (v0.47.0)
           </h3>
         </div>
 

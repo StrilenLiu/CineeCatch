@@ -135,10 +135,10 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.45.0" or "CineeDrop v0.45.0" & expose data-lang / data-flavor
+  // Keep OS window title strictly "CineeCatch v0.47.0" or "CineeDrop v0.47.0" & expose data-lang / data-flavor
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = IS_CINEEDROP ? "CineeDrop v0.46.0" : "CineeCatch v0.46.0";
+      document.title = IS_CINEEDROP ? "CineeDrop v0.47.0" : "CineeCatch v0.47.0";
       document.documentElement.dataset.lang = lang;
       document.documentElement.dataset.flavor = IS_CINEEDROP
         ? "cineedrop"
@@ -820,6 +820,8 @@ export const App: React.FC = () => {
             uiMode={appSettings.ui_mode || "standard"}
             isVisible={effectiveTab === "airsync"}
             hideOfflinePeers={appSettings.hide_offline_peers !== false}
+            lanOnlyMode={Boolean(appSettings.lan_only_mode)}
+            localProfileSyncKey={`${appSettings.device_name || ""}|${appSettings.save_dir || ""}|${appSettings.pin_code || ""}|${appSettings.lan_only_mode ? "1" : "0"}`}
             hasCustomRelay={
               Boolean(appSettings.custom_relay_provider) &&
               appSettings.custom_relay_provider !== "none" &&

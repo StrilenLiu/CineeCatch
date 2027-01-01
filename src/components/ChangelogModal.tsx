@@ -49,7 +49,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.46.0（当前版本 · 2027-01）</h4>
+                <h4>🚀 v0.47.0（当前版本 · 2027-01）</h4>
+                <ul>
+                  <li>
+                    <strong>主界面顶部新增「本机信息区」（标准 / 简洁双模式自适应）</strong>：在「已连接目标设备」卡片上方新增独立本机信息栏——标准模式下清晰展示本机设备名、操作系统、局域网 IP 与端口（点击一键复制 <code>IP:端口</code>）、跨网加密连接状态、口令通道、PIN 保护与默认接收目录；简洁模式下精简为只展示本机名称（悬停查看完整详情），CineeCatch 妙捕与 CineeDrop 妙传全端同步生效。
+                  </li>
+                  <li>
+                    <strong>CineeDrop 妙传专属青蓝海洋渐变主题配色</strong>：彻底移除 CineeDrop 妙传界面中的蓝紫渐变，全面切换为与官方水滴 Logo 一致的青绿 / 青蓝 / 蓝 / 深蓝配色体系（主按钮改为青蓝至蓝渐变，所有彩色流动边框线、进度条流动波纹与待推送虚线框均切换为无缝循环的「青绿 → 青蓝 → 蓝 → 深蓝」渐变）。
+                  </li>
+                  <li>
+                    <strong>重构目录 / 多文件传输进度条为「单卡片多行列表 + 底部单一总进度条」</strong>：修复传送包含大量子文件的目录时已完结小文件滞留并堆叠出多组进度卡片的问题；同方向传输统一收纳进单张流动外框卡片内，上方依次罗列正在同时传输的文件进度行，最下方仅保留一条总进度条与一组统一控制按钮（暂停 / 重试 / 停止），收发双方及多设备并发传输均保持一致。
+                  </li>
+                  <li>
+                    <strong>右键菜单文案精修</strong>：将收发记录与实时共享剪贴板右键菜单中的「保存到指定位置...」统一改为「保存到指定位置」，去除多余省略号。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.46.0</h4>
                 <ul>
                   <li>
                     <strong>紧急修复 Windows / macOS 启动白屏报错 <code>Unexpected token &apos;&lt;&apos;</code>（并新增构建期语法强校验）</strong>：查明 <code>v0.45.0</code> 内联脚本时 JS <code>String.replace</code> 误展开压缩代码内的 <code>$&apos;</code> / <code>$&amp;</code> 特殊符号导致 <code>&lt;/body&gt;</code> 误插入脚本正文；现已改为纯索引安全拼接、转义 <code>&lt;!--</code>，并在 Vite 构建期调用 <code>vm.Script</code> 实时验证最终内联脚本语法，彻底杜绝此类启动白屏。
@@ -895,7 +913,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.46.0 (Latest · Jan 2027)</h4>
+                <h4>🚀 v0.47.0 (Latest · Jan 2027)</h4>
+                <ul>
+                  <li>
+                    <strong>New Top Local Device Info Card (Standard &amp; Compact Modes)</strong>: Added a dedicated Local Device Info section directly above Connected Devices in both CineeCatch and CineeDrop. Standard mode displays device name, OS, click-to-copy LAN IP &amp; port, encrypted room status, PIN status, and default save directory; Compact mode displays only the local device name with full details in the hover tooltip.
+                  </li>
+                  <li>
+                    <strong>CineeDrop Dedicated Cyan-Blue / Ocean Theme Palette</strong>: Replaced all blue-purple gradients in CineeDrop with a cohesive cyan-green / cyan-blue / blue / deep-blue theme matching the official CineeDrop logo across primary buttons, toggles, progress bars, dashed staged borders, and all animated flowing border frames (teal → cyan-blue → blue → deep blue seamless loop).
+                  </li>
+                  <li>
+                    <strong>Unified Single-Card Multi-File &amp; Directory Progress View</strong>: Eliminated stacked duplicate cards when transferring folders with many small subfiles. Active files now list sequentially inside one unified progress card per direction with a single Overall Total Progress bar and one shared control row at the bottom (consistent across single-device folders, multi-device parallel sends, and Receiver side).
+                  </li>
+                  <li>
+                    <strong>Context Menu Polish</strong>: Updated &quot;Save To Folder...&quot; / 「保存到指定位置...」 in transfer history and live clipboard menus to clean &quot;Save to Folder&quot; / 「保存到指定位置」 without ellipsis.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.46.0</h4>
                 <ul>
                   <li>
                     <strong>Hotfix: Eliminated Windows / macOS Launch SyntaxError <code>Unexpected token &apos;&lt;&apos;</code> + Build-Time VM Verification</strong>: Fixed an inline HTML bundler bug where JS <code>String.prototype.replace</code> expanded <code>$&apos;</code> / <code>$&amp;</code> inside minified JS and spliced <code>&lt;/body&gt;</code> mid-script; switched to exact index slicing and added mandatory Node <code>vm.Script</code> syntax verification at build time.

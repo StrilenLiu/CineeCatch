@@ -6683,3 +6683,396 @@ body.app-hidden .overlay-toolbar-flowing {
   display: block;
   touch-action: none;
 }
+
+/* ============================================================================
+   v0.47.0 Item #2: Local Device Info Card (above Connected Devices)
+   - Standard Mode: rich details (device name, OS, LAN IP, port, cloud room, save dir)
+   - Compact Mode: ultra-clean single row showing ONLY local device name
+   ============================================================================ */
+.local-device-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 14px;
+  flex-shrink: 0 !important;
+}
+
+.local-device-card.local-device-compact {
+  padding: 7px 14px;
+}
+
+.local-device-compact-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.local-device-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.local-device-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+}
+
+.local-device-k {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.local-device-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.local-device-os-pill {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.local-device-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-sunken);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.local-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.local-device-status-pill.online {
+  color: #22c55e;
+  border-color: rgba(34, 197, 94, 0.32);
+  background: rgba(34, 197, 94, 0.1);
+}
+
+.local-device-status-pill.lan-only,
+.local-device-status-pill.connecting {
+  color: var(--accent);
+  border-color: var(--border-strong);
+  background: rgba(79, 140, 255, 0.1);
+}
+
+.local-device-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.local-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.local-meta-copyable {
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.local-meta-copyable:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.local-meta-label {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.local-meta-val {
+  color: var(--text-primary);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.local-meta-sep {
+  opacity: 0.45;
+  margin: 0 1px;
+}
+
+.local-meta-copy-ico {
+  opacity: 0.65;
+  margin-left: 2px;
+  flex-shrink: 0;
+}
+
+.local-meta-dir {
+  max-width: 340px;
+}
+
+@media (max-width: 768px) {
+  .local-device-card {
+    padding: 8px 11px;
+    gap: 6px;
+  }
+  .local-device-card.local-device-compact {
+    padding: 6px 11px;
+  }
+  .local-meta-dir {
+    max-width: 100%;
+  }
+}
+
+/* ============================================================================
+   v0.47.0 Item #5: Unified Single-Card Multi-File Progress Rows + Single Total Bar
+   ============================================================================ */
+.prog-file-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.prog-file-row {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.prog-file-row.prog-file-row-sub {
+  padding-top: 7px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.prog-row-subcount {
+  margin-left: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.prog-batch-unified {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* ============================================================================
+   v0.47.0 Item #3: CineeDrop Dedicated Cyan-Green / Cyan-Blue / Blue / Deep-Blue Theme
+   Matches the official CineeDrop logo (#1ED8C8 -> #0FA5E9 -> #2568EB -> #1D4ED8),
+   completely replacing blue-purple gradients across buttons, flowing borders,
+   progress bars, toggles, and active pills!
+   ============================================================================ */
+:root[data-flavor="cineedrop"] {
+  --bg-page: radial-gradient(circle at 12% 8%, #0e2438 0%, #09111b 68%);
+  --border-strong: rgba(15, 165, 233, 0.44);
+  --code-fg: #38bdf8;
+  --accent: #0fa5e9;
+  --accent-hover: #2568eb;
+  --accent-glow: rgba(15, 165, 233, 0.28);
+}
+
+:root[data-flavor="cineedrop"][data-theme="light"] {
+  --bg-page: linear-gradient(145deg, #ebf6fb 0%, #f5f9fc 100%);
+  --border-strong: rgba(14, 165, 233, 0.46);
+  --code-fg: #0284c7;
+  --accent: #0284c7;
+  --accent-hover: #1d4ed8;
+  --accent-glow: rgba(2, 132, 199, 0.22);
+}
+
+[data-flavor="cineedrop"] .btn-primary {
+  background: linear-gradient(135deg, #16c7cf 0%, #0fa5e9 48%, #2568eb 100%) !important;
+  box-shadow: 0 3px 10px var(--accent-glow);
+}
+
+[data-flavor="cineedrop"] .ios-toggle.on {
+  background: linear-gradient(135deg, #1ed8c8 0%, #0fa5e9 52%, #2568eb 100%) !important;
+}
+
+[data-flavor="cineedrop"] .live-clipboard-zone {
+  background: linear-gradient(
+    135deg,
+    rgba(30, 216, 200, 0.08),
+    rgba(37, 104, 235, 0.07)
+  );
+}
+
+[data-flavor="cineedrop"] .wide-action-card.accent,
+[data-flavor="cineedrop"] .send-text-wide-btn {
+  background: linear-gradient(
+    135deg,
+    rgba(15, 165, 233, 0.16),
+    rgba(37, 104, 235, 0.13)
+  );
+}
+
+[data-flavor="cineedrop"] .send-text-wide-btn:hover:not(:disabled) {
+  background: linear-gradient(
+    135deg,
+    rgba(15, 165, 233, 0.24),
+    rgba(37, 104, 235, 0.2)
+  );
+}
+
+[data-flavor="cineedrop"] .custom-stroke-fill {
+  background: linear-gradient(90deg, #1ed8c8, #0fa5e9, #2568eb);
+}
+
+[data-flavor="cineedrop"] .queue-preempt-ribbon {
+  background: linear-gradient(135deg, #16c7cf 0%, #0fa5e9 50%, #2568eb 100%);
+}
+
+[data-flavor="cineedrop"] .speed-pill,
+[data-flavor="cineedrop"] .clip-kind-tag,
+[data-flavor="cineedrop"] .dir-badge.outgoing,
+[data-flavor="cineedrop"] .dir-tag-chip.active,
+[data-flavor="cineedrop"] .log-filter-pill.active,
+[data-flavor="cineedrop"] .local-device-status-pill.lan-only,
+[data-flavor="cineedrop"] .local-device-status-pill.connecting {
+  background: rgba(15, 165, 233, 0.15);
+}
+
+[data-flavor="cineedrop"] .btn-outline:hover:not(:disabled) {
+  background: rgba(15, 165, 233, 0.1);
+}
+
+/* Flowing borders in CineeDrop: seamless palindrome 青绿 -> 青蓝 -> 蓝 -> 深蓝 */
+[data-flavor="cineedrop"] .flowing-active-border {
+  background-image: linear-gradient(var(--bg-surface-solid), var(--bg-surface-solid)),
+    linear-gradient(
+      90deg,
+      #1ed8c8 0%,
+      #0fa5e9 8.333%,
+      #2568eb 16.667%,
+      #1d4ed8 25%,
+      #2568eb 33.333%,
+      #0fa5e9 41.667%,
+      #1ed8c8 50%,
+      #0fa5e9 58.333%,
+      #2568eb 66.667%,
+      #1d4ed8 75%,
+      #2568eb 83.333%,
+      #0fa5e9 91.667%,
+      #1ed8c8 100%
+    ) !important;
+}
+
+[data-flavor="cineedrop"] .peer-grid.peer-grid-uniform .peer-item.mutual-flowing {
+  background-image: linear-gradient(var(--bg-elevated), var(--bg-elevated)),
+    linear-gradient(
+      90deg,
+      #1ed8c8 0%,
+      #0fa5e9 8.333%,
+      #2568eb 16.667%,
+      #1d4ed8 25%,
+      #2568eb 33.333%,
+      #0fa5e9 41.667%,
+      #1ed8c8 50%,
+      #0fa5e9 58.333%,
+      #2568eb 66.667%,
+      #1d4ed8 75%,
+      #2568eb 83.333%,
+      #0fa5e9 91.667%,
+      #1ed8c8 100%
+    ) !important;
+}
+
+[data-flavor="cineedrop"] .dir-tag-chip.active.dir-pill-flowing {
+  background-image: linear-gradient(var(--bg-elevated), var(--bg-elevated)),
+    linear-gradient(
+      90deg,
+      #1ed8c8 0%,
+      #0fa5e9 8.333%,
+      #2568eb 16.667%,
+      #1d4ed8 25%,
+      #2568eb 33.333%,
+      #0fa5e9 41.667%,
+      #1ed8c8 50%,
+      #0fa5e9 58.333%,
+      #2568eb 66.667%,
+      #1d4ed8 75%,
+      #2568eb 83.333%,
+      #0fa5e9 91.667%,
+      #1ed8c8 100%
+    ) !important;
+}
+
+[data-flavor="cineedrop"] .transfer-progress-banner.stalled.flowing-active-border {
+  background-image: linear-gradient(
+      rgba(245, 158, 11, 0.08),
+      rgba(245, 158, 11, 0.08)
+    ),
+    linear-gradient(var(--bg-surface-solid), var(--bg-surface-solid)),
+    linear-gradient(90deg, #f59e0b 0%, #fbbf24 50%, #f59e0b 100%) !important;
+}
+
+/* Flowing progress bar fill in CineeDrop: matching seamless 青绿 -> 青蓝 -> 蓝 -> 深蓝 */
+[data-flavor="cineedrop"] .prog-fill::after,
+[data-flavor="cineedrop"] .prog-fill-flowing::after,
+[data-flavor="cineedrop"] .prog-fill-batch::after {
+  background: linear-gradient(
+    90deg,
+    #1ed8c8 0%,
+    #0fa5e9 8.33%,
+    #2568eb 16.66%,
+    #1d4ed8 25%,
+    #2568eb 33.33%,
+    #0fa5e9 41.66%,
+    #1ed8c8 50%,
+    #0fa5e9 58.33%,
+    #2568eb 66.66%,
+    #1d4ed8 75%,
+    #2568eb 83.33%,
+    #0fa5e9 91.66%,
+    #1ed8c8 100%
+  );
+}
+
+[data-flavor="cineedrop"] button.btn-primary.sync-wide-std-btn.drop-active,
+[data-flavor="cineedrop"] button[data-drop-zone="send-files"].drop-active {
+  border: 2px solid #1ed8c8 !important;
+  box-shadow: 0 0 0 3px rgba(30, 216, 200, 0.38),
+    0 8px 24px rgba(15, 165, 233, 0.32) !important;
+}

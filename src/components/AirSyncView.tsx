@@ -50,6 +50,7 @@ import type {
   CloudRoomStatus,
   LangCode,
   LiveClipboardState,
+  LocalDeviceProfile,
   PeerDevice,
   PlatformInfo,
   StagedPathsSummary,
@@ -112,6 +113,8 @@ interface AirSyncViewProps {
   uiMode?: "standard" | "compact";
   isVisible?: boolean;
   hideOfflinePeers?: boolean;
+  lanOnlyMode?: boolean;
+  localProfileSyncKey?: string;
   hasCustomRelay?: boolean;
   maxHistoryDisplay?: number;
   platform: PlatformInfo;
@@ -429,6 +432,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   uiMode = "standard",
   isVisible = true,
   hideOfflinePeers = true,
+  lanOnlyMode = false,
+  localProfileSyncKey = "",
   hasCustomRelay = false,
   maxHistoryDisplay,
   platform,
@@ -444,7 +449,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   onToast,
 }) => {
   const t = getText(lang);
+  const appBrandZh = IS_CINEEDROP ? "CineeDrop 妙传" : "CineeCatch 妙捕";
+  const appBrandEn = IS_CINEEDROP ? "CineeDrop" : "CineeCatch";
 
+  const [localProfile, setLocalProfile] = useState<LocalDeviceProfile | null>(
+    null
+  );
   const [peers, setPeers] = useState<PeerDevice[]>([]);
   const [refreshing, setRefreshing] = useState(false);
   const [iosIcloudBound, setIosIcloudBound] = useState<string | null>(null);
@@ -605,6 +615,40 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     () => Object.values(activeTransfers),
     [activeTransfers]
   );
+  // v0.47.0 Item #5: Group active transfers cleanly by direction (1 unified card for outgoing, 1 for incoming)
+  // so directory / multi-file / multi-device transfers list active files cleanly on top + ONE total progress bar at bottom!
+  const activeTransferGroups = useMemo(() => {
+    const outgoing: TransferProgressPayload[] = [];
+    const incoming: TransferProgressPayload[] = [];
+    for (const p of activeTransferList) {
+      if (p.direction === "outgoing") outgoing.push(p);
+      else incoming.push(p);
+    }
+    const sortEntries = (list: TransferProgressPayload[]) =>
+      list.sort((a, b) => {
+        const aDone = a.status === "completed" || a.percent >= 100 ? 1 : 0;
+        const bDone = b.status === "completed" || b.percent >= 100 ? 1 : 0;
+        if (aDone !== bDone) return aDone - bDone;
+        const ba = a.batch_id || "";
+        const bb = b.batch_id || "";
+        if (ba !== bb) return ba.localeCompare(bb);
+        const ia = a.batch_index ?? 0;
+        const ib = b.batch_index ?? 0;
+        if (ia !== ib) return ia - ib;
+        return a.transfer_id.localeCompare(b.transfer_id);
+      });
+    const groups: Array<{
+      direction: "outgoing" | "incoming";
+      items: TransferProgressPayload[];
+    }> = [];
+    if (outgoing.length > 0) {
+      groups.push({ direction: "outgoing", items: sortEntries(outgoing) });
+    }
+    if (incoming.length > 0) {
+      groups.push({ direction: "incoming", items: sortEntries(incoming) });
+    }
+    return groups;
+  }, [activeTransferList]);
   const hasActiveIncoming = useMemo(
     () => activeTransferList.some((p) => p.direction === "incoming"),
     [activeTransferList]
@@ -842,9 +886,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   const refreshStatus = async () => {
     try {
       const [
-        { peers: pList, history: hist, liveClipboard },
+        { profile, peers: pList, history: hist, liveClipboard },
         cStat,
       ] = await Promise.all([p2pGetStatus(), cloudGetStatus()]);
+      if (profile) setLocalProfile(profile);
       setPeers(pList);
       setHistory(hist);
       setLiveClip(liveClipboard);
@@ -1091,19 +1136,43 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           prog.batch_total != null &&
           prog.batch_total > 1 &&
           (prog.batch_index ?? 0) + 1 < prog.batch_total;
-        setActiveTransfers((prev) => ({
-          ...prev,
-          [tid]: {
+        let hasOtherActiveInSameBatch = false;
+        setActiveTransfers((prev) => {
+          const next: Record<string, TransferProgressPayload> = { ...prev };
+          // v0.47.0 Item #5: Immediately evict ANY earlier completed subfiles in the same (direction, batch_id)
+          // so rapid small files inside a folder NEVER pile up into dozens of lingering 100% progress cards!
+          for (const [oldId, oldP] of Object.entries(next)) {
+            if (oldId === tid) continue;
+            const sameDir = oldP.direction === prog.direction;
+            const sameBatch =
+              prog.batch_id && oldP.batch_id
+                ? oldP.batch_id === prog.batch_id
+                : !prog.batch_id && !oldP.batch_id;
+            if (!sameDir || !sameBatch) continue;
+            if (oldP.status === "completed" || oldP.percent >= 100) {
+              resumeFloorByFileRef.current.delete(oldId);
+              etaTrackerRef.current.delete(oldId);
+              lastToastedDetailRef.current.delete(oldId);
+              delete next[oldId];
+            } else {
+              hasOtherActiveInSameBatch = true;
+            }
+          }
+          next[tid] = {
             ...prog,
             file_name: prog.file_name || prev[tid]?.file_name || "",
             total_bytes: prog.total_bytes || prev[tid]?.total_bytes || 0,
+            batch_id: prog.batch_id ?? prev[tid]?.batch_id ?? null,
+            batch_index: prog.batch_index ?? prev[tid]?.batch_index ?? null,
+            batch_total: prog.batch_total ?? prev[tid]?.batch_total ?? null,
             channel_label: prog.channel_label ?? prev[tid]?.channel_label ?? null,
-          },
-        }));
-        // v0.37.0 Item #6: Seamless multi-file progress bar!
-        // When file k of N finishes and more files follow in the same batch, DO NOT unmount/disappear the bar!
-        // Keep it mounted cleanly until file k+1 replaces it seamlessly (safety timeout 15s only if stalled).
-        const clearDelayMs = hasMoreInBatch ? 15000 : 900;
+          };
+          return next;
+        });
+        // v0.37.0 Item #6 + v0.47.0 Item #5: Keep ONLY the single latest completed subfile as a seamless non-flicker
+        // bridge while waiting for file k+1; if another file in the same batch is already transferring, clear promptly!
+        const clearDelayMs =
+          hasMoreInBatch && !hasOtherActiveInSameBatch ? 12000 : 500;
         setTimeout(() => {
           setActiveTransfers((prev) => {
             if (!prev[tid]) return prev;
@@ -1160,32 +1229,29 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         setActiveTransfers((prev) => {
           const existing = prev[tid];
           const cleaned: Record<string, TransferProgressPayload> = { ...prev };
-          // Seamless handoff (Item #6 + v0.42.0 Item #9): scope cleanup strictly to the SAME batch_id so
-          // parallel transfers to multiple target devices NEVER remove each other's live progress bars!
-          if (!existing) {
-            for (const [oldId, oldP] of Object.entries(cleaned)) {
-              if (oldId === tid) continue;
-              const sameBatchFinished =
-                oldP.direction === prog.direction &&
-                (oldP.status === "completed" || oldP.percent >= 100) &&
-                (prog.batch_id && oldP.batch_id
-                  ? oldP.batch_id === prog.batch_id
-                  : prog.direction === "outgoing" &&
-                    oldP.direction === "outgoing" &&
-                    !prog.batch_id &&
-                    !oldP.batch_id);
-              const staleSameFileRetry =
-                prog.direction === "incoming" &&
-                oldP.direction === "incoming" &&
-                prog.file_name &&
-                oldP.file_name === prog.file_name &&
-                oldP.batch_id === prog.batch_id;
-              if (sameBatchFinished || staleSameFileRetry) {
-                if (staleSameFileRetry) cancelledTransferIdsRef.current.add(oldId);
-                resumeFloorByFileRef.current.delete(oldId);
-                lastToastedDetailRef.current.delete(oldId);
-                delete cleaned[oldId];
-              }
+          // Seamless handoff (Item #6 + v0.42.0 Item #9 + v0.47.0 Item #5): evict any completed entries
+          // in the SAME (direction, batch_id) on every active tick so tiny completed subfiles never linger!
+          for (const [oldId, oldP] of Object.entries(cleaned)) {
+            if (oldId === tid) continue;
+            const sameBatchFinished =
+              oldP.direction === prog.direction &&
+              (oldP.status === "completed" || oldP.percent >= 100) &&
+              (prog.batch_id && oldP.batch_id
+                ? oldP.batch_id === prog.batch_id
+                : !prog.batch_id && !oldP.batch_id);
+            const staleSameFileRetry =
+              !existing &&
+              prog.direction === "incoming" &&
+              oldP.direction === "incoming" &&
+              prog.file_name &&
+              oldP.file_name === prog.file_name &&
+              oldP.batch_id === prog.batch_id;
+            if (sameBatchFinished || staleSameFileRetry) {
+              if (staleSameFileRetry) cancelledTransferIdsRef.current.add(oldId);
+              resumeFloorByFileRef.current.delete(oldId);
+              etaTrackerRef.current.delete(oldId);
+              lastToastedDetailRef.current.delete(oldId);
+              delete cleaned[oldId];
             }
           }
           // Sync live per-device percentage into multiDeviceBatch overall bar!
@@ -1266,13 +1332,13 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Re-sync history limit immediately when user changes maxHistoryDisplay in Settings or returns to AirSync tab
+  // Re-sync history limit & local device profile immediately when settings change or user returns to AirSync tab
   useEffect(() => {
     if (isVisible) {
       refreshStatus().catch(() => {});
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isVisible, effectiveMaxHistory]);
+  }, [isVisible, effectiveMaxHistory, localProfileSyncKey]);
 
   // Desktop Zone-Aware Drag-and-Drop (Item #12: macOS native DOM dragover coord assist + exact wry logical coords)
   useEffect(() => {
@@ -1668,6 +1734,111 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       return next;
     });
     await cancelActiveTransfer(transferId, bid).catch(() => {});
+    if (lastFileBatch) {
+      executeSendFilePaths(
+        lastFileBatch.filePaths,
+        lastFileBatch.directTarget,
+        { prepend: true }
+      );
+    }
+  };
+
+  // v0.47.0 Item #5: Unified group controls acting cleanly on all active file rows in a single transfer card
+  const handlePauseTransferGroup = async (items: TransferProgressPayload[]) => {
+    const activeItems = items.filter(
+      (p) => p.status !== "completed" && p.status !== "paused"
+    );
+    const targets = activeItems.length > 0 ? activeItems : items;
+    await Promise.all(targets.map((p) => handlePauseTransfer(p.transfer_id)));
+  };
+
+  const handleResumeTransferGroup = async (items: TransferProgressPayload[]) => {
+    const pausedItems = items.filter((p) => p.status === "paused");
+    const targets = pausedItems.length > 0 ? pausedItems : items;
+    await Promise.all(targets.map((p) => handleResumeTransfer(p.transfer_id)));
+  };
+
+  const handleStopTransferGroup = async (items: TransferProgressPayload[]) => {
+    if (items.length <= 1 && items[0]) {
+      await handleStopTransfer(items[0].transfer_id);
+      return;
+    }
+    try {
+      const targetDir = items[0]?.direction;
+      const bids = new Set<string>();
+      const tids = new Set<string>();
+      for (const p of items) {
+        tids.add(p.transfer_id);
+        cancelledTransferIdsRef.current.add(p.transfer_id);
+        resumeFloorByFileRef.current.delete(p.transfer_id);
+        if (activeOutgoingTransferIdRef.current === p.transfer_id) {
+          activeOutgoingTransferIdRef.current = null;
+        }
+        if (p.batch_id) {
+          bids.add(p.batch_id);
+          cancelledBatchIdsRef.current.add(p.batch_id);
+        }
+      }
+      if (targetDir === "outgoing" && activeOutgoingBatchIdRef.current) {
+        bids.add(activeOutgoingBatchIdRef.current);
+        cancelledBatchIdsRef.current.add(activeOutgoingBatchIdRef.current);
+      }
+      setActiveTransfers((prev) => {
+        const next = { ...prev };
+        let changed = false;
+        for (const [id, p] of Object.entries(next)) {
+          if (tids.has(id) || (p.batch_id && bids.has(p.batch_id))) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      await Promise.all(
+        items.map((p) =>
+          cancelActiveTransfer(
+            p.transfer_id,
+            p.batch_id ??
+              (p.direction === "outgoing" ? activeOutgoingBatchIdRef.current : null)
+          ).catch(() => {})
+        )
+      );
+      const queuedLeft =
+        targetDir === "outgoing" ? transferQueueRef.current.length : 0;
+      onToast(
+        queuedLeft > 0
+          ? lang === "zh"
+            ? `已停止当前任务，自动开始下一个排队任务（队列剩余 ${queuedLeft} 个）`
+            : `Stopped current task — starting next queued task (${queuedLeft} remaining)`
+          : lang === "zh"
+          ? "已停止传输（双方进度已同步清理）"
+          : "Transfer stopped on both ends",
+        "info"
+      );
+    } catch (err) {
+      onToast(String(err), "error");
+    }
+  };
+
+  const handleRetryTransferGroup = async (items: TransferProgressPayload[]) => {
+    for (const p of items) {
+      cancelledTransferIdsRef.current.add(p.transfer_id);
+      if (p.batch_id) cancelledBatchIdsRef.current.add(p.batch_id);
+      resumeFloorByFileRef.current.delete(p.transfer_id);
+      if (activeOutgoingTransferIdRef.current === p.transfer_id) {
+        activeOutgoingTransferIdRef.current = null;
+      }
+    }
+    setActiveTransfers((prev) => {
+      const next = { ...prev };
+      for (const p of items) delete next[p.transfer_id];
+      return next;
+    });
+    await Promise.all(
+      items.map((p) =>
+        cancelActiveTransfer(p.transfer_id, p.batch_id ?? null).catch(() => {})
+      )
+    );
     if (lastFileBatch) {
       executeSendFilePaths(
         lastFileBatch.filePaths,
@@ -2834,10 +3005,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       onToast(
         lang === "zh"
           ? anyOffline
-            ? `「${names}」当前离线，已加入排队队列（待上线后立即发送；请保持本机 CineeCatch 妙捕运行，关闭程序队列将失效）`
+            ? `「${names}」当前离线，已加入排队队列（待上线后立即发送；请保持本机 ${appBrandZh} 运行，关闭程序队列将失效）`
             : `「${names}」尚未回勾确认，已加入排队队列（对方勾选后立即发送；请保持本机运行）`
           : anyOffline
-          ? `"${names}" is offline — queued to auto-send when online (keep CineeCatch open; closing cancels the queue)`
+          ? `"${names}" is offline — queued to auto-send when online (keep ${appBrandEn} open; closing cancels the queue)`
           : `"${names}" hasn't checked back yet — queued to auto-send once mutually checked`,
         "info"
       );
@@ -3234,6 +3405,161 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         style={{ display: "none" }}
         onChange={handleMobileFilesChosen}
       />
+
+      {/* TOP-MOST SECTION (v0.47.0 Item #2): Local Device Info Card (Standard = detailed; Compact = device name only!) */}
+      {localProfile && (() => {
+        const prettyLocalOs = formatPrettyOsLabel(localProfile.os || platform.os);
+        const isLocalMobile =
+          platform.is_mobile ||
+          /ios|android/i.test(localProfile.os || platform.os || "");
+        const lanAddr = `${localProfile.local_ip || "127.0.0.1"}:${localProfile.http_port}`;
+        const connLabel = lanOnlyMode
+          ? lang === "zh"
+            ? "仅限局域网直连"
+            : "LAN Only"
+          : cloudStatus.connected
+          ? lang === "zh"
+            ? "跨网加密 · 已连接"
+            : "Encrypted · Online"
+          : cloudStatus.connecting
+          ? lang === "zh"
+            ? "跨网连接中..."
+            : "Connecting..."
+          : lang === "zh"
+          ? "跨网未连接"
+          : "Cloud Offline";
+        const connTone = lanOnlyMode
+          ? "lan-only"
+          : cloudStatus.connected
+          ? "online"
+          : cloudStatus.connecting
+          ? "connecting"
+          : "offline";
+        const fullHoverTip = [
+          `${t.sync.localLabel}: ${localProfile.device_name}${prettyLocalOs ? ` (${prettyLocalOs})` : ""}`,
+          `${t.sync.lanIpLabel}: ${lanAddr}`,
+          `${lang === "zh" ? "连接状态" : "Status"}: ${connLabel}${
+            !lanOnlyMode && cloudStatus.room_masked ? ` (${cloudStatus.room_masked})` : ""
+          }`,
+          localProfile.save_dir
+            ? `${lang === "zh" ? "默认接收目录" : "Save Folder"}: ${localProfile.save_dir}`
+            : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+
+        if (uiMode === "compact") {
+          return (
+            <section
+              className="glass-card local-device-card local-device-compact"
+              title={fullHoverTip}
+            >
+              <div className="local-device-compact-row">
+                {isLocalMobile ? (
+                  <Smartphone size={15} className="accent-icon" />
+                ) : (
+                  <Laptop size={15} className="accent-icon" />
+                )}
+                <span className="local-device-k">{t.sync.localLabel}:</span>
+                <strong className="local-device-name">
+                  {localProfile.device_name}
+                </strong>
+              </div>
+            </section>
+          );
+        }
+
+        return (
+          <section
+            className="glass-card local-device-card local-device-standard"
+            title={fullHoverTip}
+          >
+            <div className="local-device-head">
+              <div className="local-device-identity">
+                {isLocalMobile ? (
+                  <Smartphone size={15} className="accent-icon" />
+                ) : (
+                  <Laptop size={15} className="accent-icon" />
+                )}
+                <span className="local-device-k">{t.sync.localLabel}:</span>
+                <strong className="local-device-name">
+                  {localProfile.device_name}
+                </strong>
+                {prettyLocalOs && (
+                  <span className="local-device-os-pill">{prettyLocalOs}</span>
+                )}
+              </div>
+              <span className={`local-device-status-pill ${connTone}`}>
+                <span className="local-status-dot" />
+                {connLabel}
+              </span>
+            </div>
+            <div className="local-device-meta-row">
+              <button
+                type="button"
+                className="local-meta-chip local-meta-copyable"
+                title={
+                  lang === "zh"
+                    ? `点击复制本机局域网地址：${lanAddr}`
+                    : `Click to copy LAN address: ${lanAddr}`
+                }
+                onClick={() => {
+                  copyTextToClipboard(lanAddr)
+                    .then(() =>
+                      onToast(
+                        lang === "zh"
+                          ? `已复制本机地址：${lanAddr}`
+                          : `Copied address: ${lanAddr}`,
+                        "success"
+                      )
+                    )
+                    .catch(() => {});
+                }}
+              >
+                <span className="local-meta-label">IP:</span>
+                <span className="local-meta-val">
+                  {localProfile.local_ip || "127.0.0.1"}
+                </span>
+                <span className="local-meta-sep">·</span>
+                <span className="local-meta-label">
+                  {lang === "zh" ? "端口:" : "Port:"}
+                </span>
+                <span className="local-meta-val">{localProfile.http_port}</span>
+                <Copy size={11} className="local-meta-copy-ico" />
+              </button>
+              {!lanOnlyMode && cloudStatus.room_masked && (
+                <span className="local-meta-chip">
+                  <Cloud size={11} className="accent-icon" />
+                  <span className="local-meta-label">
+                    {lang === "zh" ? "口令通道:" : "Room:"}
+                  </span>
+                  <span className="local-meta-val">{cloudStatus.room_masked}</span>
+                </span>
+              )}
+              {localProfile.pin_code && (
+                <span className="local-meta-chip">
+                  <Lock size={11} className="accent-icon" />
+                  <span className="local-meta-val">
+                    {lang === "zh" ? "局域网 PIN 已保护" : "LAN PIN Protected"}
+                  </span>
+                </span>
+              )}
+              {!platform.is_mobile && localProfile.save_dir && (
+                <span
+                  className="local-meta-chip local-meta-dir"
+                  title={localProfile.save_dir}
+                >
+                  <FolderOpen size={11} className="accent-icon" />
+                  <span className="local-meta-label">
+                    {lang === "zh" ? "接收目录:" : "Save:"}
+                  </span>
+                  <span className="local-meta-val">{localProfile.save_dir}</span>
+                </span>
+              )}
+            </div>
+          </section>
+        );
+      })()}
 
       {/* TOP SECTION: Connected Devices (v0.44.0 Item #8: outer frame flows whenever >=1 device is mutually active) */}
       <section
@@ -3699,309 +4025,365 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         )}
       </section>
 
-      {/* Live File Streaming Progress Bar(s) — supports simultaneous incoming + outgoing & drag-to-top preemption */}
-      {activeTransferList.map((prog) => {
+      {/* Live File Streaming Progress Card(s) — v0.47.0 Item #5: ONE unified card per direction listing
+          concurrent files sequentially above ONE single Overall Total Progress Bar + unified controls! */}
+      {activeTransferGroups.map((group) => {
+        const isOutgoing = group.direction === "outgoing";
         const isPreemptHovered =
-          prog.direction === "outgoing" && queueDrag?.hoverTarget?.kind === "top";
-        return (
-        <div
-          key={prog.transfer_id}
-          data-active-outgoing-banner={prog.direction === "outgoing" ? "true" : undefined}
-          className={`glass-card transfer-progress-banner flowing-active-border ${
-            prog.status === "stalled" ? "stalled" : ""
-          } ${isPreemptHovered ? "queue-preempt-drop-active" : ""}`}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            setHistCtxMenu(null);
-            setBatchMenu(null);
-            setLiveClipCtxMenu(null);
-            setQueueCtxMenu(null);
-            setProgCtxMenu({
-              x: Math.max(8, Math.min(e.clientX, window.innerWidth - 186)),
-              y: Math.max(8, Math.min(e.clientY, window.innerHeight - 220)),
-              transferId: prog.transfer_id,
-            });
-          }}
-        >
-          {isPreemptHovered && (
-            <div className="queue-preempt-ribbon">
-              <Zap size={12} />{" "}
-              {lang === "zh"
-                ? "松开立即优先传输（当前任务将暂停并排至队列第 1 位）"
-                : "Release to start immediately (current task pauses at Queue #1)"}
-            </div>
-          )}
-          <div className="prog-info">
-            <span className="prog-filename">
-              {prog.direction === "outgoing"
-                ? t.sync.sendingProg
-                : t.sync.receivingProg}
-              : <strong>{prog.file_name}</strong>
-              {prog.direction === "outgoing" &&
-                (prog.batch_id && batchTargetNameMapRef.current.get(prog.batch_id) ? (
-                  <span className="prog-target-tag">
-                    → {batchTargetNameMapRef.current.get(prog.batch_id)}
-                  </span>
-                ) : activeOutgoingTarget ? (
-                  <span className="prog-target-tag">→ {activeOutgoingTarget}</span>
-                ) : null)}
-              {prog.channel_label && (
-                <span
-                  className={`prog-channel-pill ${
-                    prog.channel_label.includes("局域网")
-                      ? "ch-lan"
-                      : prog.channel_label.includes("UDP")
-                      ? "ch-udp"
-                      : prog.channel_label.includes("应急")
-                      ? "ch-emergency"
-                      : "ch-relay"
-                  }`}
-                >
-                  {prog.channel_label}
-                </span>
-              )}
-              {prog.direction === "outgoing" && transferQueue.length > 0 && (
-                <span className="queue-inline-badge">
-                  <Clock size={11} />{" "}
-                  {lang === "zh"
-                    ? `后续 ${transferQueue.length} 个任务排队中`
-                    : `${transferQueue.length} queued`}
-                </span>
-              )}
-              {prog.status === "paused" && (
-                <span className="status-pill wait" style={{ marginLeft: 8 }}>
-                  {t.sync.paused}
-                </span>
-              )}
-              {prog.status === "stalled" && (
-                <span className="status-pill warn" style={{ marginLeft: 8 }}>
-                  {t.sync.stalled}
-                </span>
-              )}
-            </span>
-            <div className="prog-metrics">
-              {formatSpeed(prog.speed_bps) && (
-                <span className="speed-pill">{formatSpeed(prog.speed_bps)}</span>
-              )}
-              {(() => {
-                // v0.40.0 Item #1: Show smooth ETA prediction for large / long-running transfers on BOTH Sender & Receiver
-                if (
-                  prog.status !== "transferring" ||
-                  prog.total_bytes <= 0 ||
-                  prog.transferred_bytes <= 0 ||
-                  prog.percent >= 99.5
-                ) {
-                  return null;
-                }
-                const track = etaTrackerRef.current.get(prog.transfer_id);
-                const elapsedSec = track
-                  ? Math.max(0.5, (Date.now() - track.startedAt) / 1000)
-                  : 0;
-                const avgBps =
-                  elapsedSec >= 1 && prog.transferred_bytes > 0
-                    ? prog.transferred_bytes / elapsedSec
-                    : 0;
-                const effBps =
-                  track && track.ewmaBps > 0
-                    ? track.ewmaBps
-                    : prog.speed_bps > 0
-                    ? prog.speed_bps
-                    : avgBps;
-                if (effBps <= 0) return null;
-                const remBytes = Math.max(
-                  0,
-                  prog.total_bytes - prog.transferred_bytes
-                );
-                const etaSec = remBytes / effBps;
-                const isLarge = prog.total_bytes >= 5 * 1024 * 1024;
-                if (etaSec < (isLarge ? 2 : 3)) return null;
-                const etaText = formatEta(etaSec, lang);
-                if (!etaText) return null;
-                return (
-                  <span className="eta-pill">
-                    <Clock size={11} /> {etaText}
-                  </span>
-                );
-              })()}
-              <span>
-                {formatBytes(prog.transferred_bytes)} /{" "}
-                {formatBytes(prog.total_bytes)} ({prog.percent.toFixed(1)}%)
-              </span>
-            </div>
-          </div>
+          isOutgoing && queueDrag?.hoverTarget?.kind === "top";
+        const anyStalled = group.items.some((p) => p.status === "stalled");
+        const allPaused = group.items.every((p) => p.status === "paused");
 
-          {uiMode === "standard" && prog.status_detail && (
-            <div className="prog-detail-line">{prog.status_detail}</div>
-          )}
-
-          <div className="prog-track">
-            <div
-              className="prog-fill prog-fill-flowing"
-              style={{ width: `${Math.min(100, prog.percent)}%` }}
-            />
-          </div>
-
-          {(() => {
-            // v0.42.0 Item #9: When multi-device parallel batch is active, the shared bottom overall bar
-            // represents all devices combined; individual device cards show per-device file counts cleanly!
-            if (prog.direction === "outgoing" && multiDeviceBatch) {
-              if ((prog.batch_total ?? 1) > 1) {
-                return (
-                  <div className="prog-batch-info" style={{ marginTop: 4 }}>
-                    <span>
-                      {lang === "zh" ? "本设备文件" : "Device file"}:{" "}
-                      <strong>
-                        {Math.min((prog.batch_index ?? 0) + 1, prog.batch_total ?? 1)} /{" "}
-                        {prog.batch_total}
-                      </strong>
-                    </span>
-                  </div>
-                );
+        // Compute ONE unified bottom Overall Total Progress Bar (multi-device, multi-file folder batch, or parallel files)
+        let overallBar: { label: string; countText: string; pct: number } | null = null;
+        if (isOutgoing && multiDeviceBatch) {
+          const devList = Object.values(multiDeviceBatch.devices);
+          if (devList.length >= 2) {
+            const totalSlots = devList.length * multiDeviceBatch.totalFilesPerDevice;
+            const doneDevices = devList.filter((d) => d.completed).length;
+            let sumFrac = 0;
+            for (const d of devList) {
+              if (d.completed) {
+                sumFrac += multiDeviceBatch.totalFilesPerDevice;
+              } else {
+                sumFrac +=
+                  d.currentIndex + Math.min(99.5, Math.max(0, d.filePct)) / 100;
               }
-              return null;
             }
-            // v0.37.0 Item #9: Render Overall Batch Progress Bar on BOTH Sender AND Receiver!
-            const effBatchTotal =
-              prog.batch_total && prog.batch_total > 1
-                ? prog.batch_total
-                : prog.direction === "outgoing" &&
-                  batchProgress &&
-                  batchProgress.totalFiles > 1
-                ? batchProgress.totalFiles
-                : 0;
-            const effBatchIndex =
-              prog.batch_index != null
-                ? prog.batch_index
-                : prog.direction === "outgoing" && batchProgress
-                ? batchProgress.currentIndex
-                : 0;
-            if (effBatchTotal <= 1) return null;
+            const allDone = doneDevices === devList.length;
+            const overallPct = allDone
+              ? 100
+              : Math.min(99.9, (sumFrac / Math.max(1, totalSlots)) * 100);
+            overallBar = {
+              label: lang === "zh" ? "总进度" : "Overall",
+              countText:
+                lang === "zh"
+                  ? `${doneDevices} / ${devList.length} 台设备已完成`
+                  : `${doneDevices} / ${devList.length} devices done`,
+              pct: overallPct,
+            };
+          }
+        }
+        if (!overallBar) {
+          let maxBatchTotal = 0;
+          for (const p of group.items) {
+            if (p.batch_total && p.batch_total > maxBatchTotal) {
+              maxBatchTotal = p.batch_total;
+            }
+          }
+          if (
+            maxBatchTotal <= 1 &&
+            isOutgoing &&
+            batchProgress &&
+            batchProgress.totalFiles > 1
+          ) {
+            maxBatchTotal = batchProgress.totalFiles;
+          }
+          if (maxBatchTotal > 1) {
+            let minIdx = Number.POSITIVE_INFINITY;
+            let maxIdx = 0;
+            const byIndex = new Map<number, number>();
+            for (const p of group.items) {
+              const idx =
+                p.batch_index != null
+                  ? p.batch_index
+                  : isOutgoing && batchProgress
+                  ? batchProgress.currentIndex
+                  : 0;
+              if (idx < minIdx) minIdx = idx;
+              if (idx > maxIdx) maxIdx = idx;
+              const prevPct = byIndex.get(idx) ?? 0;
+              byIndex.set(idx, Math.max(prevPct, Math.min(100, p.percent)));
+            }
+            if (!Number.isFinite(minIdx)) minIdx = 0;
+            let activeFracSum = 0;
+            for (const pctVal of byIndex.values()) {
+              activeFracSum += pctVal / 100;
+            }
+            const completedBefore = Math.max(0, minIdx);
             const overallPct = Math.min(
               100,
-              ((effBatchIndex + Math.min(100, prog.percent) / 100) /
-                effBatchTotal) *
-                100
+              ((completedBefore + activeFracSum) / maxBatchTotal) * 100
             );
-            return (
-              <div className="prog-batch-block">
+            overallBar = {
+              label: lang === "zh" ? "总进度" : "Overall",
+              countText: `${Math.min(maxIdx + 1, maxBatchTotal)} / ${maxBatchTotal}`,
+              pct: overallPct,
+            };
+          } else if (group.items.length > 1) {
+            const sumTotal = group.items.reduce(
+              (acc, p) => acc + Math.max(0, p.total_bytes || 0),
+              0
+            );
+            const sumDone = group.items.reduce(
+              (acc, p) => acc + Math.max(0, p.transferred_bytes || 0),
+              0
+            );
+            const overallPct =
+              sumTotal > 0
+                ? Math.min(100, (sumDone / sumTotal) * 100)
+                : group.items.reduce((a, p) => a + Math.min(100, p.percent), 0) /
+                  group.items.length;
+            overallBar = {
+              label: lang === "zh" ? "总进度" : "Overall",
+              countText:
+                lang === "zh"
+                  ? `${group.items.length} 个文件同时传输 · ${formatBytes(sumDone)} / ${formatBytes(sumTotal)}`
+                  : `${group.items.length} files · ${formatBytes(sumDone)} / ${formatBytes(sumTotal)}`,
+              pct: overallPct,
+            };
+          }
+        }
+
+        const primaryTid = group.items[0]?.transfer_id || "";
+
+        return (
+          <div
+            key={`group-${group.direction}`}
+            data-active-outgoing-banner={isOutgoing ? "true" : undefined}
+            className={`glass-card transfer-progress-banner flowing-active-border ${
+              anyStalled ? "stalled" : ""
+            } ${isPreemptHovered ? "queue-preempt-drop-active" : ""}`}
+            onContextMenu={(e) => {
+              if (!primaryTid) return;
+              e.preventDefault();
+              e.stopPropagation();
+              setHistCtxMenu(null);
+              setBatchMenu(null);
+              setLiveClipCtxMenu(null);
+              setQueueCtxMenu(null);
+              setProgCtxMenu({
+                x: Math.max(8, Math.min(e.clientX, window.innerWidth - 186)),
+                y: Math.max(8, Math.min(e.clientY, window.innerHeight - 220)),
+                transferId: primaryTid,
+              });
+            }}
+          >
+            {isPreemptHovered && (
+              <div className="queue-preempt-ribbon">
+                <Zap size={12} />{" "}
+                {lang === "zh"
+                  ? "松开立即优先传输（当前任务将暂停并排至队列第 1 位）"
+                  : "Release to start immediately (current task pauses at Queue #1)"}
+              </div>
+            )}
+
+            <div className="prog-file-rows">
+              {group.items.map((prog, rowIdx) => (
+                <div
+                  key={prog.transfer_id}
+                  className={`prog-file-row ${rowIdx > 0 ? "prog-file-row-sub" : ""}`}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setHistCtxMenu(null);
+                    setBatchMenu(null);
+                    setLiveClipCtxMenu(null);
+                    setQueueCtxMenu(null);
+                    setProgCtxMenu({
+                      x: Math.max(8, Math.min(e.clientX, window.innerWidth - 186)),
+                      y: Math.max(8, Math.min(e.clientY, window.innerHeight - 220)),
+                      transferId: prog.transfer_id,
+                    });
+                  }}
+                >
+                  <div className="prog-info">
+                    <span className="prog-filename">
+                      {prog.direction === "outgoing"
+                        ? t.sync.sendingProg
+                        : t.sync.receivingProg}
+                      : <strong>{prog.file_name}</strong>
+                      {prog.direction === "outgoing" &&
+                        (prog.batch_id &&
+                        batchTargetNameMapRef.current.get(prog.batch_id) ? (
+                          <span className="prog-target-tag">
+                            → {batchTargetNameMapRef.current.get(prog.batch_id)}
+                          </span>
+                        ) : activeOutgoingTarget ? (
+                          <span className="prog-target-tag">
+                            → {activeOutgoingTarget}
+                          </span>
+                        ) : null)}
+                      {prog.channel_label && (
+                        <span
+                          className={`prog-channel-pill ${
+                            prog.channel_label.includes("局域网")
+                              ? "ch-lan"
+                              : prog.channel_label.includes("UDP")
+                              ? "ch-udp"
+                              : prog.channel_label.includes("应急")
+                              ? "ch-emergency"
+                              : "ch-relay"
+                          }`}
+                        >
+                          {prog.channel_label}
+                        </span>
+                      )}
+                      {isOutgoing &&
+                        multiDeviceBatch &&
+                        (prog.batch_total ?? 1) > 1 && (
+                          <span className="prog-row-subcount">
+                            ({Math.min((prog.batch_index ?? 0) + 1, prog.batch_total ?? 1)}/
+                            {prog.batch_total})
+                          </span>
+                        )}
+                      {rowIdx === 0 &&
+                        isOutgoing &&
+                        transferQueue.length > 0 && (
+                          <span className="queue-inline-badge">
+                            <Clock size={11} />{" "}
+                            {lang === "zh"
+                              ? `后续 ${transferQueue.length} 个任务排队中`
+                              : `${transferQueue.length} queued`}
+                          </span>
+                        )}
+                      {prog.status === "paused" && (
+                        <span className="status-pill wait" style={{ marginLeft: 8 }}>
+                          {t.sync.paused}
+                        </span>
+                      )}
+                      {prog.status === "stalled" && (
+                        <span className="status-pill warn" style={{ marginLeft: 8 }}>
+                          {t.sync.stalled}
+                        </span>
+                      )}
+                    </span>
+                    <div className="prog-metrics">
+                      {formatSpeed(prog.speed_bps) && (
+                        <span className="speed-pill">
+                          {formatSpeed(prog.speed_bps)}
+                        </span>
+                      )}
+                      {(() => {
+                        if (
+                          prog.status !== "transferring" ||
+                          prog.total_bytes <= 0 ||
+                          prog.transferred_bytes <= 0 ||
+                          prog.percent >= 99.5
+                        ) {
+                          return null;
+                        }
+                        const track = etaTrackerRef.current.get(prog.transfer_id);
+                        const elapsedSec = track
+                          ? Math.max(0.5, (Date.now() - track.startedAt) / 1000)
+                          : 0;
+                        const avgBps =
+                          elapsedSec >= 1 && prog.transferred_bytes > 0
+                            ? prog.transferred_bytes / elapsedSec
+                            : 0;
+                        const effBps =
+                          track && track.ewmaBps > 0
+                            ? track.ewmaBps
+                            : prog.speed_bps > 0
+                            ? prog.speed_bps
+                            : avgBps;
+                        if (effBps <= 0) return null;
+                        const remBytes = Math.max(
+                          0,
+                          prog.total_bytes - prog.transferred_bytes
+                        );
+                        const etaSec = remBytes / effBps;
+                        const isLarge = prog.total_bytes >= 5 * 1024 * 1024;
+                        if (etaSec < (isLarge ? 2 : 3)) return null;
+                        const etaText = formatEta(etaSec, lang);
+                        if (!etaText) return null;
+                        return (
+                          <span className="eta-pill">
+                            <Clock size={11} /> {etaText}
+                          </span>
+                        );
+                      })()}
+                      <span>
+                        {formatBytes(prog.transferred_bytes)} /{" "}
+                        {formatBytes(prog.total_bytes)} ({prog.percent.toFixed(1)}%)
+                      </span>
+                    </div>
+                  </div>
+
+                  {uiMode === "standard" && prog.status_detail && (
+                    <div className="prog-detail-line">{prog.status_detail}</div>
+                  )}
+
+                  <div className="prog-track">
+                    <div
+                      className="prog-fill prog-fill-flowing"
+                      style={{ width: `${Math.min(100, prog.percent)}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {overallBar && (
+              <div className="prog-batch-block prog-batch-unified">
                 <div className="prog-batch-info">
                   <span>
-                    {lang === "zh" ? "总进度" : "Overall"}:{" "}
-                    <strong>
-                      {Math.min(effBatchIndex + 1, effBatchTotal)} /{" "}
-                      {effBatchTotal}
-                    </strong>
+                    {overallBar.label}: <strong>{overallBar.countText}</strong>
                   </span>
-                  <span>{overallPct.toFixed(1)}%</span>
+                  <span>{overallBar.pct.toFixed(1)}%</span>
                 </div>
                 <div className="prog-track prog-track-batch">
                   <div
                     className="prog-fill prog-fill-batch prog-fill-flowing"
-                    style={{ width: `${overallPct}%` }}
+                    style={{ width: `${overallBar.pct}%` }}
                   />
                 </div>
               </div>
-            );
-          })()}
-
-          {/* v0.43.0 Item #5: Unified capsule-pill neutral outline buttons below progress bar (no red/grey special backgrounds) */}
-          <div className="prog-controls-centered">
-            {prog.status === "paused" ? (
-              <button
-                className="btn btn-sm btn-outline btn-pill"
-                onClick={() => handleResumeTransfer(prog.transfer_id)}
-              >
-                <Play size={12} /> {t.sync.resumeBtn}
-              </button>
-            ) : (
-              <button
-                className="btn btn-sm btn-outline btn-pill"
-                onClick={() => handlePauseTransfer(prog.transfer_id)}
-              >
-                <Pause size={12} /> {t.sync.pauseBtn}
-              </button>
             )}
-            {prog.direction === "outgoing" ? (
-              lastFileBatch && (
+
+            {/* Unified capsule-pill neutral outline buttons at the bottom of the single transfer card */}
+            <div className="prog-controls-centered">
+              {allPaused ? (
                 <button
                   className="btn btn-sm btn-outline btn-pill"
-                  onClick={() => handleRetryStalledTransfer(prog.transfer_id)}
+                  onClick={() => handleResumeTransferGroup(group.items)}
                 >
-                  <RotateCcw size={12} /> {t.sync.retryBtn}
+                  <Play size={12} /> {t.sync.resumeBtn}
                 </button>
-              )
-            ) : (
+              ) : (
+                <button
+                  className="btn btn-sm btn-outline btn-pill"
+                  onClick={() => handlePauseTransferGroup(group.items)}
+                >
+                  <Pause size={12} /> {t.sync.pauseBtn}
+                </button>
+              )}
+              {isOutgoing ? (
+                lastFileBatch && (
+                  <button
+                    className="btn btn-sm btn-outline btn-pill"
+                    onClick={() => handleRetryTransferGroup(group.items)}
+                  >
+                    <RotateCcw size={12} /> {t.sync.retryBtn}
+                  </button>
+                )
+              ) : (
+                <button
+                  className="btn btn-sm btn-outline btn-pill"
+                  onClick={async () => {
+                    await refreshStatus();
+                    onToast(
+                      lang === "zh"
+                        ? "已刷新连接通道，等待断点续传"
+                        : "Link refreshed for resumable receive",
+                      "info"
+                    );
+                  }}
+                >
+                  <RotateCcw size={12} />{" "}
+                  {lang === "zh" ? "刷新重连" : "Reconnect"}
+                </button>
+              )}
               <button
                 className="btn btn-sm btn-outline btn-pill"
-                onClick={async () => {
-                  await refreshStatus();
-                  onToast(
-                    lang === "zh"
-                      ? "已刷新连接通道，等待断点续传"
-                      : "Link refreshed for resumable receive",
-                    "info"
-                  );
-                }}
+                onClick={() => handleStopTransferGroup(group.items)}
               >
-                <RotateCcw size={12} />{" "}
-                {lang === "zh" ? "刷新重连" : "Reconnect"}
+                <Square size={12} /> {t.sync.stopBtn}
               </button>
-            )}
-            <button
-              className="btn btn-sm btn-outline btn-pill"
-              onClick={() => handleStopTransfer(prog.transfer_id)}
-            >
-              <Square size={12} /> {t.sync.stopBtn}
-            </button>
+            </div>
           </div>
-        </div>
         );
       })}
-
-      {/* v0.42.0 Item #9: Shared Bottom Overall Progress Bar for simultaneous Multi-Device Transfers */}
-      {multiDeviceBatch &&
-        (() => {
-          const devList = Object.values(multiDeviceBatch.devices);
-          if (devList.length < 2) return null;
-          const totalSlots = devList.length * multiDeviceBatch.totalFilesPerDevice;
-          const doneDevices = devList.filter((d) => d.completed).length;
-          let sumFrac = 0;
-          for (const d of devList) {
-            if (d.completed) {
-              sumFrac += multiDeviceBatch.totalFilesPerDevice;
-            } else {
-              sumFrac +=
-                d.currentIndex + Math.min(99.5, Math.max(0, d.filePct)) / 100;
-            }
-          }
-          const allDone = doneDevices === devList.length;
-          const overallPct = allDone
-            ? 100
-            : Math.min(99.9, (sumFrac / Math.max(1, totalSlots)) * 100);
-          return (
-            <div className="glass-card multi-device-overall-banner">
-              <div className="prog-batch-info">
-                <span>
-                  <strong>
-                    {lang === "zh" ? "多设备总进度" : "Multi-Device Overall"}
-                  </strong>
-                  :{" "}
-                  {lang === "zh"
-                    ? `${doneDevices} / ${devList.length} 台设备已完成`
-                    : `${doneDevices} / ${devList.length} devices done`}
-                </span>
-                <strong>{overallPct.toFixed(1)}%</strong>
-              </div>
-              <div className="prog-track prog-track-batch">
-                <div
-                  className="prog-fill prog-fill-batch prog-fill-flowing"
-                  style={{ width: `${overallPct}%` }}
-                />
-              </div>
-            </div>
-          );
-        })()}
 
       {/* Queued File Transfer Tasks Stack (v0.32.0 Item #4: Drag-to-Reorder, Drag-to-Top Preemption & Context Menu) */}
       {transferQueue.length > 0 && (
@@ -4176,9 +4558,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     <div className="queue-offline-keepopen-hint">
                       {lang === "zh"
                         ? hasCustomRelayRef.current
-                          ? "提示：离线排队由本机托管触发，请保持 CineeCatch 妙捕运行（关闭程序将取消此排队任务；暂不支持关机后微信式离线托管）"
-                          : "提示：离线排队需保持本机 CineeCatch 妙捕运行，待对方上线即自动开始发送；关闭程序后此排队任务将自动消失"
-                        : "Note: Keep CineeCatch open while waiting — closing the app discards this local wait queue."}
+                          ? `提示：离线排队由本机托管触发，请保持 ${appBrandZh} 运行（关闭程序将取消此排队任务；暂不支持关机后微信式离线托管）`
+                          : `提示：离线排队需保持本机 ${appBrandZh} 运行，待对方上线即自动开始发送；关闭程序后此排队任务将自动消失`
+                        : `Note: Keep ${appBrandEn} open while waiting — closing the app discards this local wait queue.`}
                     </div>
                   )}
                   <div className="prog-track prog-track-queued">
@@ -4614,15 +4996,28 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               preserveAspectRatio="none"
             >
               <defs>
-                <linearGradient id="ccDashGrad" x1="-100%" y1="0%" x2="100%" y2="0%">
-                  <stop offset="0%" stopColor="#38bdf8" />
-                  <stop offset="25%" stopColor="#6366f1" />
-                  <stop offset="50%" stopColor="#a855f7" />
-                  <stop offset="75%" stopColor="#6366f1" />
-                  <stop offset="100%" stopColor="#38bdf8" />
-                  <animate attributeName="x1" values="-100%;0%;-100%" dur="4s" repeatCount="indefinite" />
-                  <animate attributeName="x2" values="100%;200%;100%" dur="4s" repeatCount="indefinite" />
-                </linearGradient>
+                {IS_CINEEDROP ? (
+                  <linearGradient id="ccDashGrad" x1="-100%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stopColor="#1ed8c8" />
+                    <stop offset="25%" stopColor="#0fa5e9" />
+                    <stop offset="50%" stopColor="#2568eb" />
+                    <stop offset="68%" stopColor="#1d4ed8" />
+                    <stop offset="84%" stopColor="#0fa5e9" />
+                    <stop offset="100%" stopColor="#1ed8c8" />
+                    <animate attributeName="x1" values="-100%;0%;-100%" dur="4s" repeatCount="indefinite" />
+                    <animate attributeName="x2" values="100%;200%;100%" dur="4s" repeatCount="indefinite" />
+                  </linearGradient>
+                ) : (
+                  <linearGradient id="ccDashGrad" x1="-100%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stopColor="#38bdf8" />
+                    <stop offset="25%" stopColor="#6366f1" />
+                    <stop offset="50%" stopColor="#a855f7" />
+                    <stop offset="75%" stopColor="#6366f1" />
+                    <stop offset="100%" stopColor="#38bdf8" />
+                    <animate attributeName="x1" values="-100%;0%;-100%" dur="4s" repeatCount="indefinite" />
+                    <animate attributeName="x2" values="100%;200%;100%" dur="4s" repeatCount="indefinite" />
+                  </linearGradient>
+                )}
               </defs>
               <rect
                 x="0.5"
@@ -5340,7 +5735,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   }}
                 >
                   <FolderPlus size={14} />{" "}
-                  {lang === "zh" ? "保存到指定位置..." : "Save To Folder..."}
+                  {lang === "zh" ? "保存到指定位置" : "Save to Folder"}
                 </button>
               )}
               <button
@@ -5543,7 +5938,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                         }}
                       >
                         <FolderPlus size={14} />{" "}
-                        {lang === "zh" ? "保存到指定位置..." : "Save To Folder..."}
+                        {lang === "zh" ? "保存到指定位置" : "Save to Folder"}
                       </button>
                     )}
                     <button
