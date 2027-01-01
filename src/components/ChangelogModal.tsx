@@ -49,7 +49,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.47.0（当前版本 · 2027-01）</h4>
+                <h4>🚀 v0.48.0（当前版本 · 2027-01）</h4>
+                <ul>
+                  <li>
+                    <strong>新增桌面端「文件选择浏览器」切换选项（内置统一浏览器 / 系统原生浏览器 · 方案 B）</strong>：在「软件设置」中新增可切换参数并附详细悬停说明及使用文档——选择「内置统一浏览器」（Win/Linux 默认）可同窗混选文件与文件夹；选择「系统原生浏览器」（macOS 默认）时，macOS 直接呼出原生 Finder 混选窗，Windows / Linux 因系统弹窗限制点击按钮将弹出「选择文件 / 选择文件夹」两项快捷菜单分别直达系统原生浏览器。
+                  </li>
+                  <li>
+                    <strong>彻底修复激活设备框彩色边框停止流动的 CSS 级联根因</strong>：定位并移除旧样式中 <code>.peer-item.mutual-flowing</code> 残留的 <code>background: rgba(...) !important</code> 简写声明（该声明隐式展开为 <code>background-position: 0% 0% !important</code> 并在 CSS 级联优先级上冻结了 <code>@keyframes</code> 动画），激活设备框重新恢复四边均匀、平滑连续的流动渐变效果。
+                  </li>
+                  <li>
+                    <strong>扩展 CineeDrop 妙传渐变色域</strong>：在原青绿—青蓝—蓝—深蓝配色两端各延伸一组渐变——青绿端增加清新翠绿与黄绿（<code>#65e27a → #22d39b</code>），深蓝端增加稳重深邃的偏蓝紫色（<code>#4353e8</code>，保持清新克制不泛粉紫），同步覆盖主按钮、彩色流动边框、进度条与待推送虚线框。
+                  </li>
+                  <li>
+                    <strong>精修顶部「本机信息区」细节与隐私保护</strong>：标准模式口令芯片新增小眼睛图标且默认隐藏显示；「本机：」字样、设备名与系统胶囊（如 <code>Windows 11</code>）的字体、字号和颜色与「已连接目标设备」标题完全统一；简洁模式在设备名后追加系统名（如 <code>CineeLaptopDrop - Windows 11</code>）与对方设备一致；悬停气球提示中不再暴露口令。
+                  </li>
+                  <li>
+                    <strong>全面修复浅色模式下弹窗与设置文字过浅看不清问题</strong>：查明并移除 <code>index.html</code> 中 <code>&lt;body&gt;</code> 行内样式 <code>color:#e2e8f0</code>（此前导致所有 Portal 弹窗内未显式指定颜色的标题与标签在浅色模式下呈现接近白色的浅灰），同时补全浅色模式 <code>--text-muted</code> 并加深辅助文字对比度，设置窗、使用说明、更新日志与历史记录在浅色模式下均清晰锐利。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.47.0</h4>
                 <ul>
                   <li>
                     <strong>主界面顶部新增「本机信息区」（标准 / 简洁双模式自适应）</strong>：在「已连接目标设备」卡片上方新增独立本机信息栏——标准模式下清晰展示本机设备名、操作系统、局域网 IP 与端口（点击一键复制 <code>IP:端口</code>）、跨网加密连接状态、口令通道、PIN 保护与默认接收目录；简洁模式下精简为只展示本机名称（悬停查看完整详情），CineeCatch 妙捕与 CineeDrop 妙传全端同步生效。
@@ -913,7 +934,28 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.47.0 (Latest · Jan 2027)</h4>
+                <h4>🚀 v0.48.0 (Latest · Jan 2027)</h4>
+                <ul>
+                  <li>
+                    <strong>Configurable Desktop File Picker Browser Mode (Built-in Unified vs. System Native Option B)</strong>: Added a File Picker Browser setting (with detailed hover tooltip and User Guide notes) letting desktop users choose between the Built-in Unified Browser (default on Windows/Linux, mixing files &amp; folders in one window) and the System Native Browser (default on macOS; pops a clean 2-item &quot;Select Files / Select Folders&quot; quick menu on Windows &amp; Linux due to OS dialog limitations).
+                  </li>
+                  <li>
+                    <strong>Restored Smooth Flowing Border Animation on Active Peer Cards</strong>: Fixed a CSS cascade root cause where a legacy <code>background: rgba(...) !important</code> shorthand on <code>.peer-item.mutual-flowing</code> implicitly expanded to <code>background-position: 0% 0% !important</code> and froze <code>@keyframes ccNativeBorderFlow</code>. Active peer borders now flow smoothly and uniformly on all 4 sides.
+                  </li>
+                  <li>
+                    <strong>Expanded CineeDrop Wide-Spectrum Ocean-Aurora Gradient</strong>: Extended both ends of the CineeDrop gradient palette—adding luminous yellow-green / emerald (<code>#65e27a → #22d39b</code>) on the teal end and refined deep blue-indigo (<code>#4353e8</code>) on the deep-blue end across buttons, flowing borders, progress bars, and staged dashed borders.
+                  </li>
+                  <li>
+                    <strong>Refined Top Local Device Info Bar</strong>: Added an eye icon toggle to the Standard Mode passphrase chip (hidden by default), unified typography/size/color of the local label and OS badge to match Connected Devices, formatted Compact Mode as <code>DeviceName - OS</code> matching remote peer cards, and removed passphrase info from hover tooltips.
+                  </li>
+                  <li>
+                    <strong>Fixed Pale / Unreadable Light Mode Text Across Settings &amp; Modals</strong>: Removed the inline <code>color:#e2e8f0</code> attribute on <code>&lt;body&gt;</code> in <code>index.html</code> that leaked into Portaled modals in Light Mode, defined Light Mode <code>--text-muted</code>, and deepened secondary text contrast across Settings, User Guide, Changelog, Logs, and History modals.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.47.0</h4>
                 <ul>
                   <li>
                     <strong>New Top Local Device Info Card (Standard &amp; Compact Modes)</strong>: Added a dedicated Local Device Info section directly above Connected Devices in both CineeCatch and CineeDrop. Standard mode displays device name, OS, click-to-copy LAN IP &amp; port, encrypted room status, PIN status, and default save directory; Compact mode displays only the local device name with full details in the hover tooltip.

@@ -85,6 +85,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   hide_offline_peers: true,
   quick_ocr_popup: true,
   capture_monitor_id: null,
+  file_picker_mode: "builtin",
 };
 
 export async function getPlatformInfo(): Promise<PlatformInfo> {

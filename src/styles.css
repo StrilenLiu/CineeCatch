@@ -12,6 +12,7 @@
   --border-strong: rgba(99, 132, 255, 0.38);
   --text-primary: #f1f5f9;
   --text-secondary: #94a3b8;
+  --text-muted: #94a3b8;
   --code-bg: rgba(255, 255, 255, 0.08);
   --code-fg: #93c5fd;
   --accent: #4f8cff;
@@ -38,7 +39,8 @@
   --border-input: rgba(15, 23, 42, 0.16);
   --border-strong: rgba(79, 140, 255, 0.45);
   --text-primary: #0f172a;
-  --text-secondary: #52637a;
+  --text-secondary: #334155;
+  --text-muted: #475569;
   --code-bg: rgba(79, 140, 255, 0.1);
   --code-fg: #2563eb;
   --accent: #3b76eb;
@@ -230,6 +232,7 @@ body,
 /* Common Cards & Buttons */
 .glass-card {
   background: var(--bg-surface);
+  color: var(--text-primary);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
   padding: 12px 14px;
@@ -1908,6 +1911,7 @@ textarea:focus,
   z-index: 200;
   background: rgba(8, 12, 22, 0.66);
   backdrop-filter: blur(6px);
+  color: var(--text-primary);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1923,6 +1927,7 @@ textarea:focus,
   display: flex;
   flex-direction: column;
   background: var(--bg-surface-solid);
+  color: var(--text-primary);
   border: 1px solid var(--border-strong);
   box-shadow: 0 22px 54px rgba(0, 0, 0, 0.45);
 }
@@ -3487,41 +3492,9 @@ textarea:focus,
   }
 }
 
-/* Items #3 & #17: Ultra-crisp 1.25px BRIGHT blue-purple-cyan flowing thin border (works on iOS Safari, macOS WKWebView & Windows WebView2!) */
-.peer-item.mutual-flowing {
-  position: relative;
-  border: 1.25px solid transparent !important;
-  background: rgba(79, 140, 255, 0.08) !important;
-  box-shadow: 0 0 10px rgba(96, 165, 250, 0.18);
-  isolation: isolate;
-}
-
-.peer-item.mutual-flowing::before {
-  content: "";
-  position: absolute;
-  top: -1.25px;
-  right: -1.25px;
-  bottom: -1.25px;
-  left: -1.25px;
-  border-radius: inherit;
-  padding: 1.25px;
-  background: linear-gradient(
-    90deg,
-    #38bdf8 0%,
-    #60a5fa 20%,
-    #818cf8 40%,
-    #c084fc 60%,
-    #f0abfc 78%,
-    #38bdf8 100%
-  );
-  background-size: 300% 100%;
-  animation: peerThinLineFlow 4.2s linear infinite;
-  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
-  pointer-events: none;
-  z-index: 1;
-}
+/* v0.48.0 Item #2: Removed stale legacy `background: rgba(...) !important;` shorthand on .peer-item.mutual-flowing
+   because the CSS `background` shorthand implicitly expanded to `background-position: 0% 0% !important`,
+   which overrode & froze `@keyframes ccNativeBorderFlow` in the CSS Cascade! Native flowing border lives cleanly at line ~6070. */
 
 /* Items #10, #11, #12, #13: Unified 34px Standard Button Height across Capture, Whiteboard, OCR & AirSync */
 .hero-actions-grid.cols-4 .btn,
@@ -6100,7 +6073,7 @@ button[data-drop-zone="send-files"].drop-active {
   background-origin: border-box !important;
   background-clip: padding-box, border-box !important;
   background-size: 100% 100%, 200% 100% !important;
-  animation: ccNativeBorderFlow 8.5s linear infinite !important;
+  animation: ccNativeBorderFlow 6.8s linear infinite !important;
   box-shadow: none !important;
 }
 
@@ -6706,7 +6679,9 @@ body.app-hidden .overlay-toolbar-flowing {
   align-items: center;
   gap: 7px;
   min-width: 0;
-  font-size: 13px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .local-device-head {
@@ -6723,19 +6698,23 @@ body.app-hidden .overlay-toolbar-flowing {
   gap: 7px;
   min-width: 0;
   flex-wrap: wrap;
-  font-size: 13.5px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .local-device-k {
-  font-size: 12px;
-  color: var(--text-secondary);
-  font-weight: 500;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
   flex-shrink: 0;
 }
 
 .local-device-name {
-  font-size: 13.5px;
-  font-weight: 700;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -6743,14 +6722,42 @@ body.app-hidden .overlay-toolbar-flowing {
 }
 
 .local-device-os-pill {
-  font-size: 11px;
-  font-weight: 500;
-  padding: 1px 8px;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  padding: 1px 9px;
   border-radius: 999px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
+  color: var(--text-primary);
   white-space: nowrap;
+  line-height: 1.3;
+}
+
+.local-meta-pass-chip {
+  padding-right: 5px;
+}
+
+.local-pass-eye-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-left: 2px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+
+.local-pass-eye-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-elevated);
 }
 
 .local-device-status-pill {
@@ -6922,19 +6929,72 @@ body.app-hidden .overlay-toolbar-flowing {
   --accent-glow: rgba(2, 132, 199, 0.22);
 }
 
+/* v0.48.0 Item #5: High-contrast Light Mode readability across ALL Settings & Portal Modals */
+[data-theme="light"] .settings-modal-card,
+[data-theme="light"] .doc-modal-card,
+[data-theme="light"] .full-history-modal-card,
+[data-theme="light"] .logs-modal-card,
+[data-theme="light"] .unified-browser-modal,
+[data-theme="light"] .settings-modal-header h3,
+[data-theme="light"] .cloud-title-row,
+[data-theme="light"] .cloud-title-row strong,
+[data-theme="light"] .relay-privacy-toggle-row,
+[data-theme="light"] .relay-privacy-toggle-row span,
+[data-theme="light"] .byo-relay-card,
+[data-theme="light"] .settings-connect-card {
+  color: var(--text-primary);
+}
+
+[data-theme="light"] .field-hint-mini,
+[data-theme="light"] .relay-privacy-notes,
+[data-theme="light"] .muted-text,
+[data-theme="light"] .full-history-path-bar,
+[data-theme="light"] .queue-offline-keepopen-hint,
+[data-theme="light"] .transfer-queue-hint {
+  color: #334155;
+}
+
+[data-theme="light"] .status-pill.online {
+  color: #15803d;
+  background: rgba(34, 197, 94, 0.14);
+}
+
+[data-theme="light"] .status-pill.wait {
+  color: #a16207;
+  background: rgba(234, 179, 8, 0.18);
+}
+
+[data-theme="light"] .local-device-status-pill.online {
+  color: #15803d;
+  background: rgba(34, 197, 94, 0.14);
+}
+
 [data-flavor="cineedrop"] .btn-primary {
-  background: linear-gradient(135deg, #16c7cf 0%, #0fa5e9 48%, #2568eb 100%) !important;
+  background: linear-gradient(
+    135deg,
+    #22d39b 0%,
+    #16c7cf 26%,
+    #0fa5e9 56%,
+    #2568eb 84%,
+    #3d52e6 100%
+  ) !important;
   box-shadow: 0 3px 10px var(--accent-glow);
 }
 
 [data-flavor="cineedrop"] .ios-toggle.on {
-  background: linear-gradient(135deg, #1ed8c8 0%, #0fa5e9 52%, #2568eb 100%) !important;
+  background: linear-gradient(
+    135deg,
+    #22d39b 0%,
+    #1ed8c8 30%,
+    #0fa5e9 65%,
+    #2568eb 100%
+  ) !important;
 }
 
 [data-flavor="cineedrop"] .live-clipboard-zone {
   background: linear-gradient(
     135deg,
-    rgba(30, 216, 200, 0.08),
+    rgba(34, 211, 155, 0.08),
     rgba(37, 104, 235, 0.07)
   );
 }
@@ -6957,11 +7017,11 @@ body.app-hidden .overlay-toolbar-flowing {
 }
 
 [data-flavor="cineedrop"] .custom-stroke-fill {
-  background: linear-gradient(90deg, #1ed8c8, #0fa5e9, #2568eb);
+  background: linear-gradient(90deg, #65e27a, #22d39b, #0fa5e9, #2568eb, #4353e8);
 }
 
 [data-flavor="cineedrop"] .queue-preempt-ribbon {
-  background: linear-gradient(135deg, #16c7cf 0%, #0fa5e9 50%, #2568eb 100%);
+  background: linear-gradient(135deg, #22d39b 0%, #0fa5e9 52%, #3d52e6 100%);
 }
 
 [data-flavor="cineedrop"] .speed-pill,
@@ -6978,24 +7038,37 @@ body.app-hidden .overlay-toolbar-flowing {
   background: rgba(15, 165, 233, 0.1);
 }
 
-/* Flowing borders in CineeDrop: seamless palindrome 青绿 -> 青蓝 -> 蓝 -> 深蓝 */
+/* Flowing borders in CineeDrop (v0.48.0 Item #3):
+   Expanded wide-spectrum seamless palindrome: 黄绿/翠绿 (#65e27a -> #22d39b) -> 青绿 (#1ed8c8) -> 青蓝 (#0fa5e9) -> 蓝 (#2568eb) -> 深蓝 (#1d4ed8) -> 偏蓝紫 (#4353e8) */
 [data-flavor="cineedrop"] .flowing-active-border {
   background-image: linear-gradient(var(--bg-surface-solid), var(--bg-surface-solid)),
     linear-gradient(
       90deg,
-      #1ed8c8 0%,
-      #0fa5e9 8.333%,
+      #65e27a 0%,
+      #22d39b 4.167%,
+      #1ed8c8 8.333%,
+      #0fa5e9 12.5%,
       #2568eb 16.667%,
-      #1d4ed8 25%,
+      #1d4ed8 20.833%,
+      #4353e8 25%,
+      #1d4ed8 29.167%,
       #2568eb 33.333%,
-      #0fa5e9 41.667%,
-      #1ed8c8 50%,
-      #0fa5e9 58.333%,
+      #0fa5e9 37.5%,
+      #1ed8c8 41.667%,
+      #22d39b 45.833%,
+      #65e27a 50%,
+      #22d39b 54.167%,
+      #1ed8c8 58.333%,
+      #0fa5e9 62.5%,
       #2568eb 66.667%,
-      #1d4ed8 75%,
+      #1d4ed8 70.833%,
+      #4353e8 75%,
+      #1d4ed8 79.167%,
       #2568eb 83.333%,
-      #0fa5e9 91.667%,
-      #1ed8c8 100%
+      #0fa5e9 87.5%,
+      #1ed8c8 91.667%,
+      #22d39b 95.833%,
+      #65e27a 100%
     ) !important;
 }
 
@@ -7003,19 +7076,31 @@ body.app-hidden .overlay-toolbar-flowing {
   background-image: linear-gradient(var(--bg-elevated), var(--bg-elevated)),
     linear-gradient(
       90deg,
-      #1ed8c8 0%,
-      #0fa5e9 8.333%,
+      #65e27a 0%,
+      #22d39b 4.167%,
+      #1ed8c8 8.333%,
+      #0fa5e9 12.5%,
       #2568eb 16.667%,
-      #1d4ed8 25%,
+      #1d4ed8 20.833%,
+      #4353e8 25%,
+      #1d4ed8 29.167%,
       #2568eb 33.333%,
-      #0fa5e9 41.667%,
-      #1ed8c8 50%,
-      #0fa5e9 58.333%,
+      #0fa5e9 37.5%,
+      #1ed8c8 41.667%,
+      #22d39b 45.833%,
+      #65e27a 50%,
+      #22d39b 54.167%,
+      #1ed8c8 58.333%,
+      #0fa5e9 62.5%,
       #2568eb 66.667%,
-      #1d4ed8 75%,
+      #1d4ed8 70.833%,
+      #4353e8 75%,
+      #1d4ed8 79.167%,
       #2568eb 83.333%,
-      #0fa5e9 91.667%,
-      #1ed8c8 100%
+      #0fa5e9 87.5%,
+      #1ed8c8 91.667%,
+      #22d39b 95.833%,
+      #65e27a 100%
     ) !important;
 }
 
@@ -7023,19 +7108,31 @@ body.app-hidden .overlay-toolbar-flowing {
   background-image: linear-gradient(var(--bg-elevated), var(--bg-elevated)),
     linear-gradient(
       90deg,
-      #1ed8c8 0%,
-      #0fa5e9 8.333%,
+      #65e27a 0%,
+      #22d39b 4.167%,
+      #1ed8c8 8.333%,
+      #0fa5e9 12.5%,
       #2568eb 16.667%,
-      #1d4ed8 25%,
+      #1d4ed8 20.833%,
+      #4353e8 25%,
+      #1d4ed8 29.167%,
       #2568eb 33.333%,
-      #0fa5e9 41.667%,
-      #1ed8c8 50%,
-      #0fa5e9 58.333%,
+      #0fa5e9 37.5%,
+      #1ed8c8 41.667%,
+      #22d39b 45.833%,
+      #65e27a 50%,
+      #22d39b 54.167%,
+      #1ed8c8 58.333%,
+      #0fa5e9 62.5%,
       #2568eb 66.667%,
-      #1d4ed8 75%,
+      #1d4ed8 70.833%,
+      #4353e8 75%,
+      #1d4ed8 79.167%,
       #2568eb 83.333%,
-      #0fa5e9 91.667%,
-      #1ed8c8 100%
+      #0fa5e9 87.5%,
+      #1ed8c8 91.667%,
+      #22d39b 95.833%,
+      #65e27a 100%
     ) !important;
 }
 
@@ -7048,25 +7145,37 @@ body.app-hidden .overlay-toolbar-flowing {
     linear-gradient(90deg, #f59e0b 0%, #fbbf24 50%, #f59e0b 100%) !important;
 }
 
-/* Flowing progress bar fill in CineeDrop: matching seamless 青绿 -> 青蓝 -> 蓝 -> 深蓝 */
+/* Flowing progress bar fill in CineeDrop: matching wide seamless 黄绿/翠绿 -> 青绿 -> 青蓝 -> 蓝 -> 深蓝 -> 偏蓝紫 */
 [data-flavor="cineedrop"] .prog-fill::after,
 [data-flavor="cineedrop"] .prog-fill-flowing::after,
 [data-flavor="cineedrop"] .prog-fill-batch::after {
   background: linear-gradient(
     90deg,
-    #1ed8c8 0%,
-    #0fa5e9 8.33%,
-    #2568eb 16.66%,
-    #1d4ed8 25%,
-    #2568eb 33.33%,
-    #0fa5e9 41.66%,
-    #1ed8c8 50%,
-    #0fa5e9 58.33%,
-    #2568eb 66.66%,
-    #1d4ed8 75%,
-    #2568eb 83.33%,
-    #0fa5e9 91.66%,
-    #1ed8c8 100%
+    #65e27a 0%,
+    #22d39b 4.167%,
+    #1ed8c8 8.333%,
+    #0fa5e9 12.5%,
+    #2568eb 16.667%,
+    #1d4ed8 20.833%,
+    #4353e8 25%,
+    #1d4ed8 29.167%,
+    #2568eb 33.333%,
+    #0fa5e9 37.5%,
+    #1ed8c8 41.667%,
+    #22d39b 45.833%,
+    #65e27a 50%,
+    #22d39b 54.167%,
+    #1ed8c8 58.333%,
+    #0fa5e9 62.5%,
+    #2568eb 66.667%,
+    #1d4ed8 70.833%,
+    #4353e8 75%,
+    #1d4ed8 79.167%,
+    #2568eb 83.333%,
+    #0fa5e9 87.5%,
+    #1ed8c8 91.667%,
+    #22d39b 95.833%,
+    #65e27a 100%
   );
 }
 

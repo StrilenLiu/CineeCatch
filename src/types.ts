@@ -48,6 +48,7 @@ export interface AppSettings {
   hide_offline_peers?: boolean;
   quick_ocr_popup?: boolean;
   capture_monitor_id?: number | null;
+  file_picker_mode?: "builtin" | "system";
 }
 
 export interface BatchVerifyResult {

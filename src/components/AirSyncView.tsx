@@ -17,6 +17,8 @@ import {
   Download,
   Eraser,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
   FileUp,
   Folder,
@@ -94,6 +96,7 @@ import {
   pickDirectoryDialog,
   pickFilesAndFoldersNative,
   pickFilesForTransfer,
+  pickFoldersForTransfer,
   pickPhotosNative,
   pushCurrentClipboardAll,
   resumeActiveTransfer,
@@ -114,6 +117,8 @@ interface AirSyncViewProps {
   isVisible?: boolean;
   hideOfflinePeers?: boolean;
   lanOnlyMode?: boolean;
+  roomPassphrase?: string;
+  filePickerMode?: "builtin" | "system";
   localProfileSyncKey?: string;
   hasCustomRelay?: boolean;
   maxHistoryDisplay?: number;
@@ -433,6 +438,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   isVisible = true,
   hideOfflinePeers = true,
   lanOnlyMode = false,
+  roomPassphrase = "",
+  filePickerMode,
   localProfileSyncKey = "",
   hasCustomRelay = false,
   maxHistoryDisplay,
@@ -470,6 +477,11 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     deviceName: string;
   } | null>(null);
   const [showUnifiedBrowser, setShowUnifiedBrowser] = useState(false);
+  const [showLocalRoomPass, setShowLocalRoomPass] = useState(false);
+  const [filePickerMenu, setFilePickerMenu] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
   const relPathMapRef = useRef<Map<string, string>>(new Map());
   const peerGridRef = useRef<HTMLDivElement | null>(null);
   const [peerGridLayout, setPeerGridLayout] = useState<{
@@ -1547,7 +1559,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       !liveClipCtxMenu &&
       !progCtxMenu &&
       !peerCtxMenu &&
-      !queueCtxMenu
+      !queueCtxMenu &&
+      !filePickerMenu
     )
       return;
     const close = () => {
@@ -1557,6 +1570,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       setProgCtxMenu(null);
       setPeerCtxMenu(null);
       setQueueCtxMenu(null);
+      setFilePickerMenu(null);
+    };
+    const closeOnKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
     };
     // NEVER close floating menus when scrolling INSIDE the menu itself! (Item #4)
     const closeOnScroll = (e: Event) => {
@@ -1566,12 +1583,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       close();
     };
     window.addEventListener("click", close);
+    window.addEventListener("keydown", closeOnKey);
     window.addEventListener("scroll", closeOnScroll, true);
     return () => {
       window.removeEventListener("click", close);
+      window.removeEventListener("keydown", closeOnKey);
       window.removeEventListener("scroll", closeOnScroll, true);
     };
-  }, [histCtxMenu, batchMenu, liveClipCtxMenu, progCtxMenu, peerCtxMenu, queueCtxMenu]);
+  }, [histCtxMenu, batchMenu, liveClipCtxMenu, progCtxMenu, peerCtxMenu, queueCtxMenu, filePickerMenu]);
 
   const openHistMenuAt = (clientX: number, clientY: number, id: string) => {
     const x = Math.min(clientX, window.innerWidth - 176);
@@ -3111,19 +3130,70 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
     );
   };
 
-  const handleDirectPickFilesAndFolders = async () => {
-    try {
-      const nativePicked = await pickFilesAndFoldersNative();
-      if (nativePicked === null) {
-        // Windows / Linux: directly open unified built-in file & folder browser
-        setShowUnifiedBrowser(true);
-        return;
-      }
-      if (nativePicked.length > 0) {
-        await handleUnifiedSelectionConfirmed(nativePicked);
-      }
-    } catch {
+  const handleDirectPickFilesAndFolders = async (
+    e?: React.MouseEvent<HTMLButtonElement>
+  ) => {
+    const effMode: "builtin" | "system" =
+      filePickerMode === "system" || filePickerMode === "builtin"
+        ? filePickerMode
+        : platform.os === "macos"
+        ? "system"
+        : "builtin";
+
+    if (effMode === "builtin") {
+      setFilePickerMenu(null);
       setShowUnifiedBrowser(true);
+      return;
+    }
+
+    // System Native Browser mode:
+    // - macOS: NSOpenPanel natively supports simultaneous file + folder selection
+    // - Windows / Linux: Option B 2-item quick popup menu ("选择文件" / "选择文件夹")
+    if (platform.os === "macos") {
+      try {
+        const nativePicked = await pickFilesAndFoldersNative();
+        if (nativePicked === null) {
+          setShowUnifiedBrowser(true);
+          return;
+        }
+        if (nativePicked.length > 0) {
+          await handleUnifiedSelectionConfirmed(nativePicked);
+        }
+      } catch {
+        setShowUnifiedBrowser(true);
+      }
+      return;
+    }
+
+    if (e) {
+      e.stopPropagation();
+      const rect = e.currentTarget.getBoundingClientRect();
+      const menuW = 172;
+      const menuH = 92;
+      const x = Math.max(
+        8,
+        Math.min(
+          e.clientX > 0 ? e.clientX - menuW / 2 : rect.left + (rect.width - menuW) / 2,
+          window.innerWidth - menuW - 8
+        )
+      );
+      const y =
+        rect.bottom + menuH + 10 <= window.innerHeight
+          ? rect.bottom + 6
+          : Math.max(8, rect.top - menuH - 6);
+      setHistCtxMenu(null);
+      setBatchMenu(null);
+      setLiveClipCtxMenu(null);
+      setProgCtxMenu(null);
+      setPeerCtxMenu(null);
+      setQueueCtxMenu(null);
+      setFilePickerMenu((prev) => (prev ? null : { x, y }));
+      return;
+    }
+
+    const picked = await pickFilesForTransfer().catch(() => []);
+    if (picked.length > 0) {
+      await handleUnifiedSelectionConfirmed(picked);
     }
   };
 
@@ -3406,9 +3476,16 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         onChange={handleMobileFilesChosen}
       />
 
-      {/* TOP-MOST SECTION (v0.47.0 Item #2): Local Device Info Card (Standard = detailed; Compact = device name only!) */}
+      {/* TOP-MOST SECTION (v0.47.0 Item #2 / v0.48.0 Item #4): Local Device Info Card
+          - Standard Mode: device name & OS badge match Connected Devices typography; passphrase hidden by default w/ eye icon
+          - Compact Mode: shows "本机：Name - OS" matching peer card format
+          - Hover tooltip NEVER includes passphrase */}
       {localProfile && (() => {
         const prettyLocalOs = formatPrettyOsLabel(localProfile.os || platform.os);
+        const localDisplayWithOs = formatPeerDisplayName(
+          localProfile.device_name,
+          localProfile.os || platform.os
+        );
         const isLocalMobile =
           platform.is_mobile ||
           /ios|android/i.test(localProfile.os || platform.os || "");
@@ -3435,12 +3512,13 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           : cloudStatus.connecting
           ? "connecting"
           : "offline";
+        const hasRoomPass =
+          !lanOnlyMode && Boolean(roomPassphrase.trim() || cloudStatus.room_masked);
+        // Hover tooltip strictly excludes passphrase (v0.48.0 Item #4)
         const fullHoverTip = [
-          `${t.sync.localLabel}: ${localProfile.device_name}${prettyLocalOs ? ` (${prettyLocalOs})` : ""}`,
+          `${t.sync.localLabel}: ${localDisplayWithOs}`,
           `${t.sync.lanIpLabel}: ${lanAddr}`,
-          `${lang === "zh" ? "连接状态" : "Status"}: ${connLabel}${
-            !lanOnlyMode && cloudStatus.room_masked ? ` (${cloudStatus.room_masked})` : ""
-          }`,
+          `${lang === "zh" ? "连接状态" : "Status"}: ${connLabel}`,
           localProfile.save_dir
             ? `${lang === "zh" ? "默认接收目录" : "Save Folder"}: ${localProfile.save_dir}`
             : "",
@@ -3456,13 +3534,15 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             >
               <div className="local-device-compact-row">
                 {isLocalMobile ? (
-                  <Smartphone size={15} className="accent-icon" />
+                  <Smartphone size={16} className="accent-icon" />
                 ) : (
-                  <Laptop size={15} className="accent-icon" />
+                  <Laptop size={16} className="accent-icon" />
                 )}
-                <span className="local-device-k">{t.sync.localLabel}:</span>
+                <span className="local-device-k">
+                  {lang === "zh" ? `${t.sync.localLabel}：` : `${t.sync.localLabel}:`}
+                </span>
                 <strong className="local-device-name">
-                  {localProfile.device_name}
+                  {localDisplayWithOs}
                 </strong>
               </div>
             </section>
@@ -3477,11 +3557,13 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             <div className="local-device-head">
               <div className="local-device-identity">
                 {isLocalMobile ? (
-                  <Smartphone size={15} className="accent-icon" />
+                  <Smartphone size={16} className="accent-icon" />
                 ) : (
-                  <Laptop size={15} className="accent-icon" />
+                  <Laptop size={16} className="accent-icon" />
                 )}
-                <span className="local-device-k">{t.sync.localLabel}:</span>
+                <span className="local-device-k">
+                  {lang === "zh" ? `${t.sync.localLabel}：` : `${t.sync.localLabel}:`}
+                </span>
                 <strong className="local-device-name">
                   {localProfile.device_name}
                 </strong>
@@ -3527,13 +3609,36 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 <span className="local-meta-val">{localProfile.http_port}</span>
                 <Copy size={11} className="local-meta-copy-ico" />
               </button>
-              {!lanOnlyMode && cloudStatus.room_masked && (
-                <span className="local-meta-chip">
+              {hasRoomPass && (
+                <span className="local-meta-chip local-meta-pass-chip">
                   <Cloud size={11} className="accent-icon" />
                   <span className="local-meta-label">
-                    {lang === "zh" ? "口令通道:" : "Room:"}
+                    {lang === "zh" ? "口令:" : "Pass:"}
                   </span>
-                  <span className="local-meta-val">{cloudStatus.room_masked}</span>
+                  <span className="local-meta-val">
+                    {showLocalRoomPass
+                      ? roomPassphrase.trim() || cloudStatus.room_masked
+                      : "••••••••"}
+                  </span>
+                  <button
+                    type="button"
+                    className="local-pass-eye-btn"
+                    title={
+                      showLocalRoomPass
+                        ? lang === "zh"
+                          ? "隐藏口令"
+                          : "Hide passphrase"
+                        : lang === "zh"
+                        ? "显示口令"
+                        : "Show passphrase"
+                    }
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      setShowLocalRoomPass((v) => !v);
+                    }}
+                  >
+                    {showLocalRoomPass ? <EyeOff size={12} /> : <Eye size={12} />}
+                  </button>
                 </span>
               )}
               {localProfile.pin_code && (
@@ -4968,7 +5073,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 dropHover?.kind === "send-files" ? "drop-active" : ""
               }`}
               title={t.sync.sendFileSub}
-              onClick={handleDirectPickFilesAndFolders}
+              onClick={(e) => handleDirectPickFilesAndFolders(e)}
             >
               <FileUp size={16} />
               <span>
@@ -4998,14 +5103,17 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <defs>
                 {IS_CINEEDROP ? (
                   <linearGradient id="ccDashGrad" x1="-100%" y1="0%" x2="100%" y2="0%">
-                    <stop offset="0%" stopColor="#1ed8c8" />
-                    <stop offset="25%" stopColor="#0fa5e9" />
-                    <stop offset="50%" stopColor="#2568eb" />
-                    <stop offset="68%" stopColor="#1d4ed8" />
+                    <stop offset="0%" stopColor="#65e27a" />
+                    <stop offset="14%" stopColor="#22d39b" />
+                    <stop offset="28%" stopColor="#1ed8c8" />
+                    <stop offset="44%" stopColor="#0fa5e9" />
+                    <stop offset="58%" stopColor="#2568eb" />
+                    <stop offset="70%" stopColor="#4353e8" />
                     <stop offset="84%" stopColor="#0fa5e9" />
-                    <stop offset="100%" stopColor="#1ed8c8" />
-                    <animate attributeName="x1" values="-100%;0%;-100%" dur="4s" repeatCount="indefinite" />
-                    <animate attributeName="x2" values="100%;200%;100%" dur="4s" repeatCount="indefinite" />
+                    <stop offset="93%" stopColor="#22d39b" />
+                    <stop offset="100%" stopColor="#65e27a" />
+                    <animate attributeName="x1" values="-100%;0%;-100%" dur="4.2s" repeatCount="indefinite" />
+                    <animate attributeName="x2" values="100%;200%;100%" dur="4.2s" repeatCount="indefinite" />
                   </linearGradient>
                 ) : (
                   <linearGradient id="ccDashGrad" x1="-100%" y1="0%" x2="100%" y2="0%">
@@ -6629,6 +6737,48 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               )}
               </div>
             </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Option B (v0.48.0 Item #1): System Native File / Folder 2-Item Quick Menu for Windows & Linux */}
+      {filePickerMenu &&
+        createPortal(
+          <div
+            className="floating-context-menu"
+            style={{
+              left: filePickerMenu.x,
+              top: filePickerMenu.y,
+              minWidth: 168,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              className="ctx-menu-item"
+              onClick={async () => {
+                setFilePickerMenu(null);
+                const files = await pickFilesForTransfer().catch(() => []);
+                if (files.length > 0) {
+                  await handleUnifiedSelectionConfirmed(files);
+                }
+              }}
+            >
+              <FileUp size={14} />{" "}
+              {lang === "zh" ? "选择文件" : "Select Files"}
+            </button>
+            <button
+              className="ctx-menu-item"
+              onClick={async () => {
+                setFilePickerMenu(null);
+                const folders = await pickFoldersForTransfer().catch(() => []);
+                if (folders.length > 0) {
+                  await handleUnifiedSelectionConfirmed(folders);
+                }
+              }}
+            >
+              <FolderOpen size={14} />{" "}
+              {lang === "zh" ? "选择文件夹" : "Select Folders"}
+            </button>
           </div>,
           document.body
         )}

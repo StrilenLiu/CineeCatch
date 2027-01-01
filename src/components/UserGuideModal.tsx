@@ -82,6 +82,11 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
                   <li>
                     <strong>静默共享 vs. 按钮强推</strong>：自动共享的剪贴板仅更新顶部「实时共享剪贴板」面板，不打扰下方收发记录；点击「推送剪贴板内容」按钮则会再次强制推送并正式写入「收发记录」（支持右键或长按单条/全部清除）。
                   </li>
+                  <li>
+                    <strong>桌面端「文件选择浏览器」双模式自由切换（软件设置可选）</strong>：在「软件设置 → 隔空互联与实时共享剪贴板 → 文件选择浏览器」中可自由选择<strong>「内置统一浏览器」</strong>或<strong>「系统原生浏览器」</strong>：
+                    <br />① <strong>内置统一浏览器（Windows / Linux 默认）</strong>：自研跨平台浏览器，突破系统弹窗限制，可在同一个窗口内同时单选或多选文件与文件夹；
+                    <br />② <strong>系统原生浏览器（macOS 默认）</strong>：调用系统自带文件管理器；macOS 原生即支持在同一窗口内混选文件与文件夹；受 Windows / Linux 系统文件对话框底层机制限制无法同窗混选，切为此模式后点击「选择文件 文件夹」按钮会弹出<strong>「选择文件 / 选择文件夹」两项快捷菜单</strong>，分别直接呼出系统原生弹窗（拖拽文件或文件夹到按钮依然随时可用）。
+                  </li>
                 </ul>
               </section>
 
@@ -203,7 +208,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. 软件与作者信息</h4>
                 <p>
-                  <strong>软件名称</strong>：{IS_CINEEDROP ? "CineeDrop 妙传" : "CineeCatch 妙捕"} v0.47.0 · 开源协议：GPL-3.0
+                  <strong>软件名称</strong>：{IS_CINEEDROP ? "CineeDrop 妙传" : "CineeCatch 妙捕"} v0.48.0 · 开源协议：GPL-3.0
                   License
                 </p>
                 <p>
@@ -266,6 +271,14 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
                     <em>Push Clipboard Content</em> force-pushes and logs an
                     entry into Transfer History (right-click or long-press any
                     record to delete).
+                  </li>
+                  <li>
+                    <strong>Desktop File Picker Browser Mode (Configurable in Settings)</strong>:
+                    Under <em>Settings → AirSync → File Picker Browser</em>, desktop users can freely switch between{" "}
+                    <strong>Built-in Unified Browser</strong> and{" "}
+                    <strong>System Native Browser</strong>:
+                    <br />1) <strong>Built-in Unified Browser (Windows / Linux default)</strong>: Custom cross-platform file browser that lets you mix-and-match single or multiple files and folders inside one single window.
+                    <br />2) <strong>System Native Browser (macOS default)</strong>: Opens your OS file dialog. macOS natively supports mixing files and folders in one dialog; due to Windows &amp; Linux OS dialog limitations, switching to System Native displays a quick 2-item menu (<em>Select Files / Select Folders</em>) when clicking the button so each native dialog opens directly (drag-and-drop always works in both modes).
                   </li>
                 </ul>
               </section>
@@ -407,7 +420,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. Credits & Author</h4>
                 <p>
-                  <strong>Application</strong>: {IS_CINEEDROP ? "CineeDrop" : "CineeCatch"} v0.47.0 · License:
+                  <strong>Application</strong>: {IS_CINEEDROP ? "CineeDrop" : "CineeCatch"} v0.48.0 · License:
                   GPL-3.0
                 </p>
                 <p>

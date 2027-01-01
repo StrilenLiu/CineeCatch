@@ -7,6 +7,14 @@ fn default_true_setting() -> bool {
     true
 }
 
+fn default_file_picker_mode() -> String {
+    if cfg!(target_os = "macos") {
+        "system".to_string()
+    } else {
+        "builtin".to_string()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -65,6 +73,9 @@ pub struct AppSettings {
     /// Persisted preferred screen-capture monitor ID (None = auto: merged multi-display if >1 monitor, else primary; -1 = split; -2 = merged; >0 = display id) (v0.42.0 Item #5)
     #[serde(default)]
     pub capture_monitor_id: Option<i32>,
+    /// Desktop file picker mode: "builtin" (UnifiedFileBrowserModal, default on Win/Linux) | "system" (OS native dialog; macOS default, Win/Linux pops Option B 2-item menu) (v0.48.0 Item #1)
+    #[serde(default = "default_file_picker_mode")]
+    pub file_picker_mode: String,
 }
 
 impl Default for AppSettings {
@@ -105,6 +116,7 @@ impl Default for AppSettings {
             hide_offline_peers: true,
             quick_ocr_popup: true,
             capture_monitor_id: None,
+            file_picker_mode: default_file_picker_mode(),
         }
     }
 }
@@ -244,6 +256,9 @@ impl SettingsState {
         }
         if loaded.ui_mode != "compact" && loaded.ui_mode != "standard" {
             loaded.ui_mode = "compact".to_string();
+        }
+        if loaded.file_picker_mode != "builtin" && loaded.file_picker_mode != "system" {
+            loaded.file_picker_mode = default_file_picker_mode();
         }
         if loaded.default_board_bg.trim().is_empty() {
             loaded.default_board_bg = "dots".to_string();

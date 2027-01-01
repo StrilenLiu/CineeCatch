@@ -676,7 +676,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.47.0)
+            (v0.48.0)
           </h3>
         </div>
 
@@ -2108,6 +2108,61 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span>{compactText(t.settings.autoApplyClip)}</span>
               </label>
             </div>
+
+            {/* v0.48.0 Item #1: Desktop File Picker Browser Mode (Built-in Unified vs System Native Option B) */}
+            {!platform.is_mobile && (() => {
+              const pickerTip = isZh
+                ? "选择点击「选择文件 文件夹」按钮时使用的文件浏览器：\n• 内置统一浏览器（Windows / Linux 默认）：自研跨平台浏览器，可在同一个窗口内同时单选或多选文件与文件夹。\n• 系统原生浏览器（macOS 默认）：调用操作系统自带文件管理器。macOS 原生即可在同一窗口内混选文件与文件夹；受 Windows / Linux 系统对话框底层限制无法同窗混选，切换为此模式后点击按钮将弹出「选择文件 / 选择文件夹」两项快捷菜单，分别呼出系统原生弹窗。"
+                : "Choose which file browser opens when clicking 'Select Files / Folders':\n• Built-in Unified Browser (Windows / Linux default): Custom dialog allowing simultaneous multi-selection of both files and folders in one window.\n• System Native Browser (macOS default): Uses the OS file dialog. macOS natively allows mixing files & folders in one dialog; due to Windows & Linux OS dialog limitations, clicking the button opens a 2-item quick menu ('Select Files' / 'Select Folders') to invoke each native OS dialog.";
+              const curPickerMode: "builtin" | "system" =
+                form.file_picker_mode === "system" || form.file_picker_mode === "builtin"
+                  ? form.file_picker_mode
+                  : platform.os === "macos"
+                  ? "system"
+                  : "builtin";
+              return (
+                <div className="form-row" style={{ marginTop: 10 }} title={pickerTip}>
+                  <label>
+                    <span>
+                      {isZh ? "文件选择浏览器" : "File Picker Browser"}
+                    </span>
+                    <select
+                      className="settings-select"
+                      title={pickerTip}
+                      value={curPickerMode}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          file_picker_mode: e.target.value as "builtin" | "system",
+                        })
+                      }
+                    >
+                      <option value="builtin">
+                        {compactText(
+                          isZh
+                            ? "内置统一浏览器（Win/Linux 默认，同窗混选文件与文件夹）"
+                            : "Built-in Unified Browser (Win/Linux default, mix files & folders)"
+                        )}
+                      </option>
+                      <option value="system">
+                        {compactText(
+                          isZh
+                            ? "系统原生浏览器（macOS 默认；Win/Linux 弹出文件/文件夹菜单）"
+                            : "System Native Browser (macOS default; Win/Linux 2-item menu)"
+                        )}
+                      </option>
+                    </select>
+                  </label>
+                  {!isCompact && (
+                    <p className="field-hint-mini" style={{ marginTop: 4 }}>
+                      {isZh
+                        ? "内置浏览器支持单窗口同时混选文件与文件夹；切为系统原生浏览器时，macOS 直接混选，Windows / Linux 因系统弹窗限制会弹出「选择文件 / 选择文件夹」两项快捷菜单。"
+                        : "Built-in browser mixes files & folders in one window; System Native mixes directly on macOS and shows a 'Select Files / Select Folders' quick menu on Windows / Linux."}
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* v0.37.0 Item #8: Hide Offline Peers Toggle (Default: ON) */}
             <div
