@@ -473,6 +473,18 @@ pub struct BatchVerifyResult {
     pub mismatched_indices: Vec<usize>,
 }
 
+#[derive(Debug, Clone)]
+pub struct LanIncomingProgress {
+    pub written: u64,
+    pub total: u64,
+    pub speed_bps: u64,
+    pub done: bool,
+    pub file_name: String,
+    pub batch_id: Option<String>,
+    pub batch_index: Option<u32>,
+    pub batch_total: Option<u32>,
+}
+
 pub struct P2pState {
     pub profile: RwLock<LocalDeviceProfile>,
     peers: RwLock<HashMap<String, PeerEntry>>,
@@ -492,9 +504,9 @@ pub struct P2pState {
     pub active_lan_remotes: RwLock<HashMap<String, (String, u16, Option<String>)>>,
     /// LAN transfer_ids stopped via priority preemption pause (keep partial resume file on disk! v0.45.0 Item #10)
     pub preempted_lan_ids: RwLock<HashSet<String>>,
-    /// Real-time incoming LAN transfer progress map: transfer_id -> (written_bytes, total_bytes, speed_bps, done)
+    /// Real-time incoming LAN transfer progress map: transfer_id -> LanIncomingProgress
     /// Polled by LAN sender so sender & receiver progress bars stay strictly 1:1 synchronized!
-    pub incoming_progress: RwLock<HashMap<String, (u64, u64, u64, bool)>>,
+    pub incoming_progress: RwLock<HashMap<String, LanIncomingProgress>>,
     /// Reverse LAN Pull staging store so firewall-blocked receivers (e.g. Win10) can pull directly from sender at Gigabit LAN speed!
     pub lan_pulls: RwLock<HashMap<String, LanPullEntry>>,
     /// Receiver-side committed batch manifest store for end-of-batch verification (count, names, sizes) (v0.42.0 Item #14)
@@ -1052,6 +1064,7 @@ impl P2pState {
             save_dir: save_dir_str,
         };
 
+        init_app_notify_identity(&app_handle);
         let loaded_history = crate::storage::load_transfer_history_disk(&app_handle);
         let (persisted_trusted, has_trusted_store) = load_trusted_peers_disk(&app_handle);
 
@@ -1310,6 +1323,7 @@ impl P2pState {
     pub fn push_or_merge_file_history(
         &self,
         batch_id: Option<String>,
+        batch_total: Option<u32>,
         direction: &str,
         peer_name: &str,
         file_name: &str,
@@ -1391,20 +1405,21 @@ impl P2pState {
         };
         crate::storage::save_transfer_history_disk(&self.app_handle, snapshot);
         let _ = self.app_handle.emit("p2p://transfer", &emitted);
-        // Enqueue non-blocking OS system notification if enabled in Settings (Item #2: 1 coalesced notification per batch!)
+        // Enqueue non-blocking OS system notification if enabled in Settings (v0.49.0 Item #2: dynamic brand + exact batch completion!)
         let cfg_now = self.settings_state.get();
         if cfg_now.enable_system_notifications {
             let is_en = cfg_now.language.eq_ignore_ascii_case("en");
+            let (_, brand_zh, brand_en) = current_app_notify_identity();
             let title = if is_en {
                 if direction == "incoming" {
-                    "CineeCatch · File Received"
+                    format!("{} · File Received", brand_en)
                 } else {
-                    "CineeCatch · File Sent"
+                    format!("{} · File Sent", brand_en)
                 }
             } else if direction == "incoming" {
-                "CineeCatch 妙捕 · 文件接收完成"
+                format!("{} · 文件接收完成", brand_zh)
             } else {
-                "CineeCatch 妙捕 · 文件发送完成"
+                format!("{} · 文件发送完成", brand_zh)
             };
             let body = if is_en {
                 if direction == "incoming" {
@@ -1419,36 +1434,48 @@ impl P2pState {
             };
 
             if let Some(ref bid) = emitted.batch_id {
-                // Coalesce multi-file / folder batches into ONE single notification after 1.6s quiet window (Item #2)
+                let expected_total = batch_total.unwrap_or(0);
+                let current_count = emitted.file_paths.len() as u32;
+                let reached_total = expected_total > 0 && current_count >= expected_total;
+
                 static BATCH_NOTIFY_SEQ: std::sync::OnceLock<
                     parking_lot::Mutex<HashMap<String, (u64, String, String)>>,
                 > = std::sync::OnceLock::new();
                 let map = BATCH_NOTIFY_SEQ.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
                 let key = format!("{}::{}", direction, bid);
-                let next_seq = {
-                    let mut g = map.lock();
-                    let seq = g.get(&key).map(|(s, _, _)| s + 1).unwrap_or(1);
-                    g.insert(key.clone(), (seq, title.to_string(), body));
-                    seq
-                };
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(1600)).await;
-                    if let Some(m) = BATCH_NOTIFY_SEQ.get() {
-                        let maybe_fire = {
-                            let mut g = m.lock();
-                            if g.get(&key).map(|(s, _, _)| *s == next_seq).unwrap_or(false) {
-                                g.remove(&key).map(|(_, t, b)| (t, b))
-                            } else {
-                                None
+
+                if reached_total {
+                    // All files in this batch are confirmed complete -> fire ONE clean notification immediately!
+                    map.lock().remove(&key);
+                    enqueue_system_notification(title, body);
+                } else {
+                    // Still mid-batch: wait up to 18s (for slow cross-network subfiles) instead of 1.6s so we NEVER spam mid-batch!
+                    let wait_ms = if expected_total > 1 { 18000 } else { 1600 };
+                    let next_seq = {
+                        let mut g = map.lock();
+                        let seq = g.get(&key).map(|(s, _, _)| s + 1).unwrap_or(1);
+                        g.insert(key.clone(), (seq, title, body));
+                        seq
+                    };
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        if let Some(m) = BATCH_NOTIFY_SEQ.get() {
+                            let maybe_fire = {
+                                let mut g = m.lock();
+                                if g.get(&key).map(|(s, _, _)| *s == next_seq).unwrap_or(false) {
+                                    g.remove(&key).map(|(_, t, b)| (t, b))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some((t, b)) = maybe_fire {
+                                enqueue_system_notification(t, b);
                             }
-                        };
-                        if let Some((t, b)) = maybe_fire {
-                            enqueue_system_notification(t, b);
                         }
-                    }
-                });
+                    });
+                }
             } else {
-                enqueue_system_notification(title.to_string(), body);
+                enqueue_system_notification(title, body);
             }
         }
     }
@@ -1543,13 +1570,13 @@ async fn handle_transfer_progress(
     State(state): State<Arc<P2pState>>,
     AxumPath(transfer_id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let entry = state.incoming_progress.read().get(&transfer_id).copied();
+    let entry = state.incoming_progress.read().get(&transfer_id).cloned();
     match entry {
-        Some((written, total, speed_bps, done)) => Ok(Json(serde_json::json!({
-            "written": written,
-            "total": total,
-            "speed_bps": speed_bps,
-            "done": done
+        Some(p) => Ok(Json(serde_json::json!({
+            "written": p.written,
+            "total": p.total,
+            "speed_bps": p.speed_bps,
+            "done": p.done
         }))),
         None => Err(StatusCode::NOT_FOUND),
     }
@@ -1730,35 +1757,46 @@ pub async fn preflight_incoming_dest_dir(
         let bookmarks = load_ios_bookmarks(app_handle);
         let dest_str = dest_dir.to_string_lossy();
         let norm_dest = dest_str.strip_prefix("/private").unwrap_or(&dest_str).trim_end_matches('/');
-        let bm_key = if is_downloads { "icloud_downloads" } else { "save_dir" };
-        if let Some((bp, b64)) = bookmarks.get(bm_key) {
-            let nb = bp.strip_prefix("/private").unwrap_or(bp).trim_end_matches('/');
-            if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb))) {
-                let ah = app_handle.clone();
-                let bp_c = bp.clone();
-                let b64_c = b64.clone();
-                let probe_dest = dest_dir.join(format!("cc_probe_{}.tmp", uuid::Uuid::new_v4().simple()));
-                let ok_opt = tokio::task::spawn_blocking(move || {
-                    with_ios_bookmark_dest(&ah, bm_key, &bp_c, &b64_c, &probe_dest, |live_p| {
-                        std::fs::write(live_p, b"ok").map_err(|e| e.to_string())?;
-                        let _ = std::fs::remove_file(live_p);
-                        Ok(())
+        let bm_keys: &[&str] = if is_downloads {
+            &["icloud_downloads"]
+        } else {
+            &["save_dir", "icloud_documents"]
+        };
+        for &bm_key in bm_keys {
+            if let Some((bp, b64)) = bookmarks.get(bm_key) {
+                let nb = bp.strip_prefix("/private").unwrap_or(bp).trim_end_matches('/');
+                if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb))) {
+                    let ah = app_handle.clone();
+                    let bp_c = bp.clone();
+                    let b64_c = b64.clone();
+                    let probe_dest = dest_dir.join(format!("cc_probe_{}.tmp", uuid::Uuid::new_v4().simple()));
+                    let ok_opt = tokio::task::spawn_blocking(move || {
+                        with_ios_bookmark_dest(&ah, bm_key, &bp_c, &b64_c, &probe_dest, |live_p| {
+                            std::fs::write(live_p, b"ok").map_err(|e| e.to_string())?;
+                            let _ = std::fs::remove_file(live_p);
+                            Ok(())
+                        })
                     })
-                })
-                .await
-                .unwrap_or(None);
-                if ok_opt.is_some() {
-                    return Ok((dest_dir, notice));
-                }
-                // For iCloud Downloads, if bookmark expired we cleanly fall back to live Documents/Downloads
-                if is_downloads {
-                    let fb = app_handle
-                        .path()
-                        .document_dir()
-                        .map(|d| d.join("Downloads"))
-                        .unwrap_or_else(|_| resolve_default_save_dir(app_handle));
-                    if tokio::fs::create_dir_all(&fb).await.is_ok() {
-                        return Ok((fb, notice));
+                    .await
+                    .unwrap_or(None);
+                    if ok_opt.is_some() {
+                        return Ok((dest_dir, notice));
+                    }
+                    // If iCloud Downloads or Documents bookmark expired, fall back safely to visible sandbox folder
+                    if bm_key == "icloud_downloads" {
+                        let fb = app_handle
+                            .path()
+                            .document_dir()
+                            .map(|d| d.join("Downloads"))
+                            .unwrap_or_else(|_| resolve_default_save_dir(app_handle));
+                        if tokio::fs::create_dir_all(&fb).await.is_ok() {
+                            return Ok((fb, notice));
+                        }
+                    } else if bm_key == "icloud_documents" {
+                        let fb = resolve_default_save_dir(app_handle);
+                        if tokio::fs::create_dir_all(&fb).await.is_ok() {
+                            return Ok((fb, notice));
+                        }
                     }
                 }
             }
@@ -2130,9 +2168,9 @@ async fn handle_remote_control(
     match req.action.as_str() {
         "pause" => {
             state.set_control(&transfer_id, TransferControl::Paused);
-            if let Some((w, tot, _, _)) = state.incoming_progress.read().get(&transfer_id).copied() {
-                let pct = if tot > 0 {
-                    (w as f32 / tot as f32 * 99.0).min(99.0)
+            if let Some(p) = state.incoming_progress.read().get(&transfer_id).cloned() {
+                let pct = if p.total > 0 {
+                    (p.written as f32 / p.total as f32 * 99.0).min(99.0)
                 } else {
                     0.0
                 };
@@ -2140,16 +2178,16 @@ async fn handle_remote_control(
                     "p2p://progress",
                     TransferProgressPayload {
                         transfer_id,
-                        file_name: String::new(),
+                        file_name: p.file_name,
                         direction: "incoming".to_string(),
-                        transferred_bytes: w,
-                        total_bytes: tot,
+                        transferred_bytes: p.written,
+                        total_bytes: p.total,
                         percent: pct,
                         speed_bps: 0,
                         status: "paused".to_string(),
-                        batch_id: req.batch_id,
-                        batch_index: None,
-                        batch_total: None,
+                        batch_id: req.batch_id.or(p.batch_id),
+                        batch_index: p.batch_index,
+                        batch_total: p.batch_total,
                         channel_label: Some("局域网直连".to_string()),
                         status_detail: Some("对方已暂停传输".to_string()),
                     },
@@ -2158,10 +2196,9 @@ async fn handle_remote_control(
         }
         "resume" => {
             state.set_control(&transfer_id, TransferControl::Running);
-            if let Some((w, tot, spd, _)) = state.incoming_progress.read().get(&transfer_id).copied()
-            {
-                let pct = if tot > 0 {
-                    (w as f32 / tot as f32 * 99.0).min(99.0)
+            if let Some(p) = state.incoming_progress.read().get(&transfer_id).cloned() {
+                let pct = if p.total > 0 {
+                    (p.written as f32 / p.total as f32 * 99.0).min(99.0)
                 } else {
                     0.0
                 };
@@ -2169,16 +2206,16 @@ async fn handle_remote_control(
                     "p2p://progress",
                     TransferProgressPayload {
                         transfer_id,
-                        file_name: String::new(),
+                        file_name: p.file_name,
                         direction: "incoming".to_string(),
-                        transferred_bytes: w,
-                        total_bytes: tot,
+                        transferred_bytes: p.written,
+                        total_bytes: p.total,
                         percent: pct,
-                        speed_bps: spd,
+                        speed_bps: p.speed_bps,
                         status: "transferring".to_string(),
-                        batch_id: req.batch_id,
-                        batch_index: None,
-                        batch_total: None,
+                        batch_id: req.batch_id.or(p.batch_id),
+                        batch_index: p.batch_index,
+                        batch_total: p.batch_total,
                         channel_label: Some("局域网直连".to_string()),
                         status_detail: None,
                     },
@@ -2996,25 +3033,21 @@ pub async fn write_file_with_ios_bookmark_support(
         let dest_str = dest.to_string_lossy();
         let norm_dest = dest_str.strip_prefix("/private").unwrap_or(&dest_str);
         // Strictly match bookmark by purpose AND path prefix so default save_dir and iCloud Downloads NEVER confuse each other!
-        let matched = if is_downloads {
-            bookmarks.get("icloud_downloads").and_then(|(bp, b64)| {
-                let nb = bp.strip_prefix("/private").unwrap_or(bp).trim_end_matches('/');
-                if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb))) {
-                    Some(("icloud_downloads", bp.clone(), b64.clone()))
-                } else {
-                    None
-                }
-            })
+        let candidate_keys: &[&str] = if is_downloads {
+            &["icloud_downloads"]
         } else {
-            bookmarks.get("save_dir").and_then(|(bp, b64)| {
+            &["save_dir", "icloud_documents"]
+        };
+        let matched = candidate_keys.iter().find_map(|&k| {
+            bookmarks.get(k).and_then(|(bp, b64)| {
                 let nb = bp.strip_prefix("/private").unwrap_or(bp).trim_end_matches('/');
                 if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb))) {
-                    Some(("save_dir", bp.clone(), b64.clone()))
+                    Some((k, bp.clone(), b64.clone()))
                 } else {
                     None
                 }
             })
-        };
+        });
 
         if let Some((key, bp, b64)) = matched {
             let ah = app_handle.clone();
@@ -3053,11 +3086,29 @@ pub async fn write_file_with_ios_bookmark_support(
                     let _ = app_handle.emit(
                         "p2p://notice",
                         crate::logger::bi(
-                            "iCloud 下载目录授权已失效（请重新点击「iCloud授权」），本次文件已安全保存至本地「下载」目录",
-                            "iCloud Downloads bookmark expired (please tap Bind iCloud again); saved safely to local Downloads folder",
+                            "iCloud 下载目录授权已失效（请在「软件设置」中重新授权），本次文件已安全保存至本地「下载」目录",
+                            "iCloud Downloads bookmark expired (please re-bind in Settings); saved safely to local Downloads folder",
                         ),
                     );
                     ios_offer_icloud_downloads_export(app_handle, &fb_dest);
+                    return Some(fb_dest);
+                }
+            } else if key == "icloud_documents" {
+                let fallback_dir = resolve_default_save_dir(app_handle);
+                let _ = tokio::fs::create_dir_all(&fallback_dir).await;
+                let fname = dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file.bin");
+                let fb_dest = unique_dest_path(&fallback_dir, fname);
+                if tokio::fs::write(&fb_dest, data).await.is_ok() {
+                    let _ = app_handle.emit(
+                        "p2p://notice",
+                        crate::logger::bi(
+                            "iCloud 文档目录授权已失效（请在「软件设置」中重新授权），本次文件已安全保存至本地默认目录",
+                            "iCloud Documents bookmark expired (please re-bind in Settings); saved safely to local default folder",
+                        ),
+                    );
                     return Some(fb_dest);
                 }
             }
@@ -3110,25 +3161,21 @@ pub async fn commit_temp_file_with_ios_bookmark_support(
         let bookmarks = load_ios_bookmarks(app_handle);
         let dest_str = dest.to_string_lossy();
         let norm_dest = dest_str.strip_prefix("/private").unwrap_or(&dest_str);
-        let matched = if is_downloads {
-            bookmarks.get("icloud_downloads").and_then(|(bp, b64)| {
-                let nb = bp.strip_prefix("/private").unwrap_or(bp).trim_end_matches('/');
-                if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb))) {
-                    Some(("icloud_downloads", bp.clone(), b64.clone()))
-                } else {
-                    None
-                }
-            })
+        let candidate_keys: &[&str] = if is_downloads {
+            &["icloud_downloads"]
         } else {
-            bookmarks.get("save_dir").and_then(|(bp, b64)| {
+            &["save_dir", "icloud_documents"]
+        };
+        let matched = candidate_keys.iter().find_map(|&k| {
+            bookmarks.get(k).and_then(|(bp, b64)| {
                 let nb = bp.strip_prefix("/private").unwrap_or(bp).trim_end_matches('/');
                 if !nb.is_empty() && (norm_dest == nb || norm_dest.starts_with(&format!("{}/", nb))) {
-                    Some(("save_dir", bp.clone(), b64.clone()))
+                    Some((k, bp.clone(), b64.clone()))
                 } else {
                     None
                 }
             })
-        };
+        });
 
         if let Some((key, bp, b64)) = matched {
             let ah = app_handle.clone();
@@ -3175,11 +3222,30 @@ pub async fn commit_temp_file_with_ios_bookmark_support(
                     let _ = app_handle.emit(
                         "p2p://notice",
                         crate::logger::bi(
-                            "iCloud 下载目录授权已失效（请重新点击「iCloud授权」），本次文件已安全保存至本地「下载」目录",
-                            "iCloud Downloads bookmark expired (please tap Bind iCloud again); saved safely to local Downloads folder",
+                            "iCloud 下载目录授权已失效（请在「软件设置」中重新授权），本次文件已安全保存至本地「下载」目录",
+                            "iCloud Downloads bookmark expired (please re-bind in Settings); saved safely to local Downloads folder",
                         ),
                     );
                     ios_offer_icloud_downloads_export(app_handle, &fb_dest);
+                    return Some(fb_dest);
+                }
+            } else if key == "icloud_documents" {
+                let fallback_dir = resolve_default_save_dir(app_handle);
+                let _ = tokio::fs::create_dir_all(&fallback_dir).await;
+                let fname = dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file.bin");
+                let fb_dest = unique_dest_path(&fallback_dir, fname);
+                if tokio::fs::copy(temp_file, &fb_dest).await.is_ok() {
+                    let _ = tokio::fs::remove_file(temp_file).await;
+                    let _ = app_handle.emit(
+                        "p2p://notice",
+                        crate::logger::bi(
+                            "iCloud 文档目录授权已失效（请在「软件设置」中重新授权），本次文件已安全保存至本地默认目录",
+                            "iCloud Documents bookmark expired (please re-bind in Settings); saved safely to local default folder",
+                        ),
+                    );
                     return Some(fb_dest);
                 }
             }
@@ -3305,18 +3371,15 @@ pub async fn commit_temp_file_with_ios_bookmark_support(
     }
 }
 
-#[tauri::command]
-pub fn ios_get_icloud_downloads_bookmark(app_handle: AppHandle) -> Option<String> {
-    let entry = load_ios_bookmarks(&app_handle)
-        .get("icloud_downloads")
-        .cloned()?;
+fn verify_ios_icloud_bookmark(app_handle: &AppHandle, key: &str) -> Option<String> {
+    let entry = load_ios_bookmarks(app_handle).get(key).cloned()?;
     let (stored_path, b64) = entry;
 
     #[cfg(target_os = "ios")]
     {
-        // Reject own-container sandbox paths accidentally bound as `icloud_downloads`! (v0.45.0 Item #13)
+        // Reject own-container sandbox paths accidentally bound as an external iCloud bookmark! (v0.45.0 Item #13)
         if stored_path.contains("/Containers/Data/Application/") {
-            remove_ios_bookmark(&app_handle, "icloud_downloads");
+            remove_ios_bookmark(app_handle, key);
             return None;
         }
         use objc2::runtime::{AnyObject, Bool};
@@ -3325,7 +3388,7 @@ pub fn ios_get_icloud_downloads_bookmark(app_handle: AppHandle) -> Option<String
 
         // Verify the saved bookmark ACTUALLY still resolves on iOS (never show false green checkmark after Sideloadly reinstall!) (v0.42.0 Item #18)
         let Ok(bm_bytes) = decode_base64_bytes_clean(&b64) else {
-            remove_ios_bookmark(&app_handle, "icloud_downloads");
+            remove_ios_bookmark(app_handle, key);
             return None;
         };
         let resolved_live: Option<String> = unsafe {
@@ -3374,7 +3437,7 @@ pub fn ios_get_icloud_downloads_bookmark(app_handle: AppHandle) -> Option<String
             }
         };
         if resolved_live.is_none() {
-            remove_ios_bookmark(&app_handle, "icloud_downloads");
+            remove_ios_bookmark(app_handle, key);
         }
         return resolved_live;
     }
@@ -3384,6 +3447,16 @@ pub fn ios_get_icloud_downloads_bookmark(app_handle: AppHandle) -> Option<String
         let _ = b64;
         Some(stored_path)
     }
+}
+
+#[tauri::command]
+pub fn ios_get_icloud_downloads_bookmark(app_handle: AppHandle) -> Option<String> {
+    verify_ios_icloud_bookmark(&app_handle, "icloud_downloads")
+}
+
+#[tauri::command]
+pub fn ios_get_icloud_documents_bookmark(app_handle: AppHandle) -> Option<String> {
+    verify_ios_icloud_bookmark(&app_handle, "icloud_documents")
 }
 
 /// Present native iOS Files / iCloud Drive folder browser (UIDocumentPickerViewController)
@@ -3604,12 +3677,20 @@ pub async fn ios_pick_folder_with_bookmark(
 
         match rx.await {
             Ok(Some((path_str, b64))) => {
-                // Prevent accidentally binding app's own local sandbox Documents folder as iCloud Downloads! (v0.45.0 Item #13)
+                // Prevent accidentally binding app's own local sandbox Documents folder as iCloud Downloads / Documents! (v0.45.0 Item #13 + v0.49.0 Item #6)
                 if purpose == "icloud_downloads"
                     && path_str.contains("/Containers/Data/Application/")
                 {
                     return Err(
                         "请选择「iCloud 云盘 → 下载」目录（请勿选择本应用自带目录，以免与默认目录混淆）"
+                            .to_string(),
+                    );
+                }
+                if purpose == "icloud_documents"
+                    && path_str.contains("/Containers/Data/Application/")
+                {
+                    return Err(
+                        "请选择「iCloud 云盘 → 文稿」目录（请勿选择本应用自带目录，以免与本地沙盒目录混淆）"
                             .to_string(),
                     );
                 }
@@ -3953,13 +4034,15 @@ pub async fn resolve_incoming_dest_dir_with_notice(
         // Never treat app's own sandbox container path as an external security-scoped bookmark!
         let is_own_container = norm_def.contains("/Containers/Data/Application/");
         !is_own_container
-            && load_ios_bookmarks(app_handle)
-                .get("save_dir")
-                .map(|(bp, _)| {
-                    let nb = bp.strip_prefix("/private").unwrap_or(bp).trim_end_matches('/');
-                    !nb.is_empty() && (norm_def == nb || norm_def.starts_with(&format!("{}/", nb)))
-                })
-                .unwrap_or(false)
+            && ["save_dir", "icloud_documents"].iter().any(|k| {
+                load_ios_bookmarks(app_handle)
+                    .get(*k)
+                    .map(|(bp, _)| {
+                        let nb = bp.strip_prefix("/private").unwrap_or(bp).trim_end_matches('/');
+                        !nb.is_empty() && (norm_def == nb || norm_def.starts_with(&format!("{}/", nb)))
+                    })
+                    .unwrap_or(false)
+            })
     };
     #[cfg(not(target_os = "ios"))]
     let default_is_bookmarked_save_dir = false;
@@ -3983,8 +4066,37 @@ pub async fn resolve_incoming_dest_dir_with_notice(
     }
 
     let Some(raw) = target_dir.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        // v0.49.0 Item #6: On iOS, when user has authorized `iCloud云盘文档目录授权` and hasn't pointed
+        // default save_dir to another external bookmarked folder, save "默认目录" directly into iCloud Drive Documents!
+        #[cfg(target_os = "ios")]
+        if !default_is_bookmarked_save_dir {
+            if let Some(icloud_docs) = ios_get_icloud_documents_bookmark(app_handle.clone()) {
+                if !icloud_docs.trim().is_empty()
+                    && !icloud_docs.contains("/Containers/Data/Application/")
+                {
+                    return (PathBuf::from(icloud_docs), None);
+                }
+            }
+        }
         return (fallback, None);
     };
+
+    // v0.49.0 Item #6: Explicit iCloud Drive Documents tag (`__DOCUMENTS__` / `Documents` / `文稿` / `文档`)
+    if raw == "__DOCUMENTS__"
+        || raw.eq_ignore_ascii_case("Documents")
+        || raw == "文稿"
+        || raw == "文档"
+    {
+        #[cfg(target_os = "ios")]
+        if let Some(icloud_docs) = ios_get_icloud_documents_bookmark(app_handle.clone()) {
+            if !icloud_docs.trim().is_empty()
+                && !icloud_docs.contains("/Containers/Data/Application/")
+            {
+                return (PathBuf::from(icloud_docs), None);
+            }
+        }
+        return (resolve_default_save_dir(app_handle), None);
+    }
 
     // Built-in cross-platform "Downloads" tag (Item #8): maps to each OS's native Downloads folder
     // (including iCloud Drive Downloads on iOS)!
@@ -4154,10 +4266,53 @@ pub async fn resolve_incoming_dest_dir(
         .0
 }
 
-/// Non-blocking sequential OS system notification queue (Item #4):
-/// - Windows: persistent hidden Win32 `Shell_NotifyIconW` (`NIF_INFO` + `NIIF_USER` + `hBalloonIcon` = CineeCatch.exe icon) -> authentic Windows Action Center Toast, ZERO PowerShell!
-/// - macOS: native `NSUserNotificationCenter` via `objc2` -> authentic CineeCatch app icon!
-/// - Linux: `notify-send -a "CineeCatch"`.
+static APP_NOTIFY_IDENTITY: std::sync::OnceLock<(String, String, String)> =
+    std::sync::OnceLock::new();
+
+pub fn init_app_notify_identity(app_handle: &AppHandle) {
+    let id_str = app_handle.config().identifier.clone();
+    let is_drop = id_str.to_lowercase().contains("cineedrop");
+    let (aumid, zh, en) = if is_drop {
+        (
+            "com.strilen.cineedrop".to_string(),
+            "CineeDrop 妙传".to_string(),
+            "CineeDrop".to_string(),
+        )
+    } else {
+        (
+            "com.strilen.cineecatch".to_string(),
+            "CineeCatch 妙捕".to_string(),
+            "CineeCatch".to_string(),
+        )
+    };
+    let _ = APP_NOTIFY_IDENTITY.set((aumid.clone(), zh, en));
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(aumid.as_str()));
+        }
+        let _ = ensure_windows_toast_aumid();
+    }
+}
+
+pub fn current_app_notify_identity() -> (&'static str, &'static str, &'static str) {
+    if let Some((a, z, e)) = APP_NOTIFY_IDENTITY.get() {
+        (a.as_str(), z.as_str(), e.as_str())
+    } else {
+        ("com.strilen.cineecatch", "CineeCatch 妙捕", "CineeCatch")
+    }
+}
+
+/// Non-blocking sequential OS system notification queue (v0.49.0 Item #2):
+/// - Windows 10 & 11: registers AUMID with `ShowInSettings=1` and delivers directly via native Win32
+///   `Shell_NotifyIconW` (`NIF_INFO` + `NIIF_USER` + `NIIF_LARGE_ICON` + real `.exe` icon) using a single
+///   reusable hidden host window that auto-cleans after idle -> 100% guaranteed delivery into Windows 11
+///   Notification Center (never silently swallowed by Win11 unpackaged MSIX/WinRT AUMID gates!).
+/// - macOS: native `NSUserNotificationCenter` via `objc2` -> authentic app icon!
+/// - Linux: `notify-send`.
 pub fn enqueue_system_notification(title: String, body: String) {
     crate::logger::log_info("notify", format!("{} — {}", title, body));
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -4189,35 +4344,37 @@ fn ensure_windows_toast_aumid() -> &'static str {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
+        RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_DWORD, REG_SZ,
     };
 
-    const AUMID: &str = "com.strilen.cineecatch";
+    let (aumid, brand_zh, _) = current_app_notify_identity();
     static REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     REGISTERED.get_or_init(|| {
-        // Cache crisp embedded PNG icon into %LOCALAPPDATA%\com.strilen.cineecatch\toast_icon.png
         let icon_path = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
-            .join("com.strilen.cineecatch")
+            .join(aumid)
             .join("toast_icon.png");
         if let Some(parent) = icon_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if !icon_path.exists() {
-            let _ = std::fs::write(&icon_path, include_bytes!("../icons/128x128.png"));
-        }
+        let icon_bytes: &[u8] = if aumid.contains("cineedrop") {
+            include_bytes!("../icons-drop/128x128.png")
+        } else {
+            include_bytes!("../icons/128x128.png")
+        };
+        let _ = std::fs::write(&icon_path, icon_bytes);
 
-        let subkey: Vec<u16> =
-            std::ffi::OsStr::new("Software\\Classes\\AppUserModelId\\com.strilen.cineecatch")
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
+        let subkey_str = format!("Software\\Classes\\AppUserModelId\\{}", aumid);
+        let subkey: Vec<u16> = std::ffi::OsStr::new(&subkey_str)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
 
         unsafe {
             let mut hkey = HKEY::default();
             if RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), &mut hkey).is_ok() {
-                let set_reg_sz = |name: &str, val: &str| {
+                let set_reg_sz = |k: HKEY, name: &str, val: &str| {
                     let nw: Vec<u16> = std::ffi::OsStr::new(name)
                         .encode_wide()
                         .chain(std::iter::once(0))
@@ -4230,55 +4387,32 @@ fn ensure_windows_toast_aumid() -> &'static str {
                         vw.as_ptr() as *const u8,
                         vw.len() * std::mem::size_of::<u16>(),
                     );
+                    let _ = RegSetValueExW(k, PCWSTR(nw.as_ptr()), 0, REG_SZ, Some(bytes));
+                };
+                let set_reg_dword = |k: HKEY, name: &str, val: u32| {
+                    let nw: Vec<u16> = std::ffi::OsStr::new(name)
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
                     let _ = RegSetValueExW(
-                        hkey,
+                        k,
                         PCWSTR(nw.as_ptr()),
                         0,
-                        REG_SZ,
-                        Some(bytes),
+                        REG_DWORD,
+                        Some(&val.to_le_bytes()),
                     );
                 };
-                set_reg_sz("DisplayName", "CineeCatch 妙捕");
-                set_reg_sz("IconBackgroundColor", "FF1E293B");
+                set_reg_sz(hkey, "DisplayName", brand_zh);
+                set_reg_sz(hkey, "IconBackgroundColor", "FF1E293B");
+                set_reg_dword(hkey, "ShowInSettings", 1);
                 if icon_path.exists() {
-                    set_reg_sz("IconUri", &icon_path.to_string_lossy());
+                    set_reg_sz(hkey, "IconUri", &icon_path.to_string_lossy());
                 }
                 let _ = RegCloseKey(hkey);
             }
         }
     });
-    AUMID
-}
-
-#[cfg(target_os = "windows")]
-fn dispatch_windows_winrt_toast(title: &str, body: &str) -> Result<(), String> {
-    use windows::core::HSTRING;
-    use windows::Data::Xml::Dom::XmlDocument;
-    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-
-    let escape_xml = |s: &str| -> String {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-            .replace('\'', "&apos;")
-    };
-    let aumid = ensure_windows_toast_aumid();
-    let xml_str = format!(
-        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
-        escape_xml(title),
-        escape_xml(body)
-    );
-    let doc = XmlDocument::new().map_err(|e| format!("XmlDocument::new: {}", e))?;
-    doc.LoadXml(&HSTRING::from(xml_str))
-        .map_err(|e| format!("LoadXml: {}", e))?;
-    let toast = ToastNotification::CreateToastNotification(&doc)
-        .map_err(|e| format!("CreateToastNotification: {}", e))?;
-    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(aumid))
-        .map_err(|e| format!("CreateToastNotifierWithId: {}", e))?;
-    notifier
-        .Show(&toast)
-        .map_err(|e| format!("ToastNotifier::Show: {}", e))
+    aumid
 }
 
 #[cfg(target_os = "windows")]
@@ -4289,7 +4423,7 @@ fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     use windows::Win32::UI::Shell::{
         ExtractIconW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER,
-        NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, LoadIconW, HWND_MESSAGE, IDI_APPLICATION, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -4310,82 +4444,131 @@ fn run_windows_notification_loop(rx: std::sync::mpsc::Receiver<(String, String)>
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
+    let (aumid, brand_zh, _) = current_app_notify_identity();
+    let _ = ensure_windows_toast_aumid();
+    let uid: u32 = if aumid.contains("cineedrop") {
+        0xC1ED
+    } else {
+        0xC1EE
+    };
 
-    while let Ok((title, body)) = rx.recv() {
-        // Primary path (v0.39.0): Native WinRT Toast Notification — pops directly into Windows 10/11
-        // Action Center notification queue with ZERO duplicate system tray icons!
-        if let Err(winrt_err) = dispatch_windows_winrt_toast(&title, &body) {
-            crate::logger::log_warn(
-                "notify",
-                crate::logger::bi(
-                    format!("Windows 原生通知发送失败（{}），已回退托盘气泡通知", winrt_err),
-                    format!(
-                        "WinRT toast failed ({}), falling back to Shell_NotifyIconW",
-                        winrt_err
-                    ),
-                ),
-            );
-            // Fallback only if WinRT is unavailable (e.g. stripped Server/LTSC):
-            unsafe {
-                let class_name: Vec<u16> = std::ffi::OsStr::new("STATIC")
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let win_name: Vec<u16> = std::ffi::OsStr::new("CineeCatchNotifyHost")
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let hwnd = CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    PCWSTR(class_name.as_ptr()),
-                    PCWSTR(win_name.as_ptr()),
-                    WINDOW_STYLE(0),
-                    0,
-                    0,
-                    0,
-                    0,
-                    HWND_MESSAGE,
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap_or(HWND::default());
-                if !hwnd.0.is_null() {
-                    let icon = if let Ok(exe_path) = std::env::current_exe() {
-                        let exe_wide: Vec<u16> = exe_path
-                            .as_os_str()
-                            .encode_wide()
-                            .chain(std::iter::once(0))
-                            .collect();
-                        let h = ExtractIconW(None, PCWSTR(exe_wide.as_ptr()), 0);
-                        if !h.0.is_null() && (h.0 as isize) > 1 {
-                            h
-                        } else {
-                            LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+    // Single reusable hidden message window + exe icon so Windows 10 & Windows 11 BOTH display
+    // native Action Center notification banners reliably without WinRT unpackaged-AUMID silent drops!
+    let (hwnd, icon) = unsafe {
+        let class_name: Vec<u16> = std::ffi::OsStr::new("STATIC")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let win_name: Vec<u16> = std::ffi::OsStr::new("CineeNotifyHost")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(win_name.as_ptr()),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            None,
+            None,
+        )
+        .unwrap_or(HWND::default());
+        let icon = if let Ok(exe_path) = std::env::current_exe() {
+            let exe_wide: Vec<u16> = exe_path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let h = ExtractIconW(None, PCWSTR(exe_wide.as_ptr()), 0);
+            if !h.0.is_null() && (h.0 as isize) > 1 {
+                h
+            } else {
+                LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+            }
+        } else {
+            LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+        };
+        (hwnd, icon)
+    };
+
+    let mut icon_added = false;
+    let mut pending_first: Option<(String, String)> = None;
+
+    loop {
+        let next_item = if let Some(item) = pending_first.take() {
+            Ok(item)
+        } else if icon_added {
+            match rx.recv_timeout(Duration::from_millis(6200)) {
+                Ok(item) => Ok(item),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if !hwnd.0.is_null() {
+                        unsafe {
+                            let del_nid = NOTIFYICONDATAW {
+                                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                                hWnd: hwnd,
+                                uID: uid,
+                                ..Default::default()
+                            };
+                            let _ = Shell_NotifyIconW(NIM_DELETE, &del_nid);
                         }
-                    } else {
-                        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
-                    };
-                    let mut nid = NOTIFYICONDATAW {
-                        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                        hWnd: hwnd,
-                        uID: 0xC1EE,
-                        uFlags: NIF_ICON | NIF_TIP | NIF_INFO,
-                        hIcon: icon,
-                        hBalloonIcon: icon,
-                        dwInfoFlags: NIIF_USER | NIIF_LARGE_ICON,
-                        ..Default::default()
-                    };
-                    copy_utf16_fixed("CineeCatch 妙捕", &mut nid.szTip);
-                    copy_utf16_fixed(&title, &mut nid.szInfoTitle);
-                    copy_utf16_fixed(&body, &mut nid.szInfo);
-                    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-                    std::thread::sleep(Duration::from_millis(5200));
-                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                    }
+                    icon_added = false;
+                    continue;
                 }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            rx.recv()
+        };
+
+        let Ok((title, body)) = next_item else {
+            break;
+        };
+        if hwnd.0.is_null() {
+            continue;
+        }
+
+        unsafe {
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: uid,
+                uFlags: NIF_ICON | NIF_TIP | NIF_INFO,
+                hIcon: icon,
+                hBalloonIcon: icon,
+                dwInfoFlags: NIIF_USER | NIIF_LARGE_ICON,
+                ..Default::default()
+            };
+            copy_utf16_fixed(brand_zh, &mut nid.szTip);
+            copy_utf16_fixed(&title, &mut nid.szInfoTitle);
+            copy_utf16_fixed(&body, &mut nid.szInfo);
+            let op = if icon_added { NIM_MODIFY } else { NIM_ADD };
+            let ok = Shell_NotifyIconW(op, &nid).as_bool();
+            if ok {
+                icon_added = true;
+            } else if icon_added {
+                // Explorer restarted -> re-add icon cleanly
+                icon_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
             }
         }
-        std::thread::sleep(Duration::from_millis(220));
+        std::thread::sleep(Duration::from_millis(260));
+    }
+
+    if icon_added && !hwnd.0.is_null() {
+        unsafe {
+            let del_nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: uid,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &del_nid);
+        }
     }
 }
 
@@ -4715,10 +4898,46 @@ async fn handle_file_upload(
             (remote_addr.ip().to_string(), sp, batch_id.clone()),
         );
     }
-    state
-        .incoming_progress
-        .write()
-        .insert(transfer_id.clone(), (written, total_bytes, 0, false));
+    state.incoming_progress.write().insert(
+        transfer_id.clone(),
+        LanIncomingProgress {
+            written,
+            total: total_bytes,
+            speed_bps: 0,
+            done: false,
+            file_name: safe_name.clone(),
+            batch_id: batch_id.clone(),
+            batch_index,
+            batch_total,
+        },
+    );
+    // v0.49.0 Item #3: Emit immediate initial incoming progress BEFORE reading stream so even fast/tiny
+    // files inside multi-file directories ALWAYS stay strictly synchronized with Sender!
+    if !is_auto_clip_file {
+        let init_pct = if total_bytes > 0 {
+            (written as f32 / total_bytes as f32 * 99.0).min(99.0)
+        } else {
+            0.0
+        };
+        let _ = state.app_handle.emit(
+            "p2p://progress",
+            TransferProgressPayload {
+                transfer_id: transfer_id.clone(),
+                file_name: safe_name.clone(),
+                direction: "incoming".to_string(),
+                transferred_bytes: written,
+                total_bytes,
+                percent: init_pct,
+                speed_bps: 0,
+                status: "transferring".to_string(),
+                batch_id: batch_id.clone(),
+                batch_index,
+                batch_total,
+                channel_label: Some("局域网直连".to_string()),
+                status_detail: None,
+            },
+        );
+    }
     let mut stream = body.into_data_stream();
     let initial_resume_written = written;
     let started = Instant::now();
@@ -4824,10 +5043,19 @@ async fn handle_file_upload(
                         let elapsed_now = started.elapsed().as_secs_f64().max(0.05);
                         let delta_written = written.saturating_sub(initial_resume_written);
                         let speed_now = (delta_written as f64 / elapsed_now) as u64;
-                        state
-                            .incoming_progress
-                            .write()
-                            .insert(transfer_id.clone(), (written, total_bytes, speed_now, false));
+                        state.incoming_progress.write().insert(
+                            transfer_id.clone(),
+                            LanIncomingProgress {
+                                written,
+                                total: total_bytes,
+                                speed_bps: speed_now,
+                                done: false,
+                                file_name: safe_name.clone(),
+                                batch_id: batch_id.clone(),
+                                batch_index,
+                                batch_total,
+                            },
+                        );
 
                         if !is_auto_clip_file && last_emit.elapsed() >= Duration::from_millis(120) {
                             let percent = if total_bytes > 0 {
@@ -5034,10 +5262,19 @@ async fn handle_file_upload(
     } else {
         let elapsed = started.elapsed().as_secs_f64().max(0.05);
         let final_speed = (written as f64 / elapsed) as u64;
-        state
-            .incoming_progress
-            .write()
-            .insert(transfer_id.clone(), (written, written.max(total_bytes), final_speed, true));
+        state.incoming_progress.write().insert(
+            transfer_id.clone(),
+            LanIncomingProgress {
+                written,
+                total: written.max(total_bytes),
+                speed_bps: final_speed,
+                done: true,
+                file_name: safe_name.clone(),
+                batch_id: batch_id.clone(),
+                batch_index,
+                batch_total,
+            },
+        );
         let cleanup_state = state.clone();
         let cleanup_tid = transfer_id.clone();
         tauri::async_runtime::spawn(async move {
@@ -5098,6 +5335,7 @@ async fn handle_file_upload(
 
         state.push_or_merge_file_history(
             batch_id,
+            batch_total,
             "incoming",
             &sender_name,
             &safe_name,
@@ -5946,6 +6184,29 @@ pub async fn send_file_to_peer_with_target(
         }
     }
 
+    // v0.49.0 Item #3: Emit immediate initial outgoing LAN progress (even when resume_offset==0)
+    // so Sender & Receiver start their bars at the exact same moment!
+    if !is_auto_sync && resume_offset == 0 {
+        let _ = p2p.app_handle.emit(
+            "p2p://progress",
+            TransferProgressPayload {
+                transfer_id: transfer_id.clone(),
+                file_name: file_name.clone(),
+                direction: "outgoing".to_string(),
+                transferred_bytes: 0,
+                total_bytes,
+                percent: 0.0,
+                speed_bps: 0,
+                status: "transferring".to_string(),
+                batch_id: batch_id.clone(),
+                batch_index,
+                batch_total,
+                channel_label: Some("局域网直连".to_string()),
+                status_detail: None,
+            },
+        );
+    }
+
     let mut ctrl_rx = p2p.register_control(&transfer_id);
     p2p.active_lan_remotes.write().insert(
         transfer_id.clone(),
@@ -6249,6 +6510,42 @@ pub async fn send_file_to_peer_with_target(
                     let _ = poll_stop_tx.send(true);
                     p2p.remove_control(&transfer_id);
                     p2p.active_lan_remotes.write().remove(&transfer_id);
+                    // v0.49.0 Item #3: Clean BOTH Sender & Receiver immediately on LAN failure so zero phantom bar lingers!
+                    let _ = p2p.app_handle.emit(
+                        "p2p://progress",
+                        TransferProgressPayload {
+                            transfer_id: transfer_id.clone(),
+                            file_name: file_name.clone(),
+                            direction: "outgoing".to_string(),
+                            transferred_bytes: 0,
+                            total_bytes,
+                            percent: 0.0,
+                            speed_bps: 0,
+                            status: "cancelled".to_string(),
+                            batch_id: None,
+                            batch_index,
+                            batch_total,
+                            channel_label: Some("局域网直连".to_string()),
+                            status_detail: None,
+                        },
+                    );
+                    let control_url = format!("http://{}:{}/api/v1/control/{}", ip, port, transfer_id);
+                    let stop_auth = auth_tok.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let mut r = shared_lan_http_client()
+                            .post(&control_url)
+                            .timeout(Duration::from_millis(800));
+                        if !stop_auth.is_empty() {
+                            r = r.header("x-cinee-auth", stop_auth);
+                        }
+                        let _ = r
+                            .json(&RemoteControlRequest {
+                                action: "stop".to_string(),
+                                batch_id: None,
+                            })
+                            .send()
+                            .await;
+                    });
                     format!("文件传输失败: {}", e)
                 })?;
             }
@@ -6284,6 +6581,24 @@ pub async fn send_file_to_peer_with_target(
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
+        let _ = p2p.app_handle.emit(
+            "p2p://progress",
+            TransferProgressPayload {
+                transfer_id: transfer_id.clone(),
+                file_name: file_name.clone(),
+                direction: "outgoing".to_string(),
+                transferred_bytes: 0,
+                total_bytes,
+                percent: 0.0,
+                speed_bps: 0,
+                status: "cancelled".to_string(),
+                batch_id: None,
+                batch_index,
+                batch_total,
+                channel_label: Some("局域网直连".to_string()),
+                status_detail: None,
+            },
+        );
         return Err(format!("对方拒绝接收文件 ({}): {}", status, text));
     }
 
@@ -6353,6 +6668,7 @@ pub async fn send_file_to_peer_with_target(
 
         p2p.push_or_merge_file_history(
             batch_id,
+            batch_total,
             "outgoing",
             peer_name,
             &file_name,
@@ -8218,7 +8534,7 @@ fn open_ios_files_app_folder(
             let bookmarks = load_ios_bookmarks(&app_handle);
             let mut resolved_fs_path: Option<String> = None;
 
-            for key in ["save_dir", "icloud_downloads"] {
+            for key in ["save_dir", "icloud_downloads", "icloud_documents"] {
                 if let Some((bm_path, b64)) = bookmarks.get(key) {
                     let norm_bm = bm_path
                         .trim_end_matches('/')

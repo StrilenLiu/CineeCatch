@@ -71,6 +71,7 @@ import {
   getAppLogs,
   getCacheStats,
   getOcrCapabilities,
+  iosGetIcloudDocumentsBookmark,
   iosGetIcloudDownloadsBookmark,
   iosPickFolderWithBookmark,
   IS_CINEEDROP,
@@ -206,6 +207,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   >([]);
   const [newSubdirName, setNewSubdirName] = useState("");
   const [iosIcloudDownloadsPath, setIosIcloudDownloadsPath] = useState<string | null>(null);
+  const [iosIcloudDocumentsPath, setIosIcloudDocumentsPath] = useState<string | null>(null);
 
   // Diagnostic Logs Viewer modal (Item #4 + v0.42.0 Item #16 filter pills + v0.43.0 Item #3 sort toggle)
   const [showLogsModal, setShowLogsModal] = useState(false);
@@ -370,6 +372,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (platform.os === "ios") {
       iosGetIcloudDownloadsBookmark()
         .then((p) => setIosIcloudDownloadsPath(p))
+        .catch(() => {});
+      iosGetIcloudDocumentsBookmark()
+        .then((p) => setIosIcloudDocumentsPath(p))
         .catch(() => {});
     }
     // Live subscribe to cloud://status so "连接节点中..." immediately updates to "已连接 · 实时检测中"! (Item #17)
@@ -607,6 +612,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const handleBindIosIcloudDocuments = async () => {
+    try {
+      const picked = await iosPickFolderWithBookmark("icloud_documents");
+      if (picked) {
+        setIosIcloudDocumentsPath(picked);
+        onToast(
+          form.language === "zh"
+            ? "已永久授权 iCloud 云盘文档目录，后续收到「默认目录」文件将自动静默直存至 iCloud 文稿！"
+            : "Authorized iCloud Documents folder — future Default Folder transfers will save directly to iCloud Drive Documents!",
+          "success"
+        );
+      }
+    } catch (err) {
+      onToast(String(err), "error");
+    }
+  };
+
   const handleCreateMobileSubdir = () => {
     const clean = newSubdirName.trim().replace(/[/\\:*?"<>|]/g, "_");
     if (!clean) return;
@@ -676,7 +698,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.48.0)
+            (v0.49.0)
           </h3>
         </div>
 
@@ -2049,40 +2071,75 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </label>
 
-            {/* iOS One-Time Security-Scoped Bookmark for Silent iCloud Drive -> Downloads writes (v0.44.0 Item #13: compact title + clean non-wrapping row) */}
+            {/* iOS One-Time Security-Scoped Bookmarks for Silent iCloud Drive -> Downloads & Documents writes (v0.44.0 Item #13 + v0.49.0 Item #6) */}
             {platform.os === "ios" && (
-              <div className="ios-icloud-settings-card">
-                <div className="ios-icloud-settings-head">
-                  <span className="ios-icloud-settings-title">
-                    {form.language === "zh"
-                      ? "iCloud云盘下载目录授权"
-                      : "iCloud Downloads Access"}
-                  </span>
-                  <button
-                    className="btn btn-sm btn-primary btn-pill"
-                    style={{ flexShrink: 0, whiteSpace: "nowrap" }}
-                    onClick={handleBindIosIcloudDownloads}
-                  >
-                    <FolderOpen size={13} />{" "}
+              <>
+                <div className="ios-icloud-settings-card">
+                  <div className="ios-icloud-settings-head">
+                    <span className="ios-icloud-settings-title">
+                      {form.language === "zh"
+                        ? "iCloud云盘下载目录授权"
+                        : "iCloud Downloads Access"}
+                    </span>
+                    <button
+                      className="btn btn-sm btn-primary btn-pill"
+                      style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+                      onClick={handleBindIosIcloudDownloads}
+                    >
+                      <FolderOpen size={13} />{" "}
+                      {iosIcloudDownloadsPath
+                        ? form.language === "zh"
+                          ? "重新选择"
+                          : "Change"
+                        : form.language === "zh"
+                        ? "绑定目录"
+                        : "Bind"}
+                    </button>
+                  </div>
+                  <div className="field-hint-mini ios-icloud-settings-path">
                     {iosIcloudDownloadsPath
                       ? form.language === "zh"
-                        ? "重新选择"
-                        : "Change"
+                        ? `已授权：${iosIcloudDownloadsPath}`
+                        : `Authorized: ${iosIcloudDownloadsPath}`
                       : form.language === "zh"
-                      ? "绑定目录"
-                      : "Bind"}
-                  </button>
+                      ? "选择一次「iCloud云盘 → 下载」，后续收到下载目录文件自动直存"
+                      : "Pick iCloud Drive → Downloads once for automatic silent saving"}
+                  </div>
                 </div>
-                <div className="field-hint-mini ios-icloud-settings-path">
-                  {iosIcloudDownloadsPath
-                    ? form.language === "zh"
-                      ? `已授权：${iosIcloudDownloadsPath}`
-                      : `Authorized: ${iosIcloudDownloadsPath}`
-                    : form.language === "zh"
-                    ? "选择一次「iCloud云盘 → 下载」，后续收到下载目录文件自动直存"
-                    : "Pick iCloud Drive → Downloads once for automatic silent saving"}
+
+                <div className="ios-icloud-settings-card" style={{ marginTop: 8 }}>
+                  <div className="ios-icloud-settings-head">
+                    <span className="ios-icloud-settings-title">
+                      {form.language === "zh"
+                        ? "iCloud云盘文档目录授权"
+                        : "iCloud Documents Access"}
+                    </span>
+                    <button
+                      className="btn btn-sm btn-primary btn-pill"
+                      style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+                      onClick={handleBindIosIcloudDocuments}
+                    >
+                      <FolderOpen size={13} />{" "}
+                      {iosIcloudDocumentsPath
+                        ? form.language === "zh"
+                          ? "重新选择"
+                          : "Change"
+                        : form.language === "zh"
+                        ? "绑定目录"
+                        : "Bind"}
+                    </button>
+                  </div>
+                  <div className="field-hint-mini ios-icloud-settings-path">
+                    {iosIcloudDocumentsPath
+                      ? form.language === "zh"
+                        ? `已授权：${iosIcloudDocumentsPath}`
+                        : `Authorized: ${iosIcloudDocumentsPath}`
+                      : form.language === "zh"
+                      ? "选择一次「iCloud云盘 → 文稿」，后续收到默认目录文件自动直存"
+                      : "Pick iCloud Drive → Documents once for direct Default Folder saving"}
+                  </div>
                 </div>
-              </div>
+              </>
             )}
 
             <div className="toggle-stack" style={{ marginTop: 10 }}>
@@ -2648,7 +2705,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
 
-                <div className="action-btn-group" style={{ marginTop: 10 }}>
+                <div className="btn-group-equal-3" style={{ marginTop: 10 }}>
                   <button
                     className="btn btn-sm btn-secondary"
                     onClick={() => handleShareToPhonePortal("text")}

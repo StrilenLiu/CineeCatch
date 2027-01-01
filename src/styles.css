@@ -6970,31 +6970,18 @@ body.app-hidden .overlay-toolbar-flowing {
 }
 
 [data-flavor="cineedrop"] .btn-primary {
-  background: linear-gradient(
-    135deg,
-    #22d39b 0%,
-    #16c7cf 26%,
-    #0fa5e9 56%,
-    #2568eb 84%,
-    #3d52e6 100%
-  ) !important;
-  box-shadow: 0 3px 10px var(--accent-glow);
+  background: linear-gradient(135deg, #17c8be 0%, #0ea5e9 100%) !important;
+  box-shadow: 0 2px 8px var(--accent-glow);
 }
 
 [data-flavor="cineedrop"] .ios-toggle.on {
-  background: linear-gradient(
-    135deg,
-    #22d39b 0%,
-    #1ed8c8 30%,
-    #0fa5e9 65%,
-    #2568eb 100%
-  ) !important;
+  background: linear-gradient(135deg, #17c8be 0%, #0ea5e9 100%) !important;
 }
 
 [data-flavor="cineedrop"] .live-clipboard-zone {
   background: linear-gradient(
     135deg,
-    rgba(34, 211, 155, 0.08),
+    rgba(20, 212, 176, 0.08),
     rgba(37, 104, 235, 0.07)
   );
 }
@@ -7017,11 +7004,11 @@ body.app-hidden .overlay-toolbar-flowing {
 }
 
 [data-flavor="cineedrop"] .custom-stroke-fill {
-  background: linear-gradient(90deg, #65e27a, #22d39b, #0fa5e9, #2568eb, #4353e8);
+  background: linear-gradient(90deg, #14d4b0, #0fa5e9, #2568eb);
 }
 
 [data-flavor="cineedrop"] .queue-preempt-ribbon {
-  background: linear-gradient(135deg, #22d39b 0%, #0fa5e9 52%, #3d52e6 100%);
+  background: linear-gradient(135deg, #17c8be 0%, #0ea5e9 100%);
 }
 
 [data-flavor="cineedrop"] .speed-pill,
@@ -7038,37 +7025,33 @@ body.app-hidden .overlay-toolbar-flowing {
   background: rgba(15, 165, 233, 0.1);
 }
 
-/* Flowing borders in CineeDrop (v0.48.0 Item #3):
-   Expanded wide-spectrum seamless palindrome: 黄绿/翠绿 (#65e27a -> #22d39b) -> 青绿 (#1ed8c8) -> 青蓝 (#0fa5e9) -> 蓝 (#2568eb) -> 深蓝 (#1d4ed8) -> 偏蓝紫 (#4353e8) */
+/* Flowing borders in CineeDrop (v0.49.0 Item #1):
+   Refined ocean spectrum without gaudy yellow-green: slightly emerald-leaning teal (#14d4b0) -> teal (#1ed8c8) -> cyan-blue (#0fa5e9) -> blue (#2568eb) -> deep blue (#1d4ed8) -> subtle blue-indigo (#4353e8) */
 [data-flavor="cineedrop"] .flowing-active-border {
   background-image: linear-gradient(var(--bg-surface-solid), var(--bg-surface-solid)),
     linear-gradient(
       90deg,
-      #65e27a 0%,
-      #22d39b 4.167%,
-      #1ed8c8 8.333%,
-      #0fa5e9 12.5%,
-      #2568eb 16.667%,
-      #1d4ed8 20.833%,
+      #14d4b0 0%,
+      #1ed8c8 5%,
+      #0fa5e9 10%,
+      #2568eb 15%,
+      #1d4ed8 20%,
       #4353e8 25%,
-      #1d4ed8 29.167%,
-      #2568eb 33.333%,
-      #0fa5e9 37.5%,
-      #1ed8c8 41.667%,
-      #22d39b 45.833%,
-      #65e27a 50%,
-      #22d39b 54.167%,
-      #1ed8c8 58.333%,
-      #0fa5e9 62.5%,
-      #2568eb 66.667%,
-      #1d4ed8 70.833%,
+      #1d4ed8 30%,
+      #2568eb 35%,
+      #0fa5e9 40%,
+      #1ed8c8 45%,
+      #14d4b0 50%,
+      #1ed8c8 55%,
+      #0fa5e9 60%,
+      #2568eb 65%,
+      #1d4ed8 70%,
       #4353e8 75%,
-      #1d4ed8 79.167%,
-      #2568eb 83.333%,
-      #0fa5e9 87.5%,
-      #1ed8c8 91.667%,
-      #22d39b 95.833%,
-      #65e27a 100%
+      #1d4ed8 80%,
+      #2568eb 85%,
+      #0fa5e9 90%,
+      #1ed8c8 95%,
+      #14d4b0 100%
     ) !important;
 }
 
@@ -7076,31 +7059,27 @@ body.app-hidden .overlay-toolbar-flowing {
   background-image: linear-gradient(var(--bg-elevated), var(--bg-elevated)),
     linear-gradient(
       90deg,
-      #65e27a 0%,
-      #22d39b 4.167%,
-      #1ed8c8 8.333%,
-      #0fa5e9 12.5%,
-      #2568eb 16.667%,
-      #1d4ed8 20.833%,
+      #14d4b0 0%,
+      #1ed8c8 5%,
+      #0fa5e9 10%,
+      #2568eb 15%,
+      #1d4ed8 20%,
       #4353e8 25%,
-      #1d4ed8 29.167%,
-      #2568eb 33.333%,
-      #0fa5e9 37.5%,
-      #1ed8c8 41.667%,
-      #22d39b 45.833%,
-      #65e27a 50%,
-      #22d39b 54.167%,
-      #1ed8c8 58.333%,
-      #0fa5e9 62.5%,
-      #2568eb 66.667%,
-      #1d4ed8 70.833%,
+      #1d4ed8 30%,
+      #2568eb 35%,
+      #0fa5e9 40%,
+      #1ed8c8 45%,
+      #14d4b0 50%,
+      #1ed8c8 55%,
+      #0fa5e9 60%,
+      #2568eb 65%,
+      #1d4ed8 70%,
       #4353e8 75%,
-      #1d4ed8 79.167%,
-      #2568eb 83.333%,
-      #0fa5e9 87.5%,
-      #1ed8c8 91.667%,
-      #22d39b 95.833%,
-      #65e27a 100%
+      #1d4ed8 80%,
+      #2568eb 85%,
+      #0fa5e9 90%,
+      #1ed8c8 95%,
+      #14d4b0 100%
     ) !important;
 }
 
@@ -7108,31 +7087,27 @@ body.app-hidden .overlay-toolbar-flowing {
   background-image: linear-gradient(var(--bg-elevated), var(--bg-elevated)),
     linear-gradient(
       90deg,
-      #65e27a 0%,
-      #22d39b 4.167%,
-      #1ed8c8 8.333%,
-      #0fa5e9 12.5%,
-      #2568eb 16.667%,
-      #1d4ed8 20.833%,
+      #14d4b0 0%,
+      #1ed8c8 5%,
+      #0fa5e9 10%,
+      #2568eb 15%,
+      #1d4ed8 20%,
       #4353e8 25%,
-      #1d4ed8 29.167%,
-      #2568eb 33.333%,
-      #0fa5e9 37.5%,
-      #1ed8c8 41.667%,
-      #22d39b 45.833%,
-      #65e27a 50%,
-      #22d39b 54.167%,
-      #1ed8c8 58.333%,
-      #0fa5e9 62.5%,
-      #2568eb 66.667%,
-      #1d4ed8 70.833%,
+      #1d4ed8 30%,
+      #2568eb 35%,
+      #0fa5e9 40%,
+      #1ed8c8 45%,
+      #14d4b0 50%,
+      #1ed8c8 55%,
+      #0fa5e9 60%,
+      #2568eb 65%,
+      #1d4ed8 70%,
       #4353e8 75%,
-      #1d4ed8 79.167%,
-      #2568eb 83.333%,
-      #0fa5e9 87.5%,
-      #1ed8c8 91.667%,
-      #22d39b 95.833%,
-      #65e27a 100%
+      #1d4ed8 80%,
+      #2568eb 85%,
+      #0fa5e9 90%,
+      #1ed8c8 95%,
+      #14d4b0 100%
     ) !important;
 }
 
@@ -7145,38 +7120,53 @@ body.app-hidden .overlay-toolbar-flowing {
     linear-gradient(90deg, #f59e0b 0%, #fbbf24 50%, #f59e0b 100%) !important;
 }
 
-/* Flowing progress bar fill in CineeDrop: matching wide seamless 黄绿/翠绿 -> 青绿 -> 青蓝 -> 蓝 -> 深蓝 -> 偏蓝紫 */
+/* Flowing progress bar fill in CineeDrop (v0.49.0 Item #1): refined emerald-teal -> cyan-blue -> blue -> deep-blue -> subtle blue-indigo */
 [data-flavor="cineedrop"] .prog-fill::after,
 [data-flavor="cineedrop"] .prog-fill-flowing::after,
 [data-flavor="cineedrop"] .prog-fill-batch::after {
   background: linear-gradient(
     90deg,
-    #65e27a 0%,
-    #22d39b 4.167%,
-    #1ed8c8 8.333%,
-    #0fa5e9 12.5%,
-    #2568eb 16.667%,
-    #1d4ed8 20.833%,
+    #14d4b0 0%,
+    #1ed8c8 5%,
+    #0fa5e9 10%,
+    #2568eb 15%,
+    #1d4ed8 20%,
     #4353e8 25%,
-    #1d4ed8 29.167%,
-    #2568eb 33.333%,
-    #0fa5e9 37.5%,
-    #1ed8c8 41.667%,
-    #22d39b 45.833%,
-    #65e27a 50%,
-    #22d39b 54.167%,
-    #1ed8c8 58.333%,
-    #0fa5e9 62.5%,
-    #2568eb 66.667%,
-    #1d4ed8 70.833%,
+    #1d4ed8 30%,
+    #2568eb 35%,
+    #0fa5e9 40%,
+    #1ed8c8 45%,
+    #14d4b0 50%,
+    #1ed8c8 55%,
+    #0fa5e9 60%,
+    #2568eb 65%,
+    #1d4ed8 70%,
     #4353e8 75%,
-    #1d4ed8 79.167%,
-    #2568eb 83.333%,
-    #0fa5e9 87.5%,
-    #1ed8c8 91.667%,
-    #22d39b 95.833%,
-    #65e27a 100%
+    #1d4ed8 80%,
+    #2568eb 85%,
+    #0fa5e9 90%,
+    #1ed8c8 95%,
+    #14d4b0 100%
   );
+}
+
+/* v0.49.0 Item #4: Strictly equal-width & equal-height square button groups in modal footers (Unified File Browser, Settings, etc.) */
+.unified-browser-footer-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(120px, 1fr));
+  gap: 8px;
+  align-items: stretch;
+  flex-shrink: 0;
+}
+
+.unified-browser-footer-actions .btn {
+  width: 100%;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 14px;
+  box-sizing: border-box;
+  justify-content: center;
+  white-space: nowrap;
 }
 
 [data-flavor="cineedrop"] button.btn-primary.sync-wide-std-btn.drop-active,

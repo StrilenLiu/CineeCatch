@@ -1125,7 +1125,7 @@ export async function iosBeginBackgroundKeepalive(): Promise<void> {
 }
 
 export async function iosPickFolderWithBookmark(
-  purpose: "save_dir" | "icloud_downloads"
+  purpose: "save_dir" | "icloud_downloads" | "icloud_documents"
 ): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   try {
@@ -1141,6 +1141,15 @@ export async function iosGetIcloudDownloadsBookmark(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   try {
     return await invoke<string | null>("ios_get_icloud_downloads_bookmark");
+  } catch {
+    return null;
+  }
+}
+
+export async function iosGetIcloudDocumentsBookmark(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string | null>("ios_get_icloud_documents_bookmark");
   } catch {
     return null;
   }

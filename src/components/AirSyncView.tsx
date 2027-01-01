@@ -74,8 +74,6 @@ import {
   copyTextToClipboard,
   expandPathsRecursive,
   expandPathsWithRel,
-  iosGetIcloudDownloadsBookmark,
-  iosPickFolderWithBookmark,
   IS_CINEEDROP,
   isTauriRuntime,
   openFileFolder,
@@ -464,7 +462,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   );
   const [peers, setPeers] = useState<PeerDevice[]>([]);
   const [refreshing, setRefreshing] = useState(false);
-  const [iosIcloudBound, setIosIcloudBound] = useState<string | null>(null);
   const [progCtxMenu, setProgCtxMenu] = useState<{
     x: number;
     y: number;
@@ -947,14 +944,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
   };
 
   useEffect(() => {
-    if (platform.os === "ios") {
-      iosGetIcloudDownloadsBookmark()
-        .then((p) => setIosIcloudBound(p))
-        .catch(() => {});
-    }
-  }, [platform.os]);
-
-  useEffect(() => {
     refreshStatus().then(() => {});
     // v0.36.0 Item #9: Real-time push events drive all updates; gentle 15s fallback ONLY when window & tab are visible!
     const timer = window.setInterval(() => {
@@ -1129,10 +1118,27 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           }
         }
         setActiveTransfers((prev) => {
-          if (!prev[tid]) return prev;
           const next = { ...prev };
-          delete next[tid];
-          return next;
+          let changed = false;
+          if (next[tid]) {
+            delete next[tid];
+            changed = true;
+          }
+          // v0.49.0 Item #3: Also evict any stale completed bridge row from the same (direction, batch_id)
+          // so a failed folder batch never leaves a lingering 100% progress card!
+          if (prog.batch_id) {
+            for (const [oldId, oldP] of Object.entries(next)) {
+              if (
+                oldP.direction === prog.direction &&
+                oldP.batch_id === prog.batch_id &&
+                (oldP.status === "completed" || oldP.percent >= 100)
+              ) {
+                delete next[oldId];
+                changed = true;
+              }
+            }
+          }
+          return changed ? next : prev;
         });
       } else if (prog.status === "completed" || prog.percent >= 100) {
         resumeFloorByFileRef.current.delete(tid);
@@ -1181,10 +1187,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
           };
           return next;
         });
-        // v0.37.0 Item #6 + v0.47.0 Item #5: Keep ONLY the single latest completed subfile as a seamless non-flicker
-        // bridge while waiting for file k+1; if another file in the same batch is already transferring, clear promptly!
+        // v0.37.0 Item #6 + v0.47.0 Item #5 + v0.49.0 Item #3: Keep ONLY the single latest completed subfile as a seamless
+        // non-flicker bridge while waiting for file k+1 (45s grace covers multi-file retries without Receiver disappearing!).
         const clearDelayMs =
-          hasMoreInBatch && !hasOtherActiveInSameBatch ? 12000 : 500;
+          hasMoreInBatch && !hasOtherActiveInSameBatch ? 45000 : 500;
         setTimeout(() => {
           setActiveTransfers((prev) => {
             if (!prev[tid]) return prev;
@@ -2663,6 +2669,9 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
         const results = await Promise.allSettled(
           targetList.map((tgt) =>
             sendAllFilesToOneTarget(tgt).catch((err) => {
+              // v0.49.0 Item #3: Notify Receiver immediately on fatal target failure so it never hangs with a stale batch bar!
+              const failedBid = `${batchBase}::${tgt.deviceId}`;
+              cancelActiveTransfer(activeOutgoingTransferIdRef.current || failedBid, failedBid).catch(() => {});
               setMultiDeviceBatch((mb) => {
                 if (!mb || !mb.devices[tgt.deviceId]) return mb;
                 return {
@@ -2723,6 +2732,13 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       const isPreempt = preemptingFlagRef.current;
       const isCancelled = msg.includes("停止") || msg.includes("cancel");
       if (!isPreempt && !isCancelled) {
+        // v0.49.0 Item #3: Ensure Receiver immediately clears any waiting batch card when Sender aborts!
+        if (primaryBatchId) {
+          cancelActiveTransfer(
+            activeOutgoingTransferIdRef.current || primaryBatchId,
+            primaryBatchId
+          ).catch(() => {});
+        }
         const remaining = files.slice(currentIdx);
         setRetryJob({
           kind: "files",
@@ -3931,50 +3947,6 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
             <strong>{t.sync.targetDirTitle}</strong>
           </span>
           <div className="target-dir-header-actions">
-            {platform.os === "ios" && (
-              <button
-                className={`btn btn-sm btn-outline btn-pill target-dir-add-btn ios-icloud-hdr-btn ${
-                  iosIcloudBound ? "bound" : ""
-                }`}
-                title={
-                  iosIcloudBound
-                    ? `iCloud: ${iosIcloudBound}`
-                    : lang === "zh"
-                    ? "授权一次「iCloud 云盘 → 下载」目录，后续收到下载目录文件将全自动直存"
-                    : "Authorize iCloud Drive → Downloads once for silent auto-save"
-                }
-                onClick={async () => {
-                  try {
-                    const p = await iosPickFolderWithBookmark("icloud_downloads");
-                    if (p) {
-                      setIosIcloudBound(p);
-                      onToast(
-                        lang === "zh"
-                          ? "已绑定 iCloud 云盘下载目录，后续收到文件将自动直存！"
-                          : "Bound iCloud Drive Downloads folder!",
-                        "success"
-                      );
-                    }
-                  } catch (err) {
-                    if (!String(err).includes("CANCELLED")) {
-                      onToast(String(err), "error");
-                    }
-                  }
-                }}
-              >
-                <Cloud size={12} />
-                <span className="ios-icloud-prefix">iCloud</span>
-                <span>
-                  {iosIcloudBound
-                    ? lang === "zh"
-                      ? "已授权"
-                      : "OK"
-                    : lang === "zh"
-                    ? "授权"
-                    : "Bind"}
-                </span>
-              </button>
-            )}
             <button
               className="btn btn-sm btn-outline btn-pill target-dir-add-btn"
               onClick={() => setAddingTargetDir((v) => !v)}
@@ -5103,15 +5075,14 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <defs>
                 {IS_CINEEDROP ? (
                   <linearGradient id="ccDashGrad" x1="-100%" y1="0%" x2="100%" y2="0%">
-                    <stop offset="0%" stopColor="#65e27a" />
-                    <stop offset="14%" stopColor="#22d39b" />
-                    <stop offset="28%" stopColor="#1ed8c8" />
-                    <stop offset="44%" stopColor="#0fa5e9" />
-                    <stop offset="58%" stopColor="#2568eb" />
-                    <stop offset="70%" stopColor="#4353e8" />
-                    <stop offset="84%" stopColor="#0fa5e9" />
-                    <stop offset="93%" stopColor="#22d39b" />
-                    <stop offset="100%" stopColor="#65e27a" />
+                    <stop offset="0%" stopColor="#14d4b0" />
+                    <stop offset="18%" stopColor="#1ed8c8" />
+                    <stop offset="36%" stopColor="#0fa5e9" />
+                    <stop offset="52%" stopColor="#2568eb" />
+                    <stop offset="68%" stopColor="#1d4ed8" />
+                    <stop offset="82%" stopColor="#4353e8" />
+                    <stop offset="91%" stopColor="#0fa5e9" />
+                    <stop offset="100%" stopColor="#14d4b0" />
                     <animate attributeName="x1" values="-100%;0%;-100%" dur="4.2s" repeatCount="indefinite" />
                     <animate attributeName="x2" values="100%;200%;100%" dur="4.2s" repeatCount="indefinite" />
                   </linearGradient>

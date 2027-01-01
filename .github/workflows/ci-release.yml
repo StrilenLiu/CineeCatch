@@ -175,7 +175,7 @@ jobs:
           npx tauri ios init --ci
 
           # Apply vector SVG icon directly into iOS Assets.xcassets!
-          npx tauri icon src-tauri/icons/app-icon-mobile.svg
+          npx tauri icon src-tauri/icons/app-icon-mobile.png
           if [ -d "src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset" ]; then
             cp -f src-tauri/icons/ios/*.png src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/ || true
           fi
@@ -414,7 +414,7 @@ jobs:
           }
           EOF
           npx tauri android init --ci
-          npx tauri icon src-tauri/icons/app-icon-mobile.svg
+          npx tauri icon src-tauri/icons/app-icon-mobile.png
           # Apply safe WindowInsets padding + Android Share / Open-With content:// intake in MainActivity.kt (v0.45.0 Items #6 & #7)
           python3 -B src-tauri/android-helpers/patch_main_activity.py
           # Patch AndroidManifest.xml: enable usesCleartextTraffic (Huawei FLA-AL20 Android 9 WebView!), singleTask launchMode, & Share intents!

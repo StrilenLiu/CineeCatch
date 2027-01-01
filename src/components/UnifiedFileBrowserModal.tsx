@@ -478,7 +478,7 @@ export const UnifiedFileBrowserModal: React.FC<
               </button>
             )}
           </div>
-          <div className="action-btn-group">
+          <div className="unified-browser-footer-actions">
             <button className="btn btn-outline" onClick={onClose}>
               <X size={14} /> {isZh ? "取消" : "Cancel"}
             </button>

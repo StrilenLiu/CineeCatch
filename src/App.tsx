@@ -135,10 +135,10 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.48.0" or "CineeDrop v0.48.0" & expose data-lang / data-flavor
+  // Keep OS window title strictly "CineeCatch v0.49.0" or "CineeDrop v0.49.0" & expose data-lang / data-flavor
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = IS_CINEEDROP ? "CineeDrop v0.48.0" : "CineeCatch v0.48.0";
+      document.title = IS_CINEEDROP ? "CineeDrop v0.49.0" : "CineeCatch v0.49.0";
       document.documentElement.dataset.lang = lang;
       document.documentElement.dataset.flavor = IS_CINEEDROP
         ? "cineedrop"

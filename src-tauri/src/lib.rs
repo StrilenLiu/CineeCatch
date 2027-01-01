@@ -926,6 +926,7 @@ pub fn run() {
             p2p::list_mobile_save_dirs,
             p2p::ios_pick_folder_with_bookmark,
             p2p::ios_get_icloud_downloads_bookmark,
+            p2p::ios_get_icloud_documents_bookmark,
             p2p::p2p_update_settings,
             p2p::p2p_add_manual_peer,
             p2p::p2p_send_clipboard,

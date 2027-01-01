@@ -49,7 +49,31 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.48.0（当前版本 · 2027-01）</h4>
+                <h4>🚀 v0.49.0（当前版本 · 2027-01）</h4>
+                <ul>
+                  <li>
+                    <strong>发送方与接收方严格同步（根治多文件/多设备单边进度条与小文件卡顿）</strong>：① 彻底扩展 <code>TransferStatusSync</code> 双向实时协议，携带文件名、字节数、百分比、批次序号（<code>batch_index/batch_total</code>）与取消/报错状态，即使在通道协商初期或 <code>≤ 128 KB</code> 小文件应急通道下，接收方也会在 0 毫秒同步渲染与发送方完全一致的文件进度与底部总进度条；② 修复小文件（1~4 分片）在多设备并发时因 QoS 0 丢包及 <code>is_final_win</code> 超时未补发 <code>ChunkStart</code> 与数据分片导致 60 秒卡 0% 的根因——小文件与重传全部升级为 <strong>QoS 1</strong> 可靠投递，超时立即自愈补发，接收端缺失 <code>ChunkStart</code> 也会即时回执触发毫秒级补发；③ 局域网直传收发双方同步立即发出 0% 起始进度并强化中断联动清理，批次跨文件衔接容错延至 45 秒，彻底消除“一方还在传、另一方无进度”的割裂感。
+                  </li>
+                  <li>
+                    <strong>彻底修复 Windows 11 发送/接收文件完成后无系统通知横幅</strong>：针对非打包 Win32 应用在 Win11 下直接调用 WinRT <code>ToastNotificationManager</code> 易被静默吞掉的问题，改用原生可复用 <code>HWND_MESSAGE + Shell_NotifyIconW</code> 气泡通知引擎（带真实应用图标，通知结束后自动销毁无残留托盘图标，并自动按 <code>CineeCatch 妙捕</code> / <code>CineeDrop 妙传</code> 区分品牌与 AUMID），同时修复多文件批次按 <code>batch_total</code> 汇总，整批完成后精准弹出一次系统通知。
+                  </li>
+                  <li>
+                    <strong>精调 CineeDrop 妙传配色体系</strong>：移除上版偏花的亮黄绿/高饱和翠绿，改用更精致、微偏翠绿的青绿（<code>#14d4b0</code>）至青蓝、深蓝过渡用于彩色流动边框、进度条与虚线框；主功能蓝色按钮精简为纯粹扁平的青绿→青蓝两段微渐变（<code>#17c8be → #0ea5e9</code>），质感更清爽利落。
+                  </li>
+                  <li>
+                    <strong>统一同组方形按钮等宽对齐</strong>：将内置统一文件浏览器底部的「取消」与「确认添加」按钮改为严格等宽等高双列网格，同步补齐局域网扫码弹窗底部三按钮等宽布局。
+                  </li>
+                  <li>
+                    <strong>彻底修复 iOS 应用桌面图标白边问题</strong>：将 CineeCatch 与 CineeDrop 全套 18 种尺寸的 iOS AppIcon 重新从无透明满幅母图渲染为纯不透明 RGB 满铺 PNG（清除原先 52px 桌面圆角留白），让 iOS 系统直接裁切出边缘无缝的原生圆角图标。
+                  </li>
+                  <li>
+                    <strong>精简 iOS「对方接收保存目录」重复授权入口并新增「iCloud云盘文档目录授权」</strong>：删除主界面「对方接收保存目录」右侧与设置窗重复的 iCloud 授权按钮；在「软件设置」的「iCloud云盘下载目录授权」下方新增「iCloud云盘文档目录授权」，一次授权即可让 iOS「默认目录」与文稿传输静默直存至 <code>iCloud 云盘 → 文稿</code>。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.48.0</h4>
                 <ul>
                   <li>
                     <strong>新增桌面端「文件选择浏览器」切换选项（内置统一浏览器 / 系统原生浏览器 · 方案 B）</strong>：在「软件设置」中新增可切换参数并附详细悬停说明及使用文档——选择「内置统一浏览器」（Win/Linux 默认）可同窗混选文件与文件夹；选择「系统原生浏览器」（macOS 默认）时，macOS 直接呼出原生 Finder 混选窗，Windows / Linux 因系统弹窗限制点击按钮将弹出「选择文件 / 选择文件夹」两项快捷菜单分别直达系统原生浏览器。
@@ -934,7 +958,31 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.48.0 (Latest · Jan 2027)</h4>
+                <h4>🚀 v0.49.0 (Latest · Jan 2027)</h4>
+                <ul>
+                  <li>
+                    <strong>Strict Bidirectional Sender ↔ Receiver Synchronization &amp; Small-File Stall Fix</strong>: ① Expanded <code>TransferStatusSync</code> to carry filename, byte progress, percent, batch counters (<code>batch_index/batch_total</code>), pause/stall, cancel, and error states so the Receiver immediately renders matching file rows and the bottom Overall Progress bar even during initial route negotiation or <code>≤ 128 KB</code> MQTT small-file transfers; ② Fixed the multi-device small-file 60s stall bug where QoS 0 dropped 1-chunk folder files and final-window timeouts only resent <code>WindowSync</code>—small files (≤ 4 chunks) and all retries now use guaranteed <strong>QoS 1</strong> delivery with instant missing-start healing on both sides; ③ Synchronized LAN initial progress &amp; error/cancel propagation and raised inter-file bridge grace to 45s so neither side ever drops progress prematurely.
+                  </li>
+                  <li>
+                    <strong>Fixed Missing Windows 11 System Notifications</strong>: Replaced silent-dropped unpackaged WinRT toast calls with a native reusable <code>HWND_MESSAGE + Shell_NotifyIconW</code> notification engine (displaying the real CineeCatch / CineeDrop executable icon and auto-cleaning after 6.2s with zero leftover tray icon), dynamic brand/AUMID identity, and <code>batch_total</code>-aware batch coalescing so multi-file transfers fire one clean notification right upon batch completion.
+                  </li>
+                  <li>
+                    <strong>Refined CineeDrop Ocean-Teal Palette</strong>: Removed overly bright yellow-green / neon emerald stops; flowing borders, progress bars, and dashed frames now use a refined emerald-leaning teal (<code>#14d4b0</code>) through cyan-blue to deep blue, while primary action buttons use a crisp, flat 2-stop teal → cyan-blue gradient (<code>#17c8be → #0ea5e9</code>).
+                  </li>
+                  <li>
+                    <strong>Strict Equal-Width Square Button Groups</strong>: Made &quot;Cancel&quot; and &quot;Confirm Add&quot; in the Unified File Browser footer strictly equal-width &amp; equal-height via 2-column CSS grid, and unified the QR Portal action buttons into equal-width 3-column layout.
+                  </li>
+                  <li>
+                    <strong>Fixed iOS App Icon White Border</strong>: Regenerated all 18 iOS AppIcon sizes for both CineeCatch and CineeDrop as full-bleed opaque RGB PNGs directly from full-bleed mobile master artwork (eliminating the 52px white margin around the desktop squircle).
+                  </li>
+                  <li>
+                    <strong>Removed Duplicate iCloud Button &amp; Added iCloud Drive Documents Authorization on iOS</strong>: Removed the redundant iCloud button next to Peer Save Directory in AirSync, and added a dedicated <strong>iCloud Documents Access</strong> authorization card right below iCloud Downloads Access in Settings so Default Folder transfers on iOS can save directly into <code>iCloud Drive → Documents</code>.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.48.0</h4>
                 <ul>
                   <li>
                     <strong>Configurable Desktop File Picker Browser Mode (Built-in Unified vs. System Native Option B)</strong>: Added a File Picker Browser setting (with detailed hover tooltip and User Guide notes) letting desktop users choose between the Built-in Unified Browser (default on Windows/Linux, mixing files &amp; folders in one window) and the System Native Browser (default on macOS; pops a clean 2-item &quot;Select Files / Select Folders&quot; quick menu on Windows &amp; Linux due to OS dialog limitations).

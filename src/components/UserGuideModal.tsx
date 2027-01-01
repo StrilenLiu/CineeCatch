@@ -208,7 +208,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. 软件与作者信息</h4>
                 <p>
-                  <strong>软件名称</strong>：{IS_CINEEDROP ? "CineeDrop 妙传" : "CineeCatch 妙捕"} v0.48.0 · 开源协议：GPL-3.0
+                  <strong>软件名称</strong>：{IS_CINEEDROP ? "CineeDrop 妙传" : "CineeCatch 妙捕"} v0.49.0 · 开源协议：GPL-3.0
                   License
                 </p>
                 <p>
@@ -420,7 +420,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. Credits & Author</h4>
                 <p>
-                  <strong>Application</strong>: {IS_CINEEDROP ? "CineeDrop" : "CineeCatch"} v0.48.0 · License:
+                  <strong>Application</strong>: {IS_CINEEDROP ? "CineeDrop" : "CineeCatch"} v0.49.0 · License:
                   GPL-3.0
                 </p>
                 <p>
