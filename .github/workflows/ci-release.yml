@@ -290,33 +290,35 @@ jobs:
           (cd ipa_stage && zip -qry "../${APP_NAME}_${VER}_ios_unsigned.ipa" Payload)
           ls -lh "${APP_NAME}_${VER}_ios_unsigned.ipa"
 
-      - name: Upload Unsigned iOS IPA Artifact
-        if: startsWith(matrix.platform, 'macos-')
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.APP_NAME }}-iOS-Unsigned-IPA
-          path: "*_ios_unsigned.ipa"
-
-      - name: Attach Unsigned iOS IPA to GitHub Release
+      # Mobile binaries (.ipa) are strictly routed to private repo StrilenLiu/Cinee-Mobile-Releases
+      # (NOT uploaded as public Actions artifacts or public Releases!)
+      - name: Attach Unsigned iOS IPA to Private Mobile Releases Repo
         if: startsWith(matrix.platform, 'macos-') && startsWith(github.ref, 'refs/tags/v')
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.MOBILE_RELEASES_TOKEN }}
+          MOBILE_REPO: StrilenLiu/Cinee-Mobile-Releases
         run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "ERROR: MOBILE_RELEASES_TOKEN secret is required to upload private iOS IPA!"
+            exit 1
+          fi
           TAG="${GITHUB_REF_NAME}"
           VER=$(node -p "require('./package.json').version")
           FILE="${APP_NAME}_${VER}_ios_unsigned.ipa"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "${APP_DISPLAY_NAME} $TAG" --generate-notes || true
+          if ! gh release view "$TAG" -R "$MOBILE_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$MOBILE_REPO" \
+              --title "CineeCatch & CineeDrop Mobile $TAG" \
+              --notes "Private iOS (.ipa) and Android (.apk) builds for CineeCatch 妙捕 & CineeDrop 妙传 $TAG." || true
           fi
           for i in $(seq 1 15); do
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              if gh release upload "$TAG" "$FILE" --clobber; then
+            if gh release view "$TAG" -R "$MOBILE_REPO" >/dev/null 2>&1; then
+              if gh release upload "$TAG" "$FILE" -R "$MOBILE_REPO" --clobber; then
                 exit 0
               fi
             fi
             sleep 10
           done
-          echo "Failed to attach $FILE to $TAG after retries"
+          echo "Failed to attach $FILE to $MOBILE_REPO ($TAG) after retries"
           exit 1
 
   # 2. Mobile Build: Android (.apk) — included in default 5-artifact tag releases + android_only / full_suite dispatch
@@ -492,33 +494,36 @@ jobs:
           "$BUILD_TOOLS/apksigner" verify --verbose "${APP_NAME}_${VER}_android_arm64.apk"
           ls -lh "${APP_NAME}_${VER}_android_arm64.apk"
 
-      - name: Upload Android APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.APP_NAME }}-Android-APK
-          path: "*_android_arm64.apk"
-
-      - name: Attach Android APK to GitHub Release
+      # Mobile binaries (.apk) are strictly routed to private repo StrilenLiu/Cinee-Mobile-Releases
+      # (NOT uploaded as public Actions artifacts or public Releases!)
+      - name: Attach Android APK to Private Mobile Releases Repo
         if: startsWith(github.ref, 'refs/tags/v') || inputs.target_tag != ''
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.MOBILE_RELEASES_TOKEN }}
+          MOBILE_REPO: StrilenLiu/Cinee-Mobile-Releases
           INPUT_TARGET_TAG: ${{ inputs.target_tag }}
         run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "ERROR: MOBILE_RELEASES_TOKEN secret is required to upload private Android APK!"
+            exit 1
+          fi
           TAG="${INPUT_TARGET_TAG:-$GITHUB_REF_NAME}"
           VER=$(node -p "require('./package.json').version")
           FILE="${APP_NAME}_${VER}_android_arm64.apk"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "${APP_DISPLAY_NAME} $TAG" --generate-notes || true
+          if ! gh release view "$TAG" -R "$MOBILE_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$MOBILE_REPO" \
+              --title "CineeCatch & CineeDrop Mobile $TAG" \
+              --notes "Private iOS (.ipa) and Android (.apk) builds for CineeCatch 妙捕 & CineeDrop 妙传 $TAG." || true
           fi
           for i in $(seq 1 15); do
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              if gh release upload "$TAG" "$FILE" --clobber; then
+            if gh release view "$TAG" -R "$MOBILE_REPO" >/dev/null 2>&1; then
+              if gh release upload "$TAG" "$FILE" -R "$MOBILE_REPO" --clobber; then
                 exit 0
               fi
             fi
             sleep 10
           done
-          echo "Failed to attach $FILE to $TAG after retries"
+          echo "Failed to attach $FILE to $MOBILE_REPO ($TAG) after retries"
           exit 1
 
   # 3. Full-Suite Remaining Packages — only on full_suite dispatch (tag push builds 5 default artifacts)
