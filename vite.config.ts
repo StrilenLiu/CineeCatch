@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
@@ -5,9 +6,12 @@ const host = process.env.TAURI_DEV_HOST;
 
 /**
  * Inline the entire classic ES2015 IIFE JS & CSS directly into production `dist/index.html`!
- * Eliminates blank blue screens on legacy Android 8/9 EMUI System WebView builds (e.g. Huawei FLA-AL20
- * `com.huawei.webview` Chromium 60-74) where `<script type="module" crossorigin>` OR external subresource
- * fetches to `http://tauri.localhost/assets/*.js` fail or stall silently! (v0.45.0 Item #6)
+ * CRITICAL (v0.46.0):
+ * 1. ALWAYS use a replacement callback `() => ...` in `String.prototype.replace` — NEVER pass raw
+ *    minified JS as a replacement string (otherwise `$'`, `$&`, `$`` inside minified code splice
+ *    `</body></html>` right into the middle of the JS and trigger `SyntaxError: Unexpected token '<'`!).
+ * 2. Escape `</script` and `<!--` inside inline JS and validate the emitted script with `new vm.Script(...)`
+ *    at build time so a syntactically broken `dist/index.html` can NEVER be shipped!
  */
 function classicInlineWebViewPlugin(): Plugin {
   return {
@@ -46,7 +50,11 @@ function classicInlineWebViewPlugin(): Plugin {
             const chunk = bundle[cleanKey];
             if (chunk && chunk.type === "chunk") {
               delete bundle[cleanKey];
-              const safeJs = chunk.code.replace(/<\/script/gi, "<\\/script");
+              const safeJs = chunk.code
+                .replace(/<\/script/gi, "<\\/script")
+                .replace(/<!--/g, "<\\!--");
+              // Build-time syntax verification: throws immediately if inline JS is not valid JavaScript!
+              new vm.Script(safeJs, { filename: "dist/index.html#inline-bundle.js" });
               inlineScript = `<script>\n${safeJs}\n</script>`;
             } else {
               inlineScript = `<script defer src="${src}"></script>`;
@@ -56,7 +64,17 @@ function classicInlineWebViewPlugin(): Plugin {
         );
 
         if (inlineScript) {
-          next = next.replace("</body>", `${inlineScript}\n  </body>`);
+          // MUST use function replacer so `$'`, `$&`, `$`` in minified JS are NEVER expanded!
+          const bodyCloseIdx = next.lastIndexOf("</body>");
+          if (bodyCloseIdx !== -1) {
+            next =
+              next.slice(0, bodyCloseIdx) +
+              inlineScript +
+              "\n  " +
+              next.slice(bodyCloseIdx);
+          } else {
+            next += "\n" + inlineScript;
+          }
         }
         return next;
       },

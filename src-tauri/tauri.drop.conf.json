@@ -1,13 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "CineeDrop",
-  "version": "0.45.0",
+  "version": "0.46.0",
   "identifier": "com.strilen.cineedrop",
   "app": {
     "windows": [
       {
         "label": "main",
-        "title": "CineeDrop v0.45.0",
+        "title": "CineeDrop v0.46.0",
         "width": 1020,
         "height": 740,
         "minWidth": 720,

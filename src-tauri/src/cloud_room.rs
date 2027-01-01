@@ -51,14 +51,14 @@ use tokio::sync::{mpsc, watch, Semaphore};
 const CHUNK_RAW_BYTES: usize = 24 * 1024;
 const FAST_MQTT_THRESHOLD_BYTES: u64 = 96 * 1024; // <=96KB (1-4 chunks): instant <350ms direct sequential MQTT with strict ACK
 const MQTT_FALLBACK_MAX_BYTES: u64 = 50 * 1024 * 1024; // <=50MB built-in E2EE WSS/MQTT emergency lane
-const PIPELINE_PIECE_SM_BYTES: usize = 256 * 1024; // 256 KB pieces for <= 4 MB (first piece lands in ~1.5s!)
-const PIPELINE_PIECE_MEDIUM_BYTES: usize = 512 * 1024; // 512 KB pieces for 4..32 MB
-const PIPELINE_PIECE_LARGE_BYTES: usize = 1024 * 1024; // 1 MB pieces for 32..200 MB
-const PIPELINE_PIECE_XL_BYTES: usize = 2 * 1024 * 1024; // 2 MB pieces for > 200 MB
-const PIPELINE_UPLOAD_CONCURRENCY: usize = 4; // 4 steady HTTP/1.1 TCP sockets for BYO R2/OSS/S3/B2
-const PIPELINE_PUBLIC_RELAY_CONCURRENCY: usize = 3; // 3 staggered sockets on public relays (prevents 429 burst throttling!)
-const PIPELINE_DOWNLOAD_CONCURRENCY: usize = 6; // 6 parallel download sockets drain pieces faster than arrival
-const PIPELINE_IN_FLIGHT_WINDOW: usize = 12; // Sliding-window backpressure: at most 12 unconfirmed pieces ahead of receiver!
+const PIPELINE_PIECE_SM_BYTES: usize = 256 * 1024; // 256 KB pieces for <= 2 MB (instant first-byte feedback!)
+const PIPELINE_PIECE_MEDIUM_BYTES: usize = 512 * 1024; // 512 KB pieces for 2..8 MB
+const PIPELINE_PIECE_LARGE_BYTES: usize = 1024 * 1024; // 1 MB pieces for 8..128 MB (beats overseas TCP slow-start!)
+const PIPELINE_PIECE_XL_BYTES: usize = 2 * 1024 * 1024; // 2 MB pieces for > 128 MB
+const PIPELINE_UPLOAD_CONCURRENCY: usize = 5; // 5 steady HTTP/1.1 TCP sockets for BYO R2/OSS/S3/B2
+const PIPELINE_PUBLIC_RELAY_CONCURRENCY: usize = 5; // 5 parallel sockets striped across fastest E2E relays (v0.46.0)
+const PIPELINE_DOWNLOAD_CONCURRENCY: usize = 8; // 8 parallel keep-alive download sockets drain pieces faster than arrival
+const PIPELINE_IN_FLIGHT_WINDOW: usize = 18; // Sliding-window backpressure: up to 18 pieces in flight across 5 workers!
 /// Free public cross-network relay ceiling (2 GiB). Same-LAN forward push & reverse LAN pull have NO size cap
 /// (only guarded by destination FAT32 4 GiB partition check!).
 const PUBLIC_RELAY_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -76,15 +76,16 @@ const MAGIC_BIN_CHUNK: u8 = 0xCB;
 const MAGIC_RELAY_BLOB: u8 = 0xCE;
 const CURRENT_STREAM_PROTO_VER: u8 = 4;
 
-// 7 live-verified multi-region global encrypted temporary blob relay platforms (ALL use standard GET download!):
-// 0: envs.sh                (Global / EU — POST multipart + expires=1, verified 512KB byte-exact!)
-// 1: tmpfile.link           (CN-Friendly + Global CDN — POST multipart -> JSON downloadLink, verified 512KB!)
-// 2: paste.c-net.org        (Global / US — PUT raw binary, verified 512KB!)
-// 3: transfer.whalebone.io  (EU Enterprise CDN — PUT Max-Downloads:1 auto-burn, verified 512KB!)
-// 4: ntfy.sh                (Global / US Cloudflare — PUT binary attachment -> JSON url, verified 512KB!)
-// 5: tmpfiles.org           (Overseas / VPN Fast CDN — POST multipart -> /dl/..., fast outside China!)
+// 8 live-verified multi-region global encrypted temporary blob relay platforms (v0.46.0):
+// 0: envs.sh                (Global / EU — POST multipart + expires=1)
+// 1: tmpfile.link           (CN-Friendly + Global CDN — POST multipart -> JSON downloadLink)
+// 2: paste.c-net.org        (Global / US — PUT raw binary)
+// 3: api.pastes.dev         (Global Cloudflare Anycast — live-verified 391 KB/s UP & 368 KB/s DL direct from CN!)
+// 4: ntfy.sh                (Global / US Cloudflare — PUT binary attachment -> JSON url)
+// 5: tmpfiles.org           (Overseas / VPN Fast CDN — POST multipart -> /dl/...)
 // 6: litterbox.catbox.moe   (Overseas / Global — POST multipart 1h auto-delete)
-const RELAY_HOST_COUNT: usize = 7;
+// 7: filebin.net            (Global / EU — POST raw binary, GET with Cookie: verified=2024-05-24)
+const RELAY_HOST_COUNT: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayProbeScore {
@@ -127,9 +128,12 @@ fn epoch_secs_now() -> u64 {
 
 struct RelayHostStats {
     ewma_ms: [AtomicU64; RELAY_HOST_COUNT],
-    /// Real measured upload throughput in bytes/sec (0 = unmeasured yet) (v0.45.0 Item #12)
+    /// Real measured sender upload throughput in bytes/sec (0 = unmeasured yet)
     ewma_bps: [AtomicU64; RELAY_HOST_COUNT],
+    /// Real measured receiver download throughput in bytes/sec (computed from piece confirm RTT, v0.46.0!)
+    ewma_dl_bps: [AtomicU64; RELAY_HOST_COUNT],
     measured_pieces: [AtomicU32; RELAY_HOST_COUNT],
+    dl_measured_pieces: [AtomicU32; RELAY_HOST_COUNT],
     penalty_until_secs: [AtomicU64; RELAY_HOST_COUNT],
     fail_streak: [AtomicU32; RELAY_HOST_COUNT],
 }
@@ -141,47 +145,18 @@ impl RelayHostStats {
                 AtomicU64::new(650),  // 0: envs.sh
                 AtomicU64::new(750),  // 1: tmpfile.link
                 AtomicU64::new(850),  // 2: paste.c-net.org
-                AtomicU64::new(900),  // 3: transfer.whalebone.io
-                AtomicU64::new(1100), // 4: ntfy.sh
-                AtomicU64::new(1200), // 5: tmpfiles.org
-                AtomicU64::new(1500), // 6: litterbox.catbox.moe
+                AtomicU64::new(450),  // 3: api.pastes.dev (Cloudflare Anycast, fastest direct!)
+                AtomicU64::new(900),  // 4: ntfy.sh
+                AtomicU64::new(1100), // 5: tmpfiles.org
+                AtomicU64::new(950),  // 6: litterbox.catbox.moe
+                AtomicU64::new(1050), // 7: filebin.net
             ],
-            ewma_bps: [
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-            ],
-            measured_pieces: [
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-            ],
-            penalty_until_secs: [
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-            ],
-            fail_streak: [
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-            ],
+            ewma_bps: std::array::from_fn(|_| AtomicU64::new(0)),
+            ewma_dl_bps: std::array::from_fn(|_| AtomicU64::new(0)),
+            measured_pieces: std::array::from_fn(|_| AtomicU32::new(0)),
+            dl_measured_pieces: std::array::from_fn(|_| AtomicU32::new(0)),
+            penalty_until_secs: std::array::from_fn(|_| AtomicU64::new(0)),
+            fail_streak: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
 
@@ -197,8 +172,7 @@ impl RelayHostStats {
         self.penalty_until_secs[host_idx].store(0, Ordering::Relaxed);
     }
 
-    /// Record real data upload throughput (bytes/sec) from actual piece transfers so we rank relays
-    /// by true MB/s bandwidth rather than 0-byte HEAD latency! (v0.45.0 Item #12)
+    /// Record real data upload throughput (bytes/sec) from actual piece transfers
     fn record_upload_throughput(&self, host_idx: usize, bytes: usize, elapsed_ms: u64) {
         if host_idx >= RELAY_HOST_COUNT || bytes == 0 {
             return;
@@ -209,18 +183,49 @@ impl RelayHostStats {
         let next = if prev == 0 {
             inst_bps
         } else {
-            (prev * 6 + inst_bps * 4) / 10
+            (prev * 5 + inst_bps * 5) / 10
         };
         self.ewma_bps[host_idx].store(next, Ordering::Relaxed);
         self.measured_pieces[host_idx].fetch_add(1, Ordering::Relaxed);
         self.record_success(host_idx, ms);
     }
 
-    fn measured_bps(&self, host_idx: usize) -> u64 {
+    /// Record real receiver download throughput (bytes/sec) when Receiver confirms a piece! (v0.46.0 Item #3)
+    /// Prevents fast-upload / slow-download hosts (e.g. 269KB/s UP but 15KB/s DL!) from hijacking transfers!
+    fn record_download_throughput(&self, host_idx: usize, bytes: u64, elapsed_ms: u64) {
+        if host_idx >= RELAY_HOST_COUNT || bytes == 0 {
+            return;
+        }
+        let ms = elapsed_ms.max(25);
+        let inst_bps = (bytes.saturating_mul(1000)) / ms;
+        let prev = self.ewma_dl_bps[host_idx].load(Ordering::Relaxed);
+        let next = if prev == 0 {
+            inst_bps
+        } else {
+            (prev * 5 + inst_bps * 5) / 10
+        };
+        self.ewma_dl_bps[host_idx].store(next, Ordering::Relaxed);
+        self.dl_measured_pieces[host_idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// True end-to-end bottleneck speed: `min(upload_bps, download_bps)` when both ends measured;
+    /// cautiously weighted `upload_bps / 2` before first download confirmation so verified fast-download hosts win!
+    fn effective_bps(&self, host_idx: usize) -> u64 {
         if host_idx >= RELAY_HOST_COUNT {
             return 0;
         }
-        self.ewma_bps[host_idx].load(Ordering::Relaxed)
+        let up = self.ewma_bps[host_idx].load(Ordering::Relaxed);
+        let dl = self.ewma_dl_bps[host_idx].load(Ordering::Relaxed);
+        match (up > 0, dl > 0) {
+            (true, true) => up.min(dl),
+            (true, false) => up / 2,
+            (false, true) => dl,
+            (false, false) => 0,
+        }
+    }
+
+    fn measured_bps(&self, host_idx: usize) -> u64 {
+        self.effective_bps(host_idx)
     }
 
     fn record_failure(&self, host_idx: usize, rate_limited: bool) {
@@ -240,18 +245,23 @@ impl RelayHostStats {
         self.penalty_until_secs[host_idx].store(epoch_secs_now() + penalty_secs, Ordering::Relaxed);
         let prev = self.ewma_ms[host_idx].load(Ordering::Relaxed);
         self.ewma_ms[host_idx].store((prev + 1200).min(15_000), Ordering::Relaxed);
-        // Halve recorded throughput on failure so faster healthy nodes immediately take over
         let prev_bps = self.ewma_bps[host_idx].load(Ordering::Relaxed);
         if prev_bps > 0 {
             self.ewma_bps[host_idx].store(prev_bps / 2, Ordering::Relaxed);
         }
+        let prev_dl = self.ewma_dl_bps[host_idx].load(Ordering::Relaxed);
+        if prev_dl > 0 {
+            self.ewma_dl_bps[host_idx].store(prev_dl / 2, Ordering::Relaxed);
+        }
     }
 
-    /// Bandwidth-first smart relay selector (v0.45.0 Item #12):
-    /// 1) On the first few real pieces, silently explores top-3 dual-end reachable hosts that have 0 measured pieces
-    ///    so real upload MB/s is captured with ZERO wasted bytes or wait time!
-    /// 2) Once real throughput (bytes/sec) is measured, strictly prefers the highest real-bandwidth host (not lowest 0-byte ping!).
-    /// 3) If current top host drops below 600 KB/s, periodically probes a runner-up host on 1 real piece to seamlessly upgrade speed!
+    /// True End-to-End Bandwidth-First Relay Scheduler with Zero-Wait Multi-Host Discovery & Silent Re-Testing (v0.46.0 Item #3):
+    /// 1) Opening pieces (0..min(6, reachable)) spread across ALL reachable dual-end hosts so every host's real
+    ///    upload + receiver-download MB/s is measured on real file pieces with ZERO wasted bytes or pause!
+    /// 2) Ranks strictly by TRUE END-TO-END bottleneck throughput `min(upload_bps, download_bps)` DESC.
+    /// 3) Stripes 5 concurrent workers across all hosts within >=50% of the #1 host's real E2E speed (multiplying
+    ///    aggregate speed on high-RTT links while strictly excluding 18 KB/s sluggish hosts!).
+    /// 4) Silently re-tests non-top reachable hosts every 10 pieces when speed < 1 MB/s so faster nodes take over automatically!
     fn ranked_hosts(
         &self,
         worker_idx: usize,
@@ -278,7 +288,7 @@ impl RelayHostStats {
             _ => (0..RELAY_HOST_COUNT).collect(),
         };
 
-        // (host_idx, is_in_dual_pref, ewma_bps, ewma_ms, measured_cnt, rank_pos)
+        // (host_idx, is_in_dual_pref, effective_e2e_bps, ewma_ms, measured_cnt, rank_pos)
         let mut healthy: Vec<(usize, bool, u64, u64, u32, usize)> =
             Vec::with_capacity(RELAY_HOST_COUNT);
         let mut penalized: Vec<(usize, u64)> = Vec::with_capacity(RELAY_HOST_COUNT);
@@ -286,80 +296,75 @@ impl RelayHostStats {
         for (rank_pos, idx) in candidates.into_iter().enumerate() {
             let pen_until = self.penalty_until_secs[idx].load(Ordering::Relaxed);
             let lat = self.ewma_ms[idx].load(Ordering::Relaxed);
-            let bps = self.ewma_bps[idx].load(Ordering::Relaxed);
+            let eff_bps = self.effective_bps(idx);
             let mcnt = self.measured_pieces[idx].load(Ordering::Relaxed);
             let in_pref = rank_pos < pref_len;
             if Some(idx) == avoid_host {
                 penalized.push((idx, pen_until.max(now + 15)));
             } else if now >= pen_until {
-                healthy.push((idx, in_pref, bps, lat, mcnt, rank_pos));
+                healthy.push((idx, in_pref, eff_bps, lat, mcnt, rank_pos));
             } else {
                 penalized.push((idx, pen_until));
             }
         }
 
-        // Primary sort: dual-end reachable first, then highest measured real throughput (bps DESC),
-        // with unmeasured dual-end hosts prioritized during early exploration (pieces 0..3) so we discover the true fastest CDN!
+        let explore_span = 6.min(pref_len);
         healthy.sort_by(|a, b| {
-            // Dual-end verified hosts always come before fallback non-verified tail
-            b.1.cmp(&a.1)
-                .then_with(|| {
-                    // During early exploration (or if one has real speed data and another doesn't)
-                    match (a.2 > 0, b.2 > 0) {
-                        (true, true) => b.2.cmp(&a.2), // Higher real bytes/sec ALWAYS wins!
-                        (false, true) => {
-                            // Prefer exploring an unmeasured top-3 dual-end host on pieces 0..4!
-                            if a.5 < 3 && piece_idx < 4 {
-                                std::cmp::Ordering::Less
-                            } else {
-                                std::cmp::Ordering::Greater
-                            }
-                        }
-                        (true, false) => {
-                            if b.5 < 3 && piece_idx < 4 {
-                                std::cmp::Ordering::Greater
-                            } else {
-                                std::cmp::Ordering::Less
-                            }
-                        }
-                        (false, false) => a.5.cmp(&b.5).then_with(|| a.3.cmp(&b.3)),
+            b.1.cmp(&a.1).then_with(|| match (a.2 > 0, b.2 > 0) {
+                (true, true) => b.2.cmp(&a.2), // Higher TRUE E2E bytes/sec ALWAYS wins!
+                (false, true) => {
+                    if a.5 < explore_span && (piece_idx as usize) < explore_span {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
                     }
-                })
+                }
+                (true, false) => {
+                    if b.5 < explore_span && (piece_idx as usize) < explore_span {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Less
+                    }
+                }
+                (false, false) => a.5.cmp(&b.5).then_with(|| a.3.cmp(&b.3)),
+            })
         });
         penalized.sort_by_key(|&(_, until)| until);
 
-        // Zero-wait multi-host throughput racing on first 3 pieces across top-3 dual-end hosts
         let pref_healthy_cnt = healthy.iter().filter(|h| h.1).count();
         if pref_healthy_cnt >= 2 {
+            let probe_span = explore_span.min(pref_healthy_cnt);
             let unmeasured_top = healthy
                 .iter()
-                .take(3.min(pref_healthy_cnt))
+                .take(probe_span)
                 .filter(|h| h.4 == 0)
                 .count();
-            if unmeasured_top > 0 && piece_idx < 4 {
-                let probe_span = 3.min(pref_healthy_cnt);
+            if unmeasured_top > 0 && (piece_idx as usize) < probe_span {
+                // Phase 1: Spread opening real pieces across all reachable hosts so every one gets measured!
                 let rot = (piece_idx as usize + worker_idx) % probe_span;
                 healthy[..probe_span].rotate_left(rot);
             } else {
                 let best_bps = healthy[0].2;
-                // Periodic silent runner-up speed test when top host is sluggish (< 600 KB/s):
-                // sends 1 real piece every 8 pieces via runner-up host -> auto-upgrades immediately if faster!
-                if best_bps > 0 && best_bps < 600_000 && piece_idx > 0 && piece_idx % 8 == 0 {
-                    let runner_span = 3.min(pref_healthy_cnt);
-                    let alt_pos = 1 + ((piece_idx as usize / 8) % (runner_span - 1));
-                    if alt_pos < healthy.len() {
-                        healthy.swap(0, alt_pos);
+                // Phase 3: Silent periodic runner-up speed probe ("多试几次，无感") when best host < 1 MB/s
+                if best_bps > 0 && best_bps < 1_000_000 && piece_idx >= 10 && piece_idx % 10 == 0 {
+                    let runner_span = 5.min(pref_healthy_cnt);
+                    if runner_span >= 2 {
+                        let alt_pos = 1 + (((piece_idx as usize) / 10) % (runner_span - 1));
+                        if alt_pos < healthy.len() {
+                            healthy.swap(0, alt_pos);
+                        }
                     }
                 } else if best_bps > 0 {
-                    // Only spread concurrent workers across hosts within >=70% of the fastest host's real MB/s!
+                    // Phase 2: Stripe concurrent workers across ALL fast hosts within >=50% of #1 E2E speed
+                    // (strictly excludes slow 18 KB/s hosts while aggregating multiple fast CDNs in parallel!)
                     let fast_tier_len = healthy
                         .iter()
                         .take(3.min(pref_healthy_cnt))
-                        .take_while(|h| h.2 >= best_bps * 7 / 10)
+                        .take_while(|h| h.2 >= best_bps * 5 / 10)
                         .count()
                         .max(1);
                     if fast_tier_len >= 2 {
-                        let rot = worker_idx % fast_tier_len;
+                        let rot = (worker_idx + piece_idx as usize) % fast_tier_len;
                         healthy[..fast_tier_len].rotate_left(rot);
                     }
                 }
@@ -388,10 +393,11 @@ pub(crate) fn host_name(idx: usize) -> &'static str {
         0 => "envs.sh",
         1 => "tmpfile.link",
         2 => "paste.c-net.org",
-        3 => "transfer.whalebone.io",
+        3 => "pastes.dev",
         4 => "ntfy.sh",
         5 => "tmpfiles.org",
-        _ => "litterbox.catbox.moe",
+        6 => "litterbox.catbox.moe",
+        _ => "filebin.net",
     }
 }
 
@@ -400,10 +406,11 @@ fn host_region_tag(idx: usize) -> &'static str {
         0 => "eu",
         1 => "cn_global",
         2 => "us",
-        3 => "eu",
+        3 => "cn_global",
         4 => "us",
         5 => "global",
-        _ => "global",
+        6 => "global",
+        _ => "eu",
     }
 }
 
@@ -412,10 +419,11 @@ fn host_probe_url(idx: usize) -> &'static str {
         0 => "https://envs.sh/",
         1 => "https://tmpfile.link/",
         2 => "https://paste.c-net.org/",
-        3 => "https://transfer.whalebone.io/",
+        3 => "https://api.pastes.dev/",
         4 => "https://ntfy.sh/v1/health",
         5 => "https://tmpfiles.org/",
-        _ => "https://litterbox.catbox.moe/",
+        6 => "https://litterbox.catbox.moe/",
+        _ => "https://filebin.net/",
     }
 }
 
@@ -554,14 +562,14 @@ pub fn intersect_relay_probes(
     common
 }
 
-/// Dynamic piece sizing (v0.38.0): 256 KB for <= 4 MB (instant progress bar response!),
-/// 512 KB for 4..32 MB, 1 MB for 32..200 MB, 2 MB for > 200 MB.
+/// Dynamic piece sizing (v0.46.0): 256 KB for <= 2 MB (instant progress response),
+/// 512 KB for 2..8 MB, 1 MB for 8..128 MB (overcomes overseas TCP slow-start!), 2 MB for > 128 MB.
 pub(crate) fn compute_pipeline_piece_size(total_bytes: u64) -> usize {
-    if total_bytes <= 4 * 1024 * 1024 {
+    if total_bytes <= 2 * 1024 * 1024 {
         PIPELINE_PIECE_SM_BYTES
-    } else if total_bytes <= 32 * 1024 * 1024 {
+    } else if total_bytes <= 8 * 1024 * 1024 {
         PIPELINE_PIECE_MEDIUM_BYTES
-    } else if total_bytes <= 200 * 1024 * 1024 {
+    } else if total_bytes <= 128 * 1024 * 1024 {
         PIPELINE_PIECE_LARGE_BYTES
     } else {
         PIPELINE_PIECE_XL_BYTES
@@ -1417,11 +1425,9 @@ async fn upload_pipeline_piece_https(
                 .header("content-type", "application/octet-stream")
                 .body(enc_piece.to_vec())
                 .send(),
-            // 3: transfer.whalebone.io (EU Enterprise CDN — PUT auto-burn 1 download -> direct GET URL)
+            // 3: api.pastes.dev (Cloudflare Anycast — verified 391 KB/s UP & 368 KB/s DL direct from China!)
             3 => client
-                .put("https://transfer.whalebone.io/p.bin")
-                .header("Max-Downloads", "1")
-                .header("Max-Days", "1")
+                .post("https://api.pastes.dev/post")
                 .header("content-type", "application/octet-stream")
                 .body(enc_piece.to_vec())
                 .send(),
@@ -1449,7 +1455,7 @@ async fn upload_pipeline_piece_https(
                     .send()
             }
             // 6: litterbox.catbox.moe (Global / Overseas — POST multipart 1h auto-delete -> direct GET)
-            _ => {
+            6 => {
                 let part = reqwest::multipart::Part::bytes(enc_piece.to_vec())
                     .file_name("p.bin")
                     .mime_str("application/octet-stream")
@@ -1461,6 +1467,17 @@ async fn upload_pipeline_piece_https(
                 client
                     .post("https://litterbox.catbox.moe/resources/internals/api.php")
                     .multipart(form)
+                    .send()
+            }
+            // 7: filebin.net (Global / EU — POST raw binary -> direct GET with verified cookie)
+            _ => {
+                let bin_id = format!("ccb{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+                let url = format!("https://filebin.net/{}/p.bin", bin_id);
+                client
+                    .post(url)
+                    .header("content-type", "application/octet-stream")
+                    .header("accept", "application/json")
+                    .body(enc_piece.to_vec())
                     .send()
             }
         };
@@ -1475,7 +1492,7 @@ async fn upload_pipeline_piece_https(
         match send_res {
             Ok(resp) if resp.status().is_success() => {
                 let parsed_url: Option<String> = match host_idx {
-                    0 | 2 | 3 | 6 => resp.text().await.ok().and_then(|txt| {
+                    0 | 2 | 6 => resp.text().await.ok().and_then(|txt| {
                         let t = txt.trim();
                         if t.starts_with("https://") || t.starts_with("http://") {
                             Some(t.replace("http://", "https://"))
@@ -1488,6 +1505,12 @@ async fn upload_pipeline_piece_https(
                             .and_then(|u| u.as_str())
                             .filter(|s| s.starts_with("http"))
                             .map(|s| s.to_string())
+                    }),
+                    3 => resp.json::<serde_json::Value>().await.ok().and_then(|v| {
+                        v.get("key")
+                            .and_then(|k| k.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|k| format!("https://api.pastes.dev/{}", k))
                     }),
                     4 => resp.json::<serde_json::Value>().await.ok().and_then(|v| {
                         v.get("attachment")
@@ -1515,6 +1538,14 @@ async fn upload_pipeline_piece_https(
                                     .replace("https://tmpfiles.org/", "https://tmpfiles.org/dl/")
                             }
                         }),
+                    7 => {
+                        let final_url = resp.url().to_string();
+                        if final_url.starts_with("https://filebin.net/") {
+                            Some(final_url)
+                        } else {
+                            None
+                        }
+                    }
                     _ => None,
                 };
 
@@ -4939,8 +4970,29 @@ impl CloudRoomState {
                                         );
                                     }
                                     for p in sp.have_pieces {
-                                        confirmed_pieces.insert(p);
+                                        let is_newly_confirmed = confirmed_pieces.insert(p);
                                         enqueued_pieces.remove(&p);
+                                        // v0.46.0 Item #3: Measure TRUE end-to-end Receiver download throughput
+                                        // (elapsed from offer -> confirm) so upload-fast/download-slow relays get demoted!
+                                        if is_newly_confirmed {
+                                            if let Some(rec) = offered_pieces.read().get(&p) {
+                                                if rec.host_idx < RELAY_HOST_COUNT
+                                                    && rec.reoffer_count == 0
+                                                    && rec.piece_bytes > 0
+                                                {
+                                                    let dl_ms = rec
+                                                        .last_offered_at
+                                                        .elapsed()
+                                                        .as_millis()
+                                                        as u64;
+                                                    relay_host_stats().record_download_throughput(
+                                                        rec.host_idx,
+                                                        rec.piece_bytes,
+                                                        dl_ms,
+                                                    );
+                                                }
+                                            }
+                                        }
                                         // Auto-delete confirmed encrypted piece from user's BYO R2 / Aliyun OSS bucket immediately!
                                         if let Some(ref s3cfg) = custom_relay_for_cleanup {
                                             let key_opt = offered_pieces
@@ -7958,9 +8010,11 @@ fn dispatch_decrypted_envelope_nonblocking(
                         return;
                     }
                     enc_buf.clear();
-                    // CRITICAL FIX (v0.28.0): temp.sh requires POST to download raw binary (GET returns HTML!)
+                    // Handle special relay download headers: temp.sh requires POST; filebin.net requires verified cookie!
                     let req = if download_url.contains("temp.sh/") {
                         http.post(&download_url)
+                    } else if download_url.contains("filebin.net/") {
+                        http.get(&download_url).header("Cookie", "verified=2024-05-24")
                     } else {
                         http.get(&download_url)
                     };
@@ -9853,17 +9907,21 @@ mod tests {
                 < order.iter().position(|&h| h == 1).unwrap()
         );
 
-        // v0.45.0 Item #12: Real measured bandwidth (MB/s) must override 0-byte ping order!
+        // v0.46.0 Item #3: True End-to-End bottleneck throughput `min(upload_bps, download_bps)` must override
+        // upload-only speed (catches fast-upload / slow-download hosts like filebin/envs.sh)!
         let bw_stats = RelayHostStats::new();
-        // Host 0 (e.g. envs.sh): low ping but throttled at ~137 KB/s (512KB in 3750ms)
-        bw_stats.record_upload_throughput(0, 512 * 1024, 3750);
-        // Host 2 (e.g. paste.c-net.org): fast real upload ~2.5 MB/s (512KB in 200ms)
-        bw_stats.record_upload_throughput(2, 512 * 1024, 200);
-        // Host 1: medium ~1 MB/s (512KB in 500ms)
-        bw_stats.record_upload_throughput(1, 512 * 1024, 500);
-        let bw_order = bw_stats.ranked_hosts(0, None, Some(&[0, 1, 2]), 5);
-        assert_eq!(bw_order[0], 2);
-        assert_eq!(bw_order[1], 1);
+        // Host 0 (e.g. envs.sh): 200 KB/s upload, but 18 KB/s receiver download -> effective 18 KB/s!
+        bw_stats.record_upload_throughput(0, 512 * 1024, 2560);
+        bw_stats.record_download_throughput(0, 512 * 1024, 28_000);
+        // Host 3 (pastes.dev): 391 KB/s upload AND 368 KB/s receiver download -> effective 368 KB/s!
+        bw_stats.record_upload_throughput(3, 1024 * 1024, 2600);
+        bw_stats.record_download_throughput(3, 1024 * 1024, 2780);
+        // Host 6 (litterbox): 85 KB/s upload, 45 KB/s download -> effective 45 KB/s!
+        bw_stats.record_upload_throughput(6, 512 * 1024, 6000);
+        bw_stats.record_download_throughput(6, 512 * 1024, 11_300);
+        let bw_order = bw_stats.ranked_hosts(0, None, Some(&[0, 6, 3]), 8);
+        assert_eq!(bw_order[0], 3);
+        assert_eq!(bw_order[1], 6);
         assert_eq!(bw_order[2], 0);
 
         let s_ok = vec![
@@ -9914,8 +9972,8 @@ mod tests {
             Some("wss://test.mosquitto.org:8081")
         );
         assert_eq!(compute_pipeline_piece_size(2_000_000), 256 * 1024);
-        assert_eq!(compute_pipeline_piece_size(12_000_000), 512 * 1024);
-        assert_eq!(compute_pipeline_piece_size(80_000_000), 1024 * 1024);
-        assert_eq!(compute_pipeline_piece_size(300_000_000), 2 * 1024 * 1024);
+        assert_eq!(compute_pipeline_piece_size(5_000_000), 512 * 1024);
+        assert_eq!(compute_pipeline_piece_size(12_000_000), 1024 * 1024);
+        assert_eq!(compute_pipeline_piece_size(200_000_000), 2 * 1024 * 1024);
     }
 }

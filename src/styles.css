@@ -6182,47 +6182,28 @@ body.app-hidden .overlay-toolbar-flowing {
 }
 
 .transfer-progress-banner.flowing-active-border {
-  border: none !important;
   padding: 10px 14px !important;
-  background: transparent !important;
   height: auto !important;
 }
 
-.transfer-progress-banner.flowing-active-border::before {
-  animation: ccBorderFlowSlide 8s linear infinite !important;
-}
-
-.transfer-progress-banner.flowing-active-border::after {
-  top: 1px !important;
-  right: 1px !important;
-  bottom: 1px !important;
-  left: 1px !important;
-  border-radius: 11px !important;
-  background: var(--bg-surface-solid) !important;
-}
-
-.transfer-progress-banner.stalled.flowing-active-border::after {
-  background: linear-gradient(
+.transfer-progress-banner.stalled.flowing-active-border {
+  background-image: linear-gradient(
       rgba(245, 158, 11, 0.08),
       rgba(245, 158, 11, 0.08)
     ),
-    var(--bg-surface-solid) !important;
+    linear-gradient(var(--bg-surface-solid), var(--bg-surface-solid)),
+    linear-gradient(
+      90deg,
+      #f59e0b 0%,
+      #fbbf24 50%,
+      #f59e0b 100%
+    ) !important;
+  background-clip: padding-box, padding-box, border-box !important;
+  background-size: 100% 100%, 100% 100%, 200% 100% !important;
 }
 
 .beam-textarea-wrap.flowing-active-border {
-  border: none !important;
-  padding: 1px !important;
-}
-
-.beam-textarea-wrap.flowing-active-border::before {
-  top: 0 !important;
-  bottom: 0 !important;
-  left: 0 !important;
-  width: 200% !important;
-}
-
-.beam-textarea-wrap.flowing-active-border::after {
-  display: none !important;
+  padding: 0 !important;
 }
 
 .beam-textarea-wrap.flowing-active-border .resizable-beam-textarea {

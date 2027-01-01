@@ -49,7 +49,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.45.0（当前版本 · 2027-01）</h4>
+                <h4>🚀 v0.46.0（当前版本 · 2027-01）</h4>
+                <ul>
+                  <li>
+                    <strong>紧急修复 Windows / macOS 启动白屏报错 <code>Unexpected token &apos;&lt;&apos;</code>（并新增构建期语法强校验）</strong>：查明 <code>v0.45.0</code> 内联脚本时 JS <code>String.replace</code> 误展开压缩代码内的 <code>$&apos;</code> / <code>$&amp;</code> 特殊符号导致 <code>&lt;/body&gt;</code> 误插入脚本正文；现已改为纯索引安全拼接、转义 <code>&lt;!--</code>，并在 Vite 构建期调用 <code>vm.Script</code> 实时验证最终内联脚本语法，彻底杜绝此类启动白屏。
+                  </li>
+                  <li>
+                    <strong>恢复传输进度条卡片流动彩色外框</strong>：清除旧版 CSS 中残留的 <code>border: none !important; background: transparent !important;</code> 伪元素覆盖规则，使进度条重新完整呈现四边均匀的原生流动渐变外框与卡片底色。
+                  </li>
+                  <li>
+                    <strong>全球加密中转池实测提速升级（新增高带宽节点 + 端到端真瓶颈带宽调度 + 5 路并行聚合 + 1MB 大分片）</strong>：① 实测发现旧节点 <code>whalebone.io</code> 已 404 且部分海外节点「上传快但国内直连下载仅 18 KB/s」；现替换为 Cloudflare 全球 Anycast 节点 <code>pastes.dev</code>（国内直连 1MB 实测 <strong>391 KB/s 上传 / 368 KB/s 下载</strong>，下载快 20 倍！）并扩容至 8 节点池（含 <code>filebin.net</code>）；② 调度算法从「仅看上传」升级为<strong>实测端到端真瓶颈带宽 <code>min(上传, 接收端下载)</code></strong>，开局首批真实分片零等待并行探测全部可达节点，自动剔除慢速节点并以 <strong>5 路上传 / 8 路下载并发聚合</strong>（窗口 18 片），每 10 片无感复测备选节点实时热切换；③ 将 8 MB 以上文件提前升至 <strong>1 MB 分片</strong>（128 MB 以上 2 MB），有效突破高延迟跨境 TCP 慢启动瓶颈。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.45.0</h4>
                 <ul>
                   <li>
                     <strong>双产品同源矩阵正式发布（CineeCatch 妙捕 &amp; CineeDrop 妙传）＋全新定稿品牌图标＋移动端去截图精简架构</strong>：① 全新推出衍生专注快传版 <strong>CineeDrop 妙传</strong>（独立图标、独立包名、单页纯净隔空快传与实时共享剪贴板界面，与 CineeCatch 妙捕 100% 互通且支持同机共存）；② 全面换装全新精修图标（CineeCatch 妙捕放大纤细去绿点瞄准镜 / CineeDrop 妙传冰川青蓝极简水滴同心波）；③ iOS / Android 手机与平板版移除不支持的「截图快捕」板块及相关设置项，底部导航精简为「白板涂鸦 ｜ 图转文字 ｜ 隔空快传」三栏并默认启动直达「隔空快传」，桌面端完整四板块保持不变。
@@ -880,7 +895,22 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.45.0 (Latest · Jan 2027)</h4>
+                <h4>🚀 v0.46.0 (Latest · Jan 2027)</h4>
+                <ul>
+                  <li>
+                    <strong>Hotfix: Eliminated Windows / macOS Launch SyntaxError <code>Unexpected token &apos;&lt;&apos;</code> + Build-Time VM Verification</strong>: Fixed an inline HTML bundler bug where JS <code>String.prototype.replace</code> expanded <code>$&apos;</code> / <code>$&amp;</code> inside minified JS and spliced <code>&lt;/body&gt;</code> mid-script; switched to exact index slicing and added mandatory Node <code>vm.Script</code> syntax verification at build time.
+                  </li>
+                  <li>
+                    <strong>Restored Transfer Progress Card Flowing Outer Border</strong>: Removed stale legacy pseudo-element overrides (<code>border: none !important; background: transparent !important;</code>) on <code>.transfer-progress-banner.flowing-active-border</code> so the active progress card cleanly renders its pixel-uniform flowing outer border and card surface again.
+                  </li>
+                  <li>
+                    <strong>Major Global Relay Speed Upgrade (8-Host Pool, True End-to-End Bottleneck Ranking, 5x/8x Striping &amp; 1 MB Pieces)</strong>: Replaced dead 404 <code>whalebone.io</code> with Cloudflare Anycast <code>pastes.dev</code> (live-verified <strong>391 KB/s upload &amp; 368 KB/s download</strong> direct from China — 20x faster download than <code>envs.sh</code>!) and added <code>filebin.net</code> for an 8-relay pool. Upgraded scheduling to measure <strong>true end-to-end bottleneck speed <code>min(upload_bps, receiver_download_bps)</code></strong> from piece confirmation times, fanning opening pieces across all reachable relays with zero wasted bytes, striping <strong>5 upload / 8 download sockets</strong> across the fast tier, silently re-probing runner-ups every 10 pieces, and scaling files &gt; 8 MB to <strong>1 MB pieces</strong> to overcome high-RTT TCP slow-start.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.45.0</h4>
                 <ul>
                   <li>
                     <strong>Dual-Product Family Launch (CineeCatch &amp; CineeDrop), Finalized Brand Icons &amp; Streamlined Mobile Navigation</strong>: Launched sibling product <strong>CineeDrop</strong> (dedicated pure AirSync &amp; Real-Time Shared Clipboard app with independent icon, bundle ID, and 100% interoperability with CineeCatch). Rolled out finalized vector icons for both apps. Removed unsupported Screen Capture tab and capture settings on iOS/Android mobile builds of CineeCatch (now a crisp 3-tab Whiteboard | OCR | AirSync bar defaulting to AirSync), while keeping the full 4-tab suite untouched on Desktop.
