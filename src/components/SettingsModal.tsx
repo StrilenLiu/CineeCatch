@@ -73,6 +73,7 @@ import {
   getOcrCapabilities,
   iosGetIcloudDownloadsBookmark,
   iosPickFolderWithBookmark,
+  IS_CINEEDROP,
   listMobileSaveDirs,
   listMonitors,
   ocrTestAiConnection,
@@ -667,13 +668,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   return createPortal(
     <div className="modal-backdrop">
       <div
-        className="glass-card settings-modal-card"
+        className={`glass-card settings-modal-card ${
+          platform.is_mobile ? "is-mobile-platform" : ""
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="card-header-bar settings-modal-header">
           <h3>
             <Settings size={18} className="accent-icon" /> {t.settings.title}{" "}
-            (v0.44.0)
+            (v0.45.0)
           </h3>
         </div>
 
@@ -1395,11 +1398,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="settings-lan-line">
                     <span style={{ paddingLeft: 20 }}>
                       {t.sync.lanIpLabel}:{" "}
-                      <code>
+                      <span className="net-diag-ip-text">
                         {profile
                           ? `${profile.local_ip}:${profile.http_port}`
                           : "--"}
-                      </code>
+                      </span>
                     </span>
                   </div>
                 </div>
@@ -1699,7 +1702,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </div>
 
-          {/* Section 3: Capture & Whiteboard Defaults (Collapsible — v0.44.0 Item #1) */}
+          {/* Section 3: Capture & Whiteboard Defaults (Hidden in CineeDrop; mobile CineeCatch shows Whiteboard & Export only!) */}
+          {!IS_CINEEDROP && (
           <div className="settings-section">
             <button
               type="button"
@@ -1707,7 +1711,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onClick={() => toggleSection("capture")}
             >
               <h4>
-                <Keyboard size={15} /> {t.settings.captureSection}
+                {platform.is_mobile ? (
+                  <>
+                    <Palette size={15} />{" "}
+                    {isZh ? "白板与导出设置" : "Whiteboard & Export Defaults"}
+                  </>
+                ) : (
+                  <>
+                    <Keyboard size={15} /> {t.settings.captureSection}
+                  </>
+                )}
               </h4>
               <ChevronDown
                 size={15}
@@ -1719,7 +1732,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {!collapsedSections.capture && (
               <div className="settings-section-body">
             <div className="form-row-2col">
-              {platform.supports_screen_capture &&
+              {!platform.is_mobile &&
+                platform.supports_screen_capture &&
                 monitors.length > 0 &&
                 (() => {
                   const splitFull = isZh
@@ -1777,7 +1791,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   );
                 })()}
 
-              {platform.supports_global_shortcut &&
+              {!platform.is_mobile &&
+                platform.supports_global_shortcut &&
                 (() => {
                   const altSFull = isZh ? "Alt + S (默认)" : "Alt + S (Default)";
                   const scTip = `${altSFull} / Alt + A / Ctrl + Shift + S / Ctrl + Alt + A / F1`;
@@ -1933,6 +1948,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
           </div>
+          )}
 
           {/* Section 4: AirSync Preferences & Save Directory (Collapsible — v0.44.0 Item #1) */}
           <div className="settings-section">
@@ -2191,7 +2207,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </div>
 
-          {/* Section 4.5: OCR Recognition Engine Settings (Collapsible — v0.44.0 Item #1 & Item #4 equal buttons) */}
+          {/* Section 4.5: OCR Recognition Engine Settings (Hidden in CineeDrop flavor) */}
+          {!IS_CINEEDROP && (
           <div className="settings-section">
             <button
               type="button"
@@ -2385,6 +2402,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
           </div>
+          )}
 
           {/* Section 5: Cache Management (Collapsible — v0.44.0 Item #1 & Item #4 equal buttons) */}
           <div
@@ -2492,7 +2510,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {t.settings.logsDesc}
               </p>
             )}
-            <div className="btn-group-equal-2" style={{ maxWidth: 280 }}>
+            <div className="btn-group-equal-2 logs-settings-btn-row">
               <button
                 className="btn btn-sm btn-outline"
                 onClick={handleOpenLogsModal}
@@ -2641,7 +2659,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
                 <button
-                  className="btn btn-sm btn-ghost"
+                  className="btn btn-sm btn-ghost modal-close-x-btn"
                   onClick={() => setShowLogsModal(false)}
                 >
                   <X size={16} />

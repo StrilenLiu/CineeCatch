@@ -16,6 +16,41 @@ use settings::SettingsState;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
 
+const fn str_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub const IS_CINEEDROP: bool = match option_env!("VITE_APP_FLAVOR") {
+    Some(v) => str_eq_bytes(v.as_bytes(), b"cineedrop"),
+    None => false,
+};
+
+pub fn app_brand_name() -> &'static str {
+    if IS_CINEEDROP {
+        "CineeDrop"
+    } else {
+        "CineeCatch"
+    }
+}
+
+pub fn app_brand_zh() -> &'static str {
+    if IS_CINEEDROP {
+        "CineeDrop 妙传"
+    } else {
+        "CineeCatch 妙捕"
+    }
+}
+
 pub struct PendingSharedFiles(pub RwLock<Vec<String>>);
 pub struct PendingShortcutAction(pub RwLock<Option<String>>);
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -96,8 +131,13 @@ fn ensure_linux_user_icons() {
         let icon128_dir = data_dir.join("icons/hicolor/128x128/apps");
         let _ = std::fs::create_dir_all(&icon32_dir);
         let _ = std::fs::create_dir_all(&icon128_dir);
-        let p32 = icon32_dir.join("cineecatch.png");
-        let p128 = icon128_dir.join("cineecatch.png");
+        let icon_file = if IS_CINEEDROP {
+            "cineedrop.png"
+        } else {
+            "cineecatch.png"
+        };
+        let p32 = icon32_dir.join(icon_file);
+        let p128 = icon128_dir.join(icon_file);
         if !p32.exists() {
             let _ = std::fs::write(&p32, include_bytes!("../icons/32x32.png"));
         }
@@ -317,10 +357,10 @@ pub(crate) fn drain_ios_share_extension_items(app_handle: &tauri::AppHandle) -> 
 
 pub mod intake {
     use super::PendingSharedFiles;
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     use crate::{logger, p2p};
     use std::sync::Arc;
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     use tauri::Manager;
 
     /// Drain pending shared files AND actively scan iOS `Documents/Inbox/` where WeChat / iOS Share
@@ -421,7 +461,67 @@ pub mod intake {
                 }
             }
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(target_os = "android")]
+        {
+            // Drain incoming Android Share / "Open With" files staged by MainActivity.kt into cacheDir/cineecatch_shared_inbox (v0.45.0 Item #7)
+            let stage_dir = crate::storage::shared_inbox_dir(&app_handle);
+            let _ = std::fs::create_dir_all(&stage_dir);
+            if let Ok(cache_dir) = app_handle.path().app_cache_dir() {
+                let android_inbox = cache_dir.join("cineecatch_shared_inbox");
+                if let Ok(entries) = std::fs::read_dir(&android_inbox) {
+                    let mut found: Vec<std::path::PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_file())
+                        .collect();
+                    found.sort();
+                    for src in found {
+                        let fname = src
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(p2p::sanitize_filename_pub)
+                            .unwrap_or_else(|| format!("shared_{}.bin", uuid::Uuid::new_v4()));
+                        let dest = stage_dir.join(&fname);
+                        if dest.exists() {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        let staged_opt = if std::fs::rename(&src, &dest).is_ok() {
+                            Some(dest.to_string_lossy().to_string())
+                        } else if std::fs::copy(&src, &dest).is_ok() {
+                            let _ = std::fs::remove_file(&src);
+                            Some(dest.to_string_lossy().to_string())
+                        } else {
+                            None
+                        };
+                        if let Some(staged) = staged_opt {
+                            logger::log_info(
+                                "intake",
+                                logger::bi(
+                                    format!("已接收 Android 外部共享文件：{}", staged),
+                                    format!("Picked up Android shared inbox file: {}", staged),
+                                ),
+                            );
+                            let staged_name = std::path::Path::new(&staged)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|s| s.to_ascii_lowercase());
+                            if let Some(ref sn) = staged_name {
+                                out.retain(|existing| {
+                                    std::path::Path::new(existing)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .map(|s| s.to_ascii_lowercase())
+                                        .as_deref()
+                                        != Some(sn.as_str())
+                                });
+                            }
+                            out.push(staged);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let _ = app_handle;
 
         out
@@ -429,7 +529,7 @@ pub mod intake {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-const SINGLE_INSTANCE_PORT: u16 = 47291;
+const SINGLE_INSTANCE_PORT: u16 = if IS_CINEEDROP { 47292 } else { 47291 };
 
 /// System-level single-instance enforcement (Item #7):
 /// - Windows: Kernel Named Mutex (`Local\CineeCatch_SingleInstance_Mutex_v1`) + loopback wake IPC
@@ -451,9 +551,12 @@ fn acquire_single_instance_or_exit(cli_paths: &[String]) -> Option<std::net::Tcp
             fn GetLastError() -> u32;
         }
         const ERROR_ALREADY_EXISTS: u32 = 183;
-        let name_wide: Vec<u16> = "Local\\CineeCatch_SingleInstance_Mutex_v1\0"
-            .encode_utf16()
-            .collect();
+        let mutex_name = if IS_CINEEDROP {
+            "Local\\CineeDrop_SingleInstance_Mutex_v1\0"
+        } else {
+            "Local\\CineeCatch_SingleInstance_Mutex_v1\0"
+        };
+        let name_wide: Vec<u16> = mutex_name.encode_utf16().collect();
         unsafe {
             let handle = CreateMutexW(std::ptr::null(), 0, name_wide.as_ptr());
             if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
@@ -668,7 +771,7 @@ pub fn run() {
                     .0
                     .store(tray_ok, std::sync::atomic::Ordering::Relaxed);
                 if let Some(main_win) = app.get_webview_window("main") {
-                    let _ = main_win.set_title(&format!("CineeCatch v{}", env!("CARGO_PKG_VERSION")));
+                    let _ = main_win.set_title(&format!("{} v{}", app_brand_name(), env!("CARGO_PKG_VERSION")));
                     // Explicitly apply crisp 128x128 app icon to main window & Windows 10 taskbar (Item #14)
                     if let Ok(icon_img) =
                         tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))
@@ -812,6 +915,7 @@ pub fn run() {
             p2p::p2p_delete_history_item,
             p2p::p2p_clear_history,
             p2p::p2p_clear_clipboard,
+            p2p::p2p_clear_clipboard_all,
             p2p::expand_paths_recursive,
             p2p::expand_paths_with_rel,
             p2p::summarize_staged_paths,
@@ -869,6 +973,7 @@ pub fn run() {
             logger::clear_app_logs,
             logger::export_app_logs_text,
             logger::save_text_file,
+            logger::export_text_file_ios,
         ])
         .build(tauri::generate_context!())
         .expect("error while building CineeCatch application");
@@ -886,8 +991,10 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&stage_dir);
 
             for url in urls {
-                // Handle custom URL scheme: cineecatch://share-import | cineecatch://capture-clip | cineecatch://capture-full
-                if url.scheme().eq_ignore_ascii_case("cineecatch") {
+                // Handle custom URL scheme: cineecatch:// or cineedrop://
+                if url.scheme().eq_ignore_ascii_case("cineecatch")
+                    || url.scheme().eq_ignore_ascii_case("cineedrop")
+                {
                     let host = url.host_str().unwrap_or("").to_lowercase();
                     let path_seg = url.path().trim_matches('/').to_lowercase();
                     if host.contains("share") || path_seg.contains("share") {
@@ -1040,15 +1147,29 @@ fn build_localized_tray_menu(
 ) -> Result<tauri::menu::Menu<tauri::Wry>, Box<dyn std::error::Error>> {
     use tauri::menu::{Menu, MenuItem};
     let is_en = lang.eq_ignore_ascii_case("en");
-    let capture_i = MenuItem::with_id(app, "capture", if is_en { "Screen Capture" } else { "截图快捕" }, true, None::<&str>)?;
-    let board_i = MenuItem::with_id(app, "whiteboard", if is_en { "Whiteboard" } else { "白板涂鸦" }, true, None::<&str>)?;
-    let ocr_i = MenuItem::with_id(app, "ocr", if is_en { "Image OCR" } else { "图转文字" }, true, None::<&str>)?;
     let sync_i = MenuItem::with_id(app, "airsync", if is_en { "AirSync" } else { "隔空快传" }, true, None::<&str>)?;
     let guide_i = MenuItem::with_id(app, "guide", if is_en { "User Guide" } else { "使用说明" }, true, None::<&str>)?;
     let log_i = MenuItem::with_id(app, "changelog", if is_en { "Change Log" } else { "更新日志" }, true, None::<&str>)?;
     let settings_i = MenuItem::with_id(app, "settings", if is_en { "Settings" } else { "软件设置" }, true, None::<&str>)?;
-    let show_i = MenuItem::with_id(app, "show", if is_en { "Show CineeCatch" } else { "显示主界面" }, true, None::<&str>)?;
+    let show_lbl = if is_en {
+        if IS_CINEEDROP { "Show CineeDrop" } else { "Show CineeCatch" }
+    } else {
+        "显示主界面"
+    };
+    let show_i = MenuItem::with_id(app, "show", show_lbl, true, None::<&str>)?;
     let quit_i = MenuItem::with_id(app, "quit", if is_en { "Quit" } else { "退出程序" }, true, None::<&str>)?;
+
+    if IS_CINEEDROP {
+        #[cfg(target_os = "linux")]
+        let menu = Menu::with_items(app, &[&show_i, &sync_i, &guide_i, &log_i, &settings_i, &quit_i])?;
+        #[cfg(not(target_os = "linux"))]
+        let menu = Menu::with_items(app, &[&sync_i, &guide_i, &log_i, &settings_i, &show_i, &quit_i])?;
+        return Ok(menu);
+    }
+
+    let capture_i = MenuItem::with_id(app, "capture", if is_en { "Screen Capture" } else { "截图快捕" }, true, None::<&str>)?;
+    let board_i = MenuItem::with_id(app, "whiteboard", if is_en { "Whiteboard" } else { "白板涂鸦" }, true, None::<&str>)?;
+    let ocr_i = MenuItem::with_id(app, "ocr", if is_en { "Image OCR" } else { "图转文字" }, true, None::<&str>)?;
     #[cfg(target_os = "linux")]
     let menu = Menu::with_items(
         app,
@@ -1122,7 +1243,7 @@ fn setup_desktop_features(
         #[allow(unused_mut)]
         let mut builder = TrayIconBuilder::with_id("main-tray")
             .icon(icon_img)
-            .tooltip(&format!("CineeCatch v{}", env!("CARGO_PKG_VERSION")))
+            .tooltip(&format!("{} v{}", app_brand_name(), env!("CARGO_PKG_VERSION")))
             .menu(&menu);
 
         // On Linux (especially Raspberry Pi OS Wayfire / labwc / PIXEL wf-panel-pi), libayatana-appindicator3
@@ -1230,7 +1351,9 @@ fn setup_desktop_features(
         }
     }
 
-    let _ = register_desktop_capture_shortcut(app.handle(), shortcut_str, cap_state);
+    if !IS_CINEEDROP {
+        let _ = register_desktop_capture_shortcut(app.handle(), shortcut_str, cap_state);
+    }
 
     Ok(tray_ok)
 }

@@ -1,4 +1,4 @@
-name: Build & Release Multi-Platform (Win / macOS Universal & Legacy Intel / Linux x64 & ARM64 / Android / iOS)
+name: Build & Release Multi-Platform (Win / macOS Universal / Linux ARM64 / iOS / Android — CineeCatch & CineeDrop)
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       full_suite:
-        description: "Build full multi-platform suite (Android, Linux x64, macOS Intel-only, NSIS, AppImage)"
+        description: "Build full multi-platform suite (Linux x64, macOS Intel-only, NSIS, AppImage)"
         required: false
         default: false
         type: boolean
@@ -16,7 +16,7 @@ on:
         default: false
         type: boolean
       target_tag:
-        description: "Optional GitHub Release tag (e.g. v0.37.0) to attach Android APK to"
+        description: "Optional GitHub Release tag (e.g. v0.45.0) to attach Android APK to"
         required: false
         default: ""
         type: string
@@ -25,11 +25,11 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.repository }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  # 1. Desktop Matrix: Slim Release (Win .msi / macOS universal.dmg / Raspberry Pi arm64.deb) + Full Suite on demand
+  # 1. Desktop + iOS Matrix: Default 5-Artifact Release (Win .msi / macOS universal.dmg / iOS .ipa / Raspberry Pi arm64.deb + Android .apk below)
   build-desktop:
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.android_only != true)
     strategy:
@@ -55,6 +55,37 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Configure Product Flavor (CineeCatch vs CineeDrop)
+        shell: bash
+        run: |
+          if [ "${GITHUB_REPOSITORY##*/}" = "CineeDrop" ]; then
+            echo "VITE_APP_FLAVOR=cineedrop" >> $GITHUB_ENV
+            echo "APP_NAME=CineeDrop" >> $GITHUB_ENV
+            echo "APP_DISPLAY_NAME=CineeDrop 妙传" >> $GITHUB_ENV
+            echo "APP_SCHEME=cineedrop" >> $GITHUB_ENV
+            echo "APP_BUNDLE_ID=com.strilen.cineedrop" >> $GITHUB_ENV
+            echo "APP_RELEASE_BODY=CineeDrop 妙传 — Cross-platform Encrypted AirSync File Transfer & Real-Time Multi-Format Shared Clipboard (100% interoperable with CineeCatch 妙捕)." >> $GITHUB_ENV
+            cp -rf src-tauri/icons-drop/* src-tauri/icons/
+            node -e '
+              const fs = require("fs");
+              const base = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
+              const drop = JSON.parse(fs.readFileSync("src-tauri/tauri.drop.conf.json", "utf8"));
+              base.productName = drop.productName;
+              base.identifier = drop.identifier;
+              base.app.windows[0] = Object.assign({}, base.app.windows[0], drop.app.windows[0]);
+              base.bundle.shortDescription = drop.bundle.shortDescription;
+              base.bundle.longDescription = drop.bundle.longDescription;
+              fs.writeFileSync("src-tauri/tauri.conf.json", JSON.stringify(base, null, 2) + "\n");
+            '
+          else
+            echo "VITE_APP_FLAVOR=cineecatch" >> $GITHUB_ENV
+            echo "APP_NAME=CineeCatch" >> $GITHUB_ENV
+            echo "APP_DISPLAY_NAME=CineeCatch 妙捕" >> $GITHUB_ENV
+            echo "APP_SCHEME=cineecatch" >> $GITHUB_ENV
+            echo "APP_BUNDLE_ID=com.strilen.cineecatch" >> $GITHUB_ENV
+            echo "APP_RELEASE_BODY=CineeCatch 妙捕 — Cross-platform Screen Capture, Whiteboard, Hybrid OCR & Real-Time Multi-Format Shared Clipboard with Encrypted AirSync." >> $GITHUB_ENV
+          fi
 
       - name: Configure macOS 10.15 Catalina C/C++ deployment flags for legacy Intel Macs
         if: startsWith(matrix.platform, 'macos-')
@@ -109,12 +140,13 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VITE_APP_FLAVOR: ${{ env.VITE_APP_FLAVOR }}
           MACOSX_DEPLOYMENT_TARGET: "10.15"
           CMAKE_OSX_DEPLOYMENT_TARGET: "10.15"
         with:
           tagName: v__VERSION__
-          releaseName: "CineeCatch 妙捕 v__VERSION__"
-          releaseBody: "Cross-platform Screen Capture, Whiteboard, Hybrid OCR & Real-Time Multi-Format Shared Clipboard with Sliding-Window ARQ File Transfer."
+          releaseName: "${{ env.APP_DISPLAY_NAME }} v__VERSION__"
+          releaseBody: "${{ env.APP_RELEASE_BODY }}"
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
@@ -122,7 +154,7 @@ jobs:
       - name: Verify macOS binary compatibility (no ScreenCaptureKit, minos 10.15, ad-hoc signed)
         if: startsWith(matrix.platform, 'macos-')
         run: |
-          APP_BIN=$(find src-tauri/target -path "*.app/Contents/MacOS/cineecatch" | head -n 1)
+          APP_BIN=$(find src-tauri/target -path "*.app/Contents/MacOS/*" -type f -perm +111 | head -n 1)
           if [ -n "$APP_BIN" ]; then
             echo "=== Linked Libraries ($APP_BIN) ==="
             otool -L "$APP_BIN"
@@ -142,7 +174,7 @@ jobs:
           npm run build
           npx tauri ios init --ci
 
-          # Apply blue-purple focus vector SVG icon directly into iOS Assets.xcassets!
+          # Apply vector SVG icon directly into iOS Assets.xcassets!
           npx tauri icon src-tauri/icons/app-icon-mobile.svg
           if [ -d "src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset" ]; then
             cp -f src-tauri/icons/ios/*.png src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/ || true
@@ -159,14 +191,18 @@ jobs:
           mkdir -p src-tauri/gen/apple/assets
           cp -R dist/* src-tauri/gen/apple/assets/ || true
 
-          # 3. Replace cli-options-server dependent xcode-script in project.yml, embed iOS Photos Share Extension (.appex) & regenerate xcodeproj (v0.42.0 Item #13)
+          # 3. Replace cli-options-server dependent xcode-script in project.yml, embed iOS Photos Share Extension (.appex) & regenerate xcodeproj
           perl -pi -e 's|npm run -- tauri ios xcode-script.*|echo "Using prebuilt libapp.a"|g' src-tauri/gen/apple/project.yml
           rm -rf src-tauri/gen/apple/ShareExtension
           mkdir -p src-tauri/gen/apple/ShareExtension
           cp src-tauri/ios-share-extension/ShareViewController.swift src-tauri/gen/apple/ShareExtension/
           cp src-tauri/ios-share-extension/Info.plist src-tauri/gen/apple/ShareExtension/
+          if [ "$VITE_APP_FLAVOR" = "cineedrop" ]; then
+            perl -pi -e 's|CineeCatch 妙捕|CineeDrop 妙传|g; s|cineecatch://|cineedrop://|g' src-tauri/gen/apple/ShareExtension/ShareViewController.swift
+            perl -pi -e 's|CineeCatch 妙捕|CineeDrop 妙传|g; s|CineeCatch|CineeDrop|g; s|<string>cineecatch</string>|<string>cineedrop</string>|g' src-tauri/gen/apple/ShareExtension/Info.plist
+          fi
           VER_IOS=$(node -p "require('./package.json').version")
-          python3 src-tauri/ios-share-extension/patch_project_yml.py src-tauri/gen/apple/project.yml "$VER_IOS"
+          python3 -B src-tauri/ios-share-extension/patch_project_yml.py src-tauri/gen/apple/project.yml "$VER_IOS"
           xcodegen generate --spec src-tauri/gen/apple/project.yml --project src-tauri/gen/apple
 
           # 4. Configure iOS Local Network, Photo Library, Camera, Files App Sharing & ATS permissions (Host App Info.plist only!)
@@ -176,17 +212,13 @@ jobs:
             fi
             if [ -f "$PLIST" ]; then
               /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 'CineeCatch 妙捕需要访问本地局域网以发现同网设备并高速同步剪贴板与文件。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string '${APP_DISPLAY_NAME}需要访问本地局域网以发现同网设备并高速同步剪贴板与文件。'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string 'CineeCatch 妙捕需要访问相册以多选照片或视频进行白板涂鸦、OCR 图转文字及隔空快传。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string '${APP_DISPLAY_NAME}需要访问照片图库以导入或保存接收到的照片与视频。'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryAddUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string 'CineeCatch 妙捕需要保存图像至系统相册。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string '${APP_DISPLAY_NAME}需要将「照片图库」标签接收的照片与视频保存至系统相册。'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'CineeCatch 妙捕需要调用相机拍照并直接隔空快传或提取文字。'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string 'CineeCatch 妙捕需要访问照片图库以导入或保存接收到的照片与视频。'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryAddUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string 'CineeCatch 妙捕需要将「照片图库」标签接收的照片与视频保存至系统相册。'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string '${APP_DISPLAY_NAME}需要调用相机拍照并直接隔空快传。'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "$PLIST" 2>/dev/null || true
               /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
               /usr/libexec/PlistBuddy -c "Delete :LSSupportsOpeningDocumentsInPlace" "$PLIST" 2>/dev/null || true
@@ -195,11 +227,11 @@ jobs:
               /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
-              # Register "Open With CineeCatch" (e.g. from WeChat / Files App) via CFBundleDocumentTypes
+              # Register "Open With" (WeChat / Files App) via CFBundleDocumentTypes
               /usr/libexec/PlistBuddy -c "Delete :CFBundleDocumentTypes" "$PLIST" 2>/dev/null || true
               /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0 dict" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string 'CineeCatch Transferable File'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string '${APP_NAME} Transferable File'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string 'Viewer'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string 'Alternate'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "$PLIST"
@@ -220,13 +252,13 @@ jobs:
               /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:14 string 'org.openxmlformats.wordprocessingml.document'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:15 string 'org.openxmlformats.spreadsheetml.sheet'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:16 string 'org.openxmlformats.presentationml.presentation'" "$PLIST"
-              # Register custom URL Scheme cineecatch:// for iOS Shortcuts 1-tap Back-Tap screenshot linkage!
+              # Register custom URL Scheme (cineecatch:// or cineedrop://)
               /usr/libexec/PlistBuddy -c "Delete :CFBundleURLTypes" "$PLIST" 2>/dev/null || true
               /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string 'com.strilenliu.cineecatch'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string '${APP_BUNDLE_ID}'" "$PLIST"
               /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string 'cineecatch'" "$PLIST"
+              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string '${APP_SCHEME}'" "$PLIST"
             fi
           done
 
@@ -255,15 +287,15 @@ jobs:
           VER=$(node -p "require('./package.json').version")
           mkdir -p ipa_stage/Payload
           cp -R "$APP_DIR" ipa_stage/Payload/
-          (cd ipa_stage && zip -qry "../CineeCatch_${VER}_ios_unsigned.ipa" Payload)
-          ls -lh "CineeCatch_${VER}_ios_unsigned.ipa"
+          (cd ipa_stage && zip -qry "../${APP_NAME}_${VER}_ios_unsigned.ipa" Payload)
+          ls -lh "${APP_NAME}_${VER}_ios_unsigned.ipa"
 
       - name: Upload Unsigned iOS IPA Artifact
         if: startsWith(matrix.platform, 'macos-')
         uses: actions/upload-artifact@v4
         with:
-          name: CineeCatch-iOS-Unsigned-IPA
-          path: CineeCatch_*_ios_unsigned.ipa
+          name: ${{ env.APP_NAME }}-iOS-Unsigned-IPA
+          path: "*_ios_unsigned.ipa"
 
       - name: Attach Unsigned iOS IPA to GitHub Release
         if: startsWith(matrix.platform, 'macos-') && startsWith(github.ref, 'refs/tags/v')
@@ -272,9 +304,9 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           VER=$(node -p "require('./package.json').version")
-          FILE="CineeCatch_${VER}_ios_unsigned.ipa"
+          FILE="${APP_NAME}_${VER}_ios_unsigned.ipa"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "CineeCatch 妙捕 $TAG" --generate-notes || true
+            gh release create "$TAG" --title "${APP_DISPLAY_NAME} $TAG" --generate-notes || true
           fi
           for i in $(seq 1 15); do
             if gh release view "$TAG" >/dev/null 2>&1; then
@@ -294,6 +326,31 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Configure Product Flavor (CineeCatch vs CineeDrop)
+        shell: bash
+        run: |
+          if [ "${GITHUB_REPOSITORY##*/}" = "CineeDrop" ]; then
+            echo "VITE_APP_FLAVOR=cineedrop" >> $GITHUB_ENV
+            echo "APP_NAME=CineeDrop" >> $GITHUB_ENV
+            echo "APP_DISPLAY_NAME=CineeDrop 妙传" >> $GITHUB_ENV
+            cp -rf src-tauri/icons-drop/* src-tauri/icons/
+            node -e '
+              const fs = require("fs");
+              const base = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
+              const drop = JSON.parse(fs.readFileSync("src-tauri/tauri.drop.conf.json", "utf8"));
+              base.productName = drop.productName;
+              base.identifier = drop.identifier;
+              base.app.windows[0] = Object.assign({}, base.app.windows[0], drop.app.windows[0]);
+              base.bundle.shortDescription = drop.bundle.shortDescription;
+              base.bundle.longDescription = drop.bundle.longDescription;
+              fs.writeFileSync("src-tauri/tauri.conf.json", JSON.stringify(base, null, 2) + "\n");
+            '
+          else
+            echo "VITE_APP_FLAVOR=cineecatch" >> $GITHUB_ENV
+            echo "APP_NAME=CineeCatch" >> $GITHUB_ENV
+            echo "APP_DISPLAY_NAME=CineeCatch 妙捕" >> $GITHUB_ENV
+          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -356,15 +413,21 @@ jobs:
           EOF
           npx tauri android init --ci
           npx tauri icon src-tauri/icons/app-icon-mobile.svg
-          # Apply native Android WindowInsets padding (status bar, notch, 3-button nav bar, IME) in MainActivity.kt (v0.43.0 Item #2)
+          # Apply safe WindowInsets padding + Android Share / Open-With content:// intake in MainActivity.kt (v0.45.0 Items #6 & #7)
           python3 -B src-tauri/android-helpers/patch_main_activity.py
-          # Register Android Share / "Open With CineeCatch" intents in AndroidManifest.xml
+          # Patch AndroidManifest.xml: enable usesCleartextTraffic (Huawei FLA-AL20 Android 9 WebView!), singleTask launchMode, & Share intents!
           MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
-          if [ -f "$MANIFEST" ] && ! grep -q "android.intent.action.SEND" "$MANIFEST"; then
-            python3 - << 'PYEOF'
+          if [ -f "$MANIFEST" ]; then
+            python3 -B - << 'PYEOF'
+          import re
           p = "src-tauri/gen/android/app/src/main/AndroidManifest.xml"
           s = open(p, "r", encoding="utf-8").read()
-          intent_xml = """
+          if "android:usesCleartextTraffic" not in s:
+              s = s.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+          if "android:launchMode=" not in s:
+              s = s.replace("<activity", '<activity android:launchMode="singleTask"', 1)
+          if "android.intent.action.SEND" not in s:
+              intent_xml = """
               <intent-filter>
                   <action android:name="android.intent.action.SEND" />
                   <category android:name="android.intent.category.DEFAULT" />
@@ -384,10 +447,10 @@ jobs:
                   <data android:mimeType="*/*" />
               </intent-filter>
           """
-          idx = s.find("</activity>")
-          if idx != -1:
-              s = s[:idx] + intent_xml + s[idx:]
-              open(p, "w", encoding="utf-8").write(s)
+              idx = s.find("</activity>")
+              if idx != -1:
+                  s = s[:idx] + intent_xml + s[idx:]
+          open(p, "w", encoding="utf-8").write(s)
           PYEOF
           fi
           npx tauri android build --apk --target aarch64
@@ -395,8 +458,8 @@ jobs:
           RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
           echo "Built raw Android APK: $RAW_APK"
 
-          # Sign Android APK with v1+v2+v3 APK Signature Scheme so Android never fails with "未包含任何证书"! (v0.37.0 Item #14)
-          KEYSTORE_FILE="$RUNNER_TEMP/cineecatch-release.jks"
+          # Sign Android APK with v1+v2+v3 APK Signature Scheme so Android never fails with "未包含任何证书"!
+          KEYSTORE_FILE="$RUNNER_TEMP/release.jks"
           KEY_ALIAS="${ANDROID_KEY_ALIAS:-cineecatch}"
           STORE_PASS="${ANDROID_KEYSTORE_PASSWORD:-cineecatch2026}"
           KEY_PASS="${ANDROID_KEY_PASSWORD:-cineecatch2026}"
@@ -411,7 +474,7 @@ jobs:
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
-              -dname "CN=CineeCatch, OU=Strilen, O=CineeCatch, L=Beijing, S=Beijing, C=CN"
+              -dname "CN=${APP_NAME}, OU=Strilen, O=${APP_NAME}, L=Beijing, S=Beijing, C=CN"
           fi
 
           BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
@@ -424,16 +487,16 @@ jobs:
             --v1-signing-enabled true \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
-            --out "CineeCatch_${VER}_android_arm64.apk" \
+            --out "${APP_NAME}_${VER}_android_arm64.apk" \
             "$RUNNER_TEMP/aligned.apk"
-          "$BUILD_TOOLS/apksigner" verify --verbose "CineeCatch_${VER}_android_arm64.apk"
-          ls -lh "CineeCatch_${VER}_android_arm64.apk"
+          "$BUILD_TOOLS/apksigner" verify --verbose "${APP_NAME}_${VER}_android_arm64.apk"
+          ls -lh "${APP_NAME}_${VER}_android_arm64.apk"
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CineeCatch-Android-APK
-          path: CineeCatch_*_android_arm64.apk
+          name: ${{ env.APP_NAME }}-Android-APK
+          path: "*_android_arm64.apk"
 
       - name: Attach Android APK to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.target_tag != ''
@@ -443,9 +506,9 @@ jobs:
         run: |
           TAG="${INPUT_TARGET_TAG:-$GITHUB_REF_NAME}"
           VER=$(node -p "require('./package.json').version")
-          FILE="CineeCatch_${VER}_android_arm64.apk"
+          FILE="${APP_NAME}_${VER}_android_arm64.apk"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "CineeCatch 妙捕 $TAG" --generate-notes || true
+            gh release create "$TAG" --title "${APP_DISPLAY_NAME} $TAG" --generate-notes || true
           fi
           for i in $(seq 1 15); do
             if gh release view "$TAG" >/dev/null 2>&1; then
@@ -458,7 +521,7 @@ jobs:
           echo "Failed to attach $FILE to $TAG after retries"
           exit 1
 
-  # 3. Full-Suite Remaining Packages — only on full_suite dispatch (tag push builds 4 slim artifacts only)
+  # 3. Full-Suite Remaining Packages — only on full_suite dispatch (tag push builds 5 default artifacts)
   build-full-extras:
     needs: [build-desktop, build-android]
     if: always() && github.event_name == 'workflow_dispatch' && inputs.full_suite == true && inputs.android_only != true
@@ -489,6 +552,33 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Configure Product Flavor (CineeCatch vs CineeDrop)
+        shell: bash
+        run: |
+          if [ "${GITHUB_REPOSITORY##*/}" = "CineeDrop" ]; then
+            echo "VITE_APP_FLAVOR=cineedrop" >> $GITHUB_ENV
+            echo "APP_NAME=CineeDrop" >> $GITHUB_ENV
+            echo "APP_DISPLAY_NAME=CineeDrop 妙传" >> $GITHUB_ENV
+            echo "APP_RELEASE_BODY=CineeDrop 妙传 — Cross-platform Encrypted AirSync File Transfer & Real-Time Multi-Format Shared Clipboard." >> $GITHUB_ENV
+            cp -rf src-tauri/icons-drop/* src-tauri/icons/
+            node -e '
+              const fs = require("fs");
+              const base = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
+              const drop = JSON.parse(fs.readFileSync("src-tauri/tauri.drop.conf.json", "utf8"));
+              base.productName = drop.productName;
+              base.identifier = drop.identifier;
+              base.app.windows[0] = Object.assign({}, base.app.windows[0], drop.app.windows[0]);
+              base.bundle.shortDescription = drop.bundle.shortDescription;
+              base.bundle.longDescription = drop.bundle.longDescription;
+              fs.writeFileSync("src-tauri/tauri.conf.json", JSON.stringify(base, null, 2) + "\n");
+            '
+          else
+            echo "VITE_APP_FLAVOR=cineecatch" >> $GITHUB_ENV
+            echo "APP_NAME=CineeCatch" >> $GITHUB_ENV
+            echo "APP_DISPLAY_NAME=CineeCatch 妙捕" >> $GITHUB_ENV
+            echo "APP_RELEASE_BODY=CineeCatch 妙捕 — Cross-platform Screen Capture, Whiteboard, Hybrid OCR & Real-Time Multi-Format Shared Clipboard." >> $GITHUB_ENV
+          fi
 
       - name: Configure macOS 10.15 Catalina C/C++ deployment flags for legacy Intel Macs
         if: startsWith(matrix.platform, 'macos-')
@@ -544,15 +634,14 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VITE_APP_FLAVOR: ${{ env.VITE_APP_FLAVOR }}
           MACOSX_DEPLOYMENT_TARGET: "10.15"
           CMAKE_OSX_DEPLOYMENT_TARGET: "10.15"
           APPIMAGE_EXTRACT_AND_RUN: "1"
         with:
           tagName: v__VERSION__
-          releaseName: "CineeCatch 妙捕 v__VERSION__"
-          releaseBody: "Cross-platform Screen Capture, Whiteboard, Hybrid OCR & Real-Time Multi-Format Shared Clipboard with Sliding-Window ARQ File Transfer."
+          releaseName: "${{ env.APP_DISPLAY_NAME }} v__VERSION__"
+          releaseBody: "${{ env.APP_RELEASE_BODY }}"
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
-
-  # (iOS .ipa is built on the same macos-15 runner inside build-desktop to avoid 2nd macOS runner queue timeouts!)

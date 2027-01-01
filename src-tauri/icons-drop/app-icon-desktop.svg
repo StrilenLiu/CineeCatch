@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="dropBgDesktop" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1ED8C8" />
+      <stop offset="50%" stop-color="#0FA5E9" />
+      <stop offset="100%" stop-color="#2568EB" />
+    </linearGradient>
+    <radialGradient id="dropSheenDesktop" cx="24%" cy="18%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </radialGradient>
+    <filter id="dropGlowDesktop" x="-12%" y="-12%" width="124%" height="124%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#0C4A6E" flood-opacity="0.22" />
+    </filter>
+  </defs>
+
+  <!-- Rounded Squircle for Desktop Taskbar / Dock -->
+  <rect x="52" y="52" width="920" height="920" rx="216" ry="216" fill="url(#dropBgDesktop)" />
+  <rect x="52" y="52" width="920" height="920" rx="216" ry="216" fill="url(#dropSheenDesktop)" />
+
+  <!-- CineeDrop Minimalist Tight Icon: Sphere centered at (512,512), 2 concentric arcs, 208..816 tight corner brackets -->
+  <g filter="url(#dropGlowDesktop)">
+    <path d="M208 354 V240 A32 32 0 0 1 240 208 H354 V258 H258 V354 Z" fill="#FFFFFF" />
+    <path d="M670 208 H784 A32 32 0 0 1 816 240 V354 H766 V258 H670 Z" fill="#FFFFFF" />
+    <path d="M208 670 V784 A32 32 0 0 0 240 816 H354 V766 H258 V670 Z" fill="#FFFFFF" />
+    <path d="M816 670 V784 A32 32 0 0 1 784 816 H670 V766 H766 V670 Z" fill="#FFFFFF" />
+    <!-- Left 2 Strictly Concentric Arcs centered at EXACT (512, 512), R=172 & R=234 -->
+    <path d="M 363.0 426 A 172 172 0 0 0 363.0 598" fill="none" stroke="#FFFFFF" stroke-opacity="0.98" stroke-width="34" stroke-linecap="round" />
+    <path d="M 309.4 395 A 234 234 0 0 0 309.4 629" fill="none" stroke="#FFFFFF" stroke-opacity="0.72" stroke-width="32" stroke-linecap="round" />
+    <!-- Right 2 Strictly Concentric Arcs centered at EXACT (512, 512), R=172 & R=234 -->
+    <path d="M 661.0 426 A 172 172 0 0 1 661.0 598" fill="none" stroke="#FFFFFF" stroke-opacity="0.98" stroke-width="34" stroke-linecap="round" />
+    <path d="M 714.6 395 A 234 234 0 0 1 714.6 629" fill="none" stroke="#FFFFFF" stroke-opacity="0.72" stroke-width="32" stroke-linecap="round" />
+    <!-- Exact Tangent Teardrop whose Lower Sphere is centered at EXACT (512, 512), R=108 -->
+    <path d="M 512 294 C 537 338 579 410 605.8 458.5 A 108 108 0 1 1 418.2 458.5 C 445 410 487 338 512 294 Z" fill="#FFFFFF" />
+  </g>
+</svg>

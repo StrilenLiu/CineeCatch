@@ -115,22 +115,29 @@ pub fn get_cache_stats(
 ) -> AppCacheStats {
     let save_dir = p2p.profile.read().save_dir.clone();
     let (r1, c1) = dir_size_and_count(&app_resume_cache_dir(&app));
+    let lan_resume_dir = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| app_storage_dir(&app))
+        .join("lan_resume");
+    let (r_lan, c_lan) = dir_size_and_count(&lan_resume_dir);
     let legacy_resume = std::path::PathBuf::from(&save_dir).join(".cineecatch_resume");
     let (r2, c2) = dir_size_and_count(&legacy_resume);
     let (i1, ci1) = dir_size_and_count(&shared_inbox_dir(&app));
     let (i2, ci2) = dir_size_and_count(&std::env::temp_dir().join("cineecatch_shared_inbox"));
     let (t1, ct1) = dir_size_and_count(&std::env::temp_dir().join("cineecatch_mobile_uploads"));
     let (t2, ct2) = dir_size_and_count(&std::env::temp_dir().join("cineecatch_uploads"));
+    let (t3, ct3) = dir_size_and_count(&std::env::temp_dir().join("cineecatch_staged"));
 
-    let resume_bytes = r1 + r2;
+    let resume_bytes = r1 + r_lan + r2;
     let inbox_bytes = i1 + i2;
-    let temp_bytes = t1 + t2;
+    let temp_bytes = t1 + t2 + t3;
     AppCacheStats {
         total_bytes: resume_bytes + inbox_bytes + temp_bytes,
         resume_bytes,
         inbox_bytes,
         temp_bytes,
-        file_count: c1 + c2 + ci1 + ci2 + ct1 + ct2,
+        file_count: c1 + c_lan + c2 + ci1 + ci2 + ct1 + ct2 + ct3,
     }
 }
 
@@ -142,11 +149,16 @@ pub fn clear_app_cache(
     let before = get_cache_stats(app.clone(), p2p.clone());
     let save_dir = p2p.profile.read().save_dir.clone();
     remove_dir_contents(&app_resume_cache_dir(&app));
+    if let Ok(cache_dir) = app.path().app_cache_dir() {
+        remove_dir_contents(&cache_dir.join("lan_resume"));
+        remove_dir_contents(&cache_dir.join("ios_exports"));
+    }
     purge_legacy_resume_in_save_dir(&save_dir);
     remove_dir_contents(&shared_inbox_dir(&app));
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join("cineecatch_shared_inbox"));
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join("cineecatch_mobile_uploads"));
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join("cineecatch_uploads"));
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join("cineecatch_staged"));
     // Also clean any orphaned `.cineecatch_part` temp files in save_dir older than 5 minutes
     if let Ok(entries) = std::fs::read_dir(&save_dir) {
         for e in entries.flatten() {
@@ -166,12 +178,14 @@ pub fn cleanup_staged_files(app: AppHandle, paths: Vec<String>) {
     let tmp_inbox = std::env::temp_dir().join("cineecatch_shared_inbox");
     let tmp_mobile = std::env::temp_dir().join("cineecatch_mobile_uploads");
     let tmp_up = std::env::temp_dir().join("cineecatch_uploads");
+    let tmp_staged = std::env::temp_dir().join("cineecatch_staged");
     for raw in paths {
         let p = std::path::PathBuf::from(&raw);
         let is_staged = p.starts_with(&inbox_dir)
             || p.starts_with(&tmp_inbox)
             || p.starts_with(&tmp_mobile)
-            || p.starts_with(&tmp_up);
+            || p.starts_with(&tmp_up)
+            || p.starts_with(&tmp_staged);
         if is_staged && p.is_file() {
             let _ = std::fs::remove_file(&p);
         }
@@ -220,7 +234,8 @@ pub fn save_transfer_history_disk(app: &AppHandle, records: Vec<TransferRecord>)
 pub fn format_transfer_history_text(records: &[TransferRecord]) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "=== CineeCatch 妙捕 v{} 历史收发记录 (导出时间 {} · 共 {} 条) ===\n\n",
+        "=== {} v{} 历史收发记录 (导出时间 {} · 共 {} 条) ===\n\n",
+        crate::app_brand_zh(),
         env!("CARGO_PKG_VERSION"),
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
         records.len()

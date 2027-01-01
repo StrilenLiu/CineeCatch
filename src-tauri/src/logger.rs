@@ -203,12 +203,14 @@ pub fn init_persistent_logger(app: &tauri::AppHandle) {
         "app",
         bi(
             format!(
-                "CineeCatch 妙捕 v{} 已启动（继承 {} 条历史运行日志）",
+                "{} v{} 已启动（继承 {} 条历史运行日志）",
+                crate::app_brand_zh(),
                 env!("CARGO_PKG_VERSION"),
                 inherited_count
             ),
             format!(
-                "CineeCatch v{} started (inherited {} previous log entries)",
+                "{} v{} started (inherited {} previous log entries)",
+                crate::app_brand_name(),
                 env!("CARGO_PKG_VERSION"),
                 inherited_count
             ),
@@ -343,11 +345,270 @@ pub fn export_app_logs_text() -> String {
 }
 
 /// Native Rust text file writer — bypasses Tauri v2 JS plugin:fs ACL restrictions on macOS/Win/Linux!
+/// Also safely strips `file://` URLs & percent-encoding returned by mobile/macOS file dialogs.
 #[tauri::command]
 pub fn save_text_file(file_path: String, content: String) -> Result<String, String> {
-    std::fs::write(&file_path, content.as_bytes())
+    let cleaned = if let Some(stripped) = file_path.strip_prefix("file://") {
+        let dec = urlencoding::decode(stripped)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| stripped.to_string());
+        #[cfg(target_os = "windows")]
+        {
+            dec.trim_start_matches('/').to_string()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            dec
+        }
+    } else {
+        file_path.clone()
+    };
+    let target = PathBuf::from(&cleaned);
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    std::fs::write(&target, content.as_bytes())
         .map_err(|e| format!("保存文本/日志文件失败: {}", e))?;
-    Ok(file_path)
+    Ok(cleaned)
+}
+
+/// Native iOS text/log exporter via `UIDocumentPickerViewController` (Export Mode = 2) (v0.45.0 Item #14).
+/// Avoids iOS sandbox `os error 2` / `EPERM` when exporting logs or transfer history to iCloud Drive,
+/// OneDrive, On My iPhone, Downloads, or custom Files providers!
+#[tauri::command]
+pub async fn export_text_file_ios(
+    app_handle: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    file_name: String,
+    content: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "ios")]
+    {
+        use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+        use objc2::{class, msg_send};
+        use std::ffi::{CStr, CString};
+        use std::sync::Mutex;
+        use tauri::Manager;
+
+        let safe_name = crate::p2p::sanitize_filename_pub(&file_name);
+        let export_dir = app_handle
+            .path()
+            .app_cache_dir()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("ios_exports");
+        let _ = std::fs::create_dir_all(&export_dir);
+        let temp_file = export_dir.join(&safe_name);
+        std::fs::write(&temp_file, content.as_bytes())
+            .map_err(|e| format!("创建临时导出文件失败: {}", e))?;
+        let temp_path_str = temp_file.to_string_lossy().to_string();
+
+        static EXPORT_TX: OnceLock<Mutex<Option<tokio::sync::oneshot::Sender<Option<String>>>>> =
+            OnceLock::new();
+        static ACTIVE_EXPORT_DELEGATE: std::sync::atomic::AtomicPtr<AnyObject> =
+            std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+        {
+            let slot = EXPORT_TX.get_or_init(|| Mutex::new(None));
+            *slot.lock().unwrap() = Some(tx);
+        }
+
+        let path_for_ui = temp_path_str.clone();
+        window
+            .run_on_main_thread(move || unsafe {
+                let del_cls: &AnyClass =
+                    if let Some(c) = AnyClass::get(c"CineeCatchTextExportDelegate") {
+                        c
+                    } else {
+                        let mut b = ClassBuilder::new(
+                            c"CineeCatchTextExportDelegate",
+                            class!(NSObject),
+                        )
+                        .expect("register CineeCatchTextExportDelegate");
+
+                        unsafe extern "C-unwind" fn did_pick(
+                            _this: *mut AnyObject,
+                            _cmd: Sel,
+                            _controller: *mut AnyObject,
+                            urls: *mut AnyObject,
+                        ) {
+                            let mut dest_str: Option<String> = None;
+                            if !urls.is_null() {
+                                let count: usize = msg_send![urls, count];
+                                if count > 0 {
+                                    let url: *mut AnyObject =
+                                        msg_send![urls, objectAtIndex: 0usize];
+                                    if !url.is_null() {
+                                        let p_ns: *mut AnyObject = msg_send![url, path];
+                                        if !p_ns.is_null() {
+                                            let cptr: *const std::os::raw::c_char =
+                                                msg_send![p_ns, UTF8String];
+                                            if !cptr.is_null() {
+                                                dest_str = Some(
+                                                    CStr::from_ptr(cptr)
+                                                        .to_string_lossy()
+                                                        .to_string(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(slot) = EXPORT_TX.get() {
+                                if let Some(sender) = slot.lock().unwrap().take() {
+                                    let _ = sender
+                                        .send(Some(dest_str.unwrap_or_else(|| "iOS Files".to_string())));
+                                }
+                            }
+                        }
+
+                        unsafe extern "C-unwind" fn did_cancel(
+                            _this: *mut AnyObject,
+                            _cmd: Sel,
+                            _controller: *mut AnyObject,
+                        ) {
+                            if let Some(slot) = EXPORT_TX.get() {
+                                if let Some(sender) = slot.lock().unwrap().take() {
+                                    let _ = sender.send(None);
+                                }
+                            }
+                        }
+
+                        b.add_method(
+                            objc2::sel!(documentPicker:didPickDocumentsAtURLs:),
+                            did_pick
+                                as unsafe extern "C-unwind" fn(
+                                    *mut AnyObject,
+                                    Sel,
+                                    *mut AnyObject,
+                                    *mut AnyObject,
+                                ),
+                        );
+                        b.add_method(
+                            objc2::sel!(documentPickerWasCancelled:),
+                            did_cancel
+                                as unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+                        );
+                        b.register()
+                    };
+
+                let Ok(c_path) = CString::new(path_for_ui) else {
+                    if let Some(slot) = EXPORT_TX.get() {
+                        if let Some(sender) = slot.lock().unwrap().take() {
+                            let _ = sender.send(None);
+                        }
+                    }
+                    return;
+                };
+                let ns_path: *mut AnyObject =
+                    msg_send![class!(NSString), stringWithUTF8String: c_path.as_ptr()];
+                let ns_url: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: ns_path];
+                if ns_url.is_null() {
+                    if let Some(slot) = EXPORT_TX.get() {
+                        if let Some(sender) = slot.lock().unwrap().take() {
+                            let _ = sender.send(None);
+                        }
+                    }
+                    return;
+                }
+                let urls_arr: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: ns_url];
+                let picker_alloc: *mut AnyObject =
+                    msg_send![class!(UIDocumentPickerViewController), alloc];
+                // UIDocumentPickerModeExportToService = 2 (copies into iCloud / OneDrive / On My iPhone safely!)
+                let picker: *mut AnyObject = msg_send![
+                    picker_alloc,
+                    initWithURLs: urls_arr,
+                    inMode: 2usize
+                ];
+                if picker.is_null() {
+                    if let Some(slot) = EXPORT_TX.get() {
+                        if let Some(sender) = slot.lock().unwrap().take() {
+                            let _ = sender.send(None);
+                        }
+                    }
+                    return;
+                }
+
+                let del_alloc: *mut AnyObject = msg_send![del_cls, alloc];
+                let delegate: *mut AnyObject = msg_send![del_alloc, init];
+                let prev = ACTIVE_EXPORT_DELEGATE.swap(delegate, Ordering::SeqCst);
+                if !prev.is_null() {
+                    let _: () = msg_send![prev, release];
+                }
+                let _: () = msg_send![picker, setDelegate: delegate];
+
+                let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
+                let mut root_vc: *mut AnyObject = std::ptr::null_mut();
+                let scenes: *mut AnyObject = msg_send![app, connectedScenes];
+                if !scenes.is_null() {
+                    let all_scenes: *mut AnyObject = msg_send![scenes, allObjects];
+                    let count: usize = msg_send![all_scenes, count];
+                    for i in 0..count {
+                        let scene: *mut AnyObject = msg_send![all_scenes, objectAtIndex: i];
+                        let is_win_scene: Bool =
+                            msg_send![scene, isKindOfClass: class!(UIWindowScene)];
+                        if is_win_scene.as_bool() {
+                            let wins: *mut AnyObject = msg_send![scene, windows];
+                            let wcount: usize = msg_send![wins, count];
+                            for j in 0..wcount {
+                                let w: *mut AnyObject = msg_send![wins, objectAtIndex: j];
+                                let is_key: Bool = msg_send![w, isKeyWindow];
+                                if is_key.as_bool() {
+                                    root_vc = msg_send![w, rootViewController];
+                                    break;
+                                }
+                            }
+                            if root_vc.is_null() && wcount > 0 {
+                                let w: *mut AnyObject = msg_send![wins, objectAtIndex: 0usize];
+                                root_vc = msg_send![w, rootViewController];
+                            }
+                        }
+                        if !root_vc.is_null() {
+                            break;
+                        }
+                    }
+                }
+                if root_vc.is_null() {
+                    let key_win: *mut AnyObject = msg_send![app, keyWindow];
+                    if !key_win.is_null() {
+                        root_vc = msg_send![key_win, rootViewController];
+                    }
+                }
+                if root_vc.is_null() {
+                    return;
+                }
+                let mut top_vc = root_vc;
+                for _ in 0..8 {
+                    let presented: *mut AnyObject = msg_send![top_vc, presentedViewController];
+                    if presented.is_null() {
+                        break;
+                    }
+                    top_vc = presented;
+                }
+                let _: () = msg_send![
+                    top_vc,
+                    presentViewController: picker,
+                    animated: Bool::YES,
+                    completion: std::ptr::null_mut::<AnyObject>()
+                ];
+            })
+            .map_err(|e| format!("无法打开 iOS 文件导出选择器: {}", e))?;
+
+        let result = match rx.await {
+            Ok(Some(dest)) => Ok(dest),
+            _ => Err("CANCELLED".to_string()),
+        };
+        let _ = std::fs::remove_file(&temp_file);
+        result
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (app_handle, window, file_name, content);
+        Err("NOT_IOS".to_string())
+    }
 }
 
 #[cfg(test)]

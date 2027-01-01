@@ -1,33 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
-    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+    <linearGradient id="bgGradMobile" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#3898EC" />
       <stop offset="48%" stop-color="#5374F7" />
       <stop offset="100%" stop-color="#7B4DFF" />
     </linearGradient>
-    <filter id="softGlow" x="-10%" y="-10%" width="120%" height="120%">
-      <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="#1E293B" flood-opacity="0.18" />
+    <radialGradient id="sheenMobile" cx="24%" cy="18%" r="65%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </radialGradient>
+    <filter id="softGlowMobile" x="-12%" y="-12%" width="124%" height="124%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#1E1B4B" flood-opacity="0.22" />
     </filter>
   </defs>
 
   <!-- Full-bleed gradient canvas for iOS & Android adaptive/superellipse icon masks -->
-  <rect x="0" y="0" width="1024" height="1024" fill="url(#bgGrad)" />
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#bgGradMobile)" />
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#sheenMobile)" />
 
-  <!-- Focus Viewfinder Corner Brackets & Center Lens -->
-  <g filter="url(#softGlow)">
-    <!-- Top-Left Bracket -->
-    <path d="M236 392 V268 A32 32 0 0 1 268 236 H392 V304 H304 V392 Z" fill="#FFFFFF" />
-    <!-- Top-Right Bracket -->
-    <path d="M632 236 H756 A32 32 0 0 1 788 268 V392 H720 V304 H632 Z" fill="#FFFFFF" />
-    <!-- Bottom-Left Bracket -->
-    <path d="M236 632 V756 A32 32 0 0 0 268 788 H392 V720 H304 V632 Z" fill="#FFFFFF" />
-    <!-- Bottom-Right Bracket -->
-    <path d="M788 632 V756 A32 32 0 0 1 756 788 H632 V720 H720 V632 Z" fill="#FFFFFF" />
-
-    <!-- Center Focus Lens Ring -->
-    <circle cx="512" cy="512" r="138" fill="none" stroke="#FFFFFF" stroke-width="62" />
-
-    <!-- Signature Cyan-Mint Focus Lock Dot -->
-    <circle cx="624" cy="396" r="38" fill="#2EE5B5" />
+  <!-- CineeCatch Refined Viewfinder (Enlarged 196..828 frame, sleeker strokes, no dot) -->
+  <g filter="url(#softGlowMobile)">
+    <path d="M196 350 V230 A34 34 0 0 1 230 196 H350 V248 H248 V350 Z" fill="#FFFFFF" />
+    <path d="M674 196 H794 A34 34 0 0 1 828 230 V350 H776 V248 H674 Z" fill="#FFFFFF" />
+    <path d="M196 674 V794 A34 34 0 0 0 230 828 H350 V776 H248 V674 Z" fill="#FFFFFF" />
+    <path d="M828 674 V794 A34 34 0 0 1 794 828 H674 V776 H776 V674 Z" fill="#FFFFFF" />
+    <circle cx="512" cy="512" r="162" fill="none" stroke="#FFFFFF" stroke-width="48" />
+    <line x1="512" y1="252" x2="512" y2="322" stroke="#FFFFFF" stroke-width="38" stroke-linecap="round" />
+    <line x1="512" y1="702" x2="512" y2="772" stroke="#FFFFFF" stroke-width="38" stroke-linecap="round" />
+    <line x1="252" y1="512" x2="322" y2="512" stroke="#FFFFFF" stroke-width="38" stroke-linecap="round" />
+    <line x1="702" y1="512" x2="772" y2="512" stroke="#FFFFFF" stroke-width="38" stroke-linecap="round" />
   </g>
 </svg>

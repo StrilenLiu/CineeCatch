@@ -35,7 +35,7 @@ use tower_http::cors::CorsLayer;
 
 const MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
 const DISCOVERY_PORT: u16 = 53318;
-const DEFAULT_HTTP_PORT: u16 = 53319;
+const DEFAULT_HTTP_PORT: u16 = if crate::IS_CINEEDROP { 53320 } else { 53319 };
 const MAGIC_HEADER: &str = "CINEECATCH_P2P_V1";
 const MOBILE_WEB_HTML: &str = include_str!("mobile_web.html");
 
@@ -490,6 +490,8 @@ pub struct P2pState {
     pub active_controls: RwLock<HashMap<String, watch::Sender<TransferControl>>>,
     /// Active LAN remote endpoint per transfer_id -> (ip, port, batch_id) for instant bidirectional Pause/Resume/Stop sync!
     pub active_lan_remotes: RwLock<HashMap<String, (String, u16, Option<String>)>>,
+    /// LAN transfer_ids stopped via priority preemption pause (keep partial resume file on disk! v0.45.0 Item #10)
+    pub preempted_lan_ids: RwLock<HashSet<String>>,
     /// Real-time incoming LAN transfer progress map: transfer_id -> (written_bytes, total_bytes, speed_bps, done)
     /// Polled by LAN sender so sender & receiver progress bars stay strictly 1:1 synchronized!
     pub incoming_progress: RwLock<HashMap<String, (u64, u64, u64, bool)>>,
@@ -1066,6 +1068,7 @@ impl P2pState {
             blocked_peers: RwLock::new(HashSet::new()),
             active_controls: RwLock::new(HashMap::new()),
             active_lan_remotes: RwLock::new(HashMap::new()),
+            preempted_lan_ids: RwLock::new(HashSet::new()),
             incoming_progress: RwLock::new(HashMap::new()),
             lan_pulls: RwLock::new(HashMap::new()),
             batch_commits: RwLock::new(HashMap::new()),
@@ -1495,8 +1498,13 @@ async fn start_http_server(state: Arc<P2pState>) {
         .route("/api/v1/cancel/:id", post(handle_remote_cancel))
         .route("/api/v1/control/:id", post(handle_remote_control))
         .route("/api/v1/transfer-progress/:id", get(handle_transfer_progress))
+        .route("/api/v1/resume-offset/:key", get(handle_resume_offset))
         .route("/api/v1/preflight-dest", post(handle_preflight_dest))
         .route("/api/v1/verify-batch", post(handle_verify_batch))
+        .route(
+            "/api/v1/clipboard/clear",
+            post(handle_clipboard_clear),
+        )
         .route(
             "/api/v1/clipboard",
             post(handle_clipboard_push).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
@@ -1545,6 +1553,67 @@ async fn handle_transfer_progress(
         }))),
         None => Err(StatusCode::NOT_FOUND),
     }
+}
+
+fn lan_resume_part_path(app_handle: &AppHandle, resume_key: &str) -> PathBuf {
+    let safe_key: String = resume_key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(48)
+        .collect();
+    let dir = app_handle
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("cineecatch_cache"))
+        .join("lan_resume");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("part_{}.bin", safe_key))
+}
+
+async fn handle_resume_offset(
+    State(state): State<Arc<P2pState>>,
+    AxumPath(resume_key): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if verify_lan_passphrase_auth(&state, &headers, "").is_err() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let part = lan_resume_part_path(&state.app_handle, &resume_key);
+    let offset = tokio::fs::metadata(&part)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    Ok(Json(serde_json::json!({ "offset": offset })))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ClipboardClearRequest {
+    #[serde(default)]
+    sender_id: String,
+    #[serde(default)]
+    sender_name: String,
+}
+
+async fn handle_clipboard_clear(
+    State(state): State<Arc<P2pState>>,
+    headers: HeaderMap,
+    Json(req): Json<ClipboardClearRequest>,
+) -> StatusCode {
+    if verify_lan_passphrase_auth(&state, &headers, &req.sender_id).is_err() {
+        return StatusCode::FORBIDDEN;
+    }
+    if !state.is_sender_allowed(&req.sender_id, &req.sender_name) {
+        return StatusCode::FORBIDDEN;
+    }
+    clear_local_clipboard_internal(&state);
+    crate::logger::log_info(
+        "clipboard",
+        crate::logger::bi(
+            format!("已同步清空本机剪贴板（由「{}」发起清空所有）", req.sender_name),
+            format!("Cleared local clipboard (triggered by '{}')", req.sender_name),
+        ),
+    );
+    StatusCode::OK
 }
 
 /// Core batch manifest verifier comparing expected file count, names/rel_paths, and exact byte sizes
@@ -2115,6 +2184,32 @@ async fn handle_remote_control(
                     },
                 );
             }
+        }
+        "preempt_pause" => {
+            // Preserve partial LAN resume file on disk so resuming later continues seamlessly from breakpoint! (v0.45.0 Item #10)
+            state.preempted_lan_ids.write().insert(transfer_id.clone());
+            state.set_control(&transfer_id, TransferControl::Stopped);
+            state.remove_lan_pull(&transfer_id);
+            state.active_lan_remotes.write().remove(&transfer_id);
+            state.incoming_progress.write().remove(&transfer_id);
+            let _ = state.app_handle.emit(
+                "p2p://progress",
+                TransferProgressPayload {
+                    transfer_id,
+                    file_name: String::new(),
+                    direction: "incoming".to_string(),
+                    transferred_bytes: 0,
+                    total_bytes: 0,
+                    percent: 0.0,
+                    speed_bps: 0,
+                    status: "cancelled".to_string(),
+                    batch_id: req.batch_id,
+                    batch_index: None,
+                    batch_total: None,
+                    channel_label: Some("局域网直连".to_string()),
+                    status_detail: None,
+                },
+            );
         }
         _ => {
             state.set_control(&transfer_id, TransferControl::Stopped);
@@ -2933,6 +3028,13 @@ pub async fn write_file_with_ios_bookmark_support(
             .await
             .unwrap_or(None);
             if let Some(actual) = saved_opt {
+                crate::logger::log_info(
+                    "storage",
+                    crate::logger::bi(
+                        format!("iOS 授权目录 [{}] 已保存文件：{}", key, actual.display()),
+                        format!("iOS bookmarked folder [{}] committed file: {}", key, actual.display()),
+                    ),
+                );
                 return Some(actual);
             }
             if is_downloads {
@@ -3047,6 +3149,13 @@ pub async fn commit_temp_file_with_ios_bookmark_support(
             .await
             .unwrap_or(None);
             if let Some(actual) = saved_opt {
+                crate::logger::log_info(
+                    "storage",
+                    crate::logger::bi(
+                        format!("iOS 授权目录 [{}] 已保存文件：{}", key, actual.display()),
+                        format!("iOS bookmarked folder [{}] committed file: {}", key, actual.display()),
+                    ),
+                );
                 return Some(actual);
             }
             if is_downloads {
@@ -3205,6 +3314,11 @@ pub fn ios_get_icloud_downloads_bookmark(app_handle: AppHandle) -> Option<String
 
     #[cfg(target_os = "ios")]
     {
+        // Reject own-container sandbox paths accidentally bound as `icloud_downloads`! (v0.45.0 Item #13)
+        if stored_path.contains("/Containers/Data/Application/") {
+            remove_ios_bookmark(&app_handle, "icloud_downloads");
+            return None;
+        }
         use objc2::runtime::{AnyObject, Bool};
         use objc2::{class, msg_send};
         use std::ffi::CStr;
@@ -3252,7 +3366,7 @@ pub fn ios_get_icloud_downloads_bookmark(app_handle: AppHandle) -> Option<String
                         let _: () = msg_send![url, stopAccessingSecurityScopedResource];
                     }
                     if started.as_bool() {
-                        p_str
+                        p_str.filter(|s| !s.contains("/Containers/Data/Application/"))
                     } else {
                         None
                     }
@@ -3490,6 +3604,15 @@ pub async fn ios_pick_folder_with_bookmark(
 
         match rx.await {
             Ok(Some((path_str, b64))) => {
+                // Prevent accidentally binding app's own local sandbox Documents folder as iCloud Downloads! (v0.45.0 Item #13)
+                if purpose == "icloud_downloads"
+                    && path_str.contains("/Containers/Data/Application/")
+                {
+                    return Err(
+                        "请选择「iCloud 云盘 → 下载」目录（请勿选择本应用自带目录，以免与默认目录混淆）"
+                            .to_string(),
+                    );
+                }
                 if !b64.is_empty() {
                     save_ios_bookmark(&app_handle, &purpose, &path_str, &b64);
                 }
@@ -3511,10 +3634,13 @@ pub async fn ios_pick_folder_with_bookmark(
 pub fn resolve_os_downloads_dir_with_flag(app_handle: &AppHandle) -> (PathBuf, bool) {
     #[cfg(target_os = "ios")]
     {
-        // 0. Check user-authorized iCloud Drive Downloads Security-Scoped Bookmark FIRST! (Items #2 & #6)
-        if let Some((bm_path, _)) = load_ios_bookmarks(app_handle).get("icloud_downloads") {
-            if !bm_path.trim().is_empty() {
-                return (PathBuf::from(bm_path), false);
+        // 0. Check user-authorized iCloud Drive Downloads Security-Scoped Bookmark FIRST! (Items #2, #6 & v0.45.0 #13)
+        // Always verify via ios_get_icloud_downloads_bookmark so own-container or expired bookmarks NEVER hijack Downloads!
+        if let Some(live_bm_path) = ios_get_icloud_downloads_bookmark(app_handle.clone()) {
+            if !live_bm_path.trim().is_empty()
+                && !live_bm_path.contains("/Containers/Data/Application/")
+            {
+                return (PathBuf::from(live_bm_path), false);
             }
         }
         use objc2::runtime::AnyObject;
@@ -4481,10 +4607,80 @@ async fn handle_file_upload(
             None => cn,
         });
     }
+    let resume_key_hdr = headers
+        .get("x-resume-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let requested_resume_offset: u64 = headers
+        .get("x-resume-offset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
     let part_dir = dest_path.parent().unwrap_or(&save_dir);
     let _ = tokio::fs::create_dir_all(part_dir).await;
-    let direct_part_path = part_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
-    let (part_path, staged_in_temp, raw_out_file) =
+
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+
+    let (part_path, staged_in_temp, raw_out_file) = if let Some(ref rk) = resume_key_hdr {
+        // Dedicated LAN breakpoint resume staging file in app_cache_dir/lan_resume/ (v0.45.0 Item #10)
+        let rpath = lan_resume_part_path(&state.app_handle, rk);
+        if requested_resume_offset > 0 {
+            let existing_len = tokio::fs::metadata(&rpath)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if existing_len >= requested_resume_offset {
+                // Pre-hash already-saved prefix on blocking pool so end-to-end SHA-256 verification remains 100% intact!
+                let hash_path = rpath.clone();
+                let pre_len = requested_resume_offset;
+                let prefix_hasher = tokio::task::spawn_blocking(move || -> Result<Sha256, String> {
+                    use std::io::Read;
+                    let mut f = std::fs::File::open(&hash_path).map_err(|e| e.to_string())?;
+                    let mut h = Sha256::new();
+                    let mut buf = vec![0u8; 512 * 1024];
+                    let mut rem = pre_len;
+                    while rem > 0 {
+                        let to_read = (rem as usize).min(buf.len());
+                        let n = f.read(&mut buf[..to_read]).map_err(|e| e.to_string())?;
+                        if n == 0 {
+                            break;
+                        }
+                        h.update(&buf[..n]);
+                        rem -= n as u64;
+                    }
+                    Ok(h)
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+                if let Some(h) = prefix_hasher {
+                    hasher = h;
+                    written = requested_resume_offset;
+                }
+            }
+        }
+        let mut f = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&rpath)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Open LAN resume file failed: {}", e),
+                )
+            })?;
+        let _ = f.set_len(written).await;
+        use tokio::io::AsyncSeekExt;
+        let _ = f.seek(std::io::SeekFrom::Start(written)).await;
+        (rpath, true, f)
+    } else {
+        let direct_part_path = part_dir.join(format!(".{}.cineecatch_part", uuid::Uuid::new_v4()));
         match tokio::fs::File::create(&direct_part_path).await {
             Ok(f) => (direct_part_path, false, f),
             Err(_) => {
@@ -4500,7 +4696,8 @@ async fn handle_file_upload(
                 })?;
                 (tmp_p, true, f)
             }
-        };
+        }
+    };
     // 1 MB BufWriter eliminates per-packet write syscalls -> full 50-100 MB/s Gigabit LAN disk throughput!
     let mut out_file = tokio::io::BufWriter::with_capacity(1024 * 1024, raw_out_file);
 
@@ -4521,18 +4718,39 @@ async fn handle_file_upload(
     state
         .incoming_progress
         .write()
-        .insert(transfer_id.clone(), (0, total_bytes, 0, false));
+        .insert(transfer_id.clone(), (written, total_bytes, 0, false));
     let mut stream = body.into_data_stream();
-    let mut written: u64 = 0;
-    let mut hasher = Sha256::new();
+    let initial_resume_written = written;
     let started = Instant::now();
     let mut last_emit = Instant::now();
 
     loop {
         let ctrl_now = *ctrl_rx.borrow();
         if ctrl_now == TransferControl::Stopped {
+            let keep_resume = state.preempted_lan_ids.write().remove(&transfer_id);
+            if keep_resume {
+                let _ = out_file.flush().await;
+            }
             drop(out_file);
-            let _ = tokio::fs::remove_file(&part_path).await;
+            if !keep_resume {
+                let _ = tokio::fs::remove_file(&part_path).await;
+            } else {
+                crate::logger::log_info(
+                    "transfer",
+                    crate::logger::bi(
+                        format!(
+                            "局域网接收已优先暂停并保留断点进度：{} ({:.2} MB / {:.2} MB)",
+                            safe_name,
+                            written as f64 / (1024.0 * 1024.0),
+                            total_bytes as f64 / (1024.0 * 1024.0)
+                        ),
+                        format!(
+                            "LAN receive preempt-paused with breakpoint preserved: {} ({} / {} bytes)",
+                            safe_name, written, total_bytes
+                        ),
+                    ),
+                );
+            }
             state.remove_control(&transfer_id);
             state.active_lan_remotes.write().remove(&transfer_id);
             state.incoming_progress.write().remove(&transfer_id);
@@ -4604,7 +4822,8 @@ async fn handle_file_upload(
                         written += chunk.len() as u64;
 
                         let elapsed_now = started.elapsed().as_secs_f64().max(0.05);
-                        let speed_now = (written as f64 / elapsed_now) as u64;
+                        let delta_written = written.saturating_sub(initial_resume_written);
+                        let speed_now = (delta_written as f64 / elapsed_now) as u64;
                         state
                             .incoming_progress
                             .write()
@@ -4638,11 +4857,17 @@ async fn handle_file_upload(
                         }
                     }
                     Some(Err(e)) => {
+                        let keep_resume = state.preempted_lan_ids.write().remove(&transfer_id);
                         state.remove_control(&transfer_id);
                         state.active_lan_remotes.write().remove(&transfer_id);
                         state.incoming_progress.write().remove(&transfer_id);
+                        if keep_resume {
+                            let _ = out_file.flush().await;
+                        }
                         drop(out_file);
-                        let _ = tokio::fs::remove_file(&part_path).await;
+                        if !keep_resume {
+                            let _ = tokio::fs::remove_file(&part_path).await;
+                        }
                         let _ = state.app_handle.emit(
                             "p2p://progress",
                             TransferProgressPayload {
@@ -5653,6 +5878,74 @@ pub async fn send_file_to_peer_with_target(
     let pin_to_use = pin_code.filter(|p| !p.is_empty()).unwrap_or(local_pin);
 
     let transfer_id = uuid::Uuid::new_v4().to_string();
+
+    // v0.45.0 Item #10: Deterministic LAN resume key + instant offset query for seamless preempt-pause breakpoint resume!
+    let lan_resume_key = {
+        let mut h = Sha256::new();
+        h.update(file_name.as_bytes());
+        h.update(b":");
+        h.update(total_bytes.to_le_bytes());
+        h.update(b":");
+        h.update(file_sha256.as_bytes());
+        hex::encode(h.finalize())[..20].to_string()
+    };
+    let mut resume_offset: u64 = 0;
+    if !is_auto_sync && total_bytes > 512 * 1024 {
+        let off_url = format!("http://{}:{}/api/v1/resume-offset/{}", ip, port, lan_resume_key);
+        let auth_tok_off = p2p.expected_lan_auth_token();
+        let mut off_req = shared_lan_http_client()
+            .get(&off_url)
+            .timeout(Duration::from_millis(1200));
+        if !auth_tok_off.is_empty() {
+            off_req = off_req.header("x-cinee-auth", auth_tok_off);
+        }
+        if let Ok(resp) = off_req.send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    let off = v.get("offset").and_then(|x| x.as_u64()).unwrap_or(0);
+                    if off > 0 && off < total_bytes {
+                        resume_offset = off;
+                        crate::logger::log_info(
+                            "transfer",
+                            crate::logger::bi(
+                                format!(
+                                    "局域网断点续传命中：「{}」从 {:.2} MB / {:.2} MB ({:.1}%) 处继续传输",
+                                    file_name,
+                                    resume_offset as f64 / (1024.0 * 1024.0),
+                                    total_bytes as f64 / (1024.0 * 1024.0),
+                                    (resume_offset as f64 / total_bytes as f64) * 100.0
+                                ),
+                                format!(
+                                    "LAN breakpoint resume hit for '{}': continuing from {} / {} bytes",
+                                    file_name, resume_offset, total_bytes
+                                ),
+                            ),
+                        );
+                        let init_pct = ((resume_offset as f32 / total_bytes as f32) * 99.0).min(99.0);
+                        let _ = p2p.app_handle.emit(
+                            "p2p://progress",
+                            TransferProgressPayload {
+                                transfer_id: transfer_id.clone(),
+                                file_name: file_name.clone(),
+                                direction: "outgoing".to_string(),
+                                transferred_bytes: resume_offset,
+                                total_bytes,
+                                percent: init_pct,
+                                speed_bps: 0,
+                                status: "transferring".to_string(),
+                                batch_id: batch_id.clone(),
+                                batch_index,
+                                batch_total,
+                                channel_label: Some("局域网直连".to_string()),
+                                status_detail: Some(format!("已从断点 {:.1}% 恢复续传…", init_pct)),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let mut ctrl_rx = p2p.register_control(&transfer_id);
     p2p.active_lan_remotes.write().insert(
         transfer_id.clone(),
@@ -5674,12 +5967,16 @@ pub async fn send_file_to_peer_with_target(
 
     // Pausable & cancellable zero-RAM 1MB disk chunk feeder task for full-speed multi-GB LAN HTTP streaming
     let feed_path = path.clone();
+    let feed_resume_offset = resume_offset;
     tauri::async_runtime::spawn(async move {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
         let Ok(mut file) = tokio::fs::File::open(&feed_path).await else {
             return;
         };
-        let mut sent_bytes: u64 = 0;
+        if feed_resume_offset > 0 {
+            let _ = file.seek(std::io::SeekFrom::Start(feed_resume_offset)).await;
+        }
+        let mut sent_bytes: u64 = feed_resume_offset;
         let started = Instant::now();
         let mut last_emit = Instant::now();
         let mut read_buf = vec![0u8; 1024 * 1024];
@@ -5851,6 +6148,7 @@ pub async fn send_file_to_peer_with_target(
     let client = shared_lan_http_client();
     let auth_tok = p2p.expected_lan_auth_token();
 
+    let remaining_content_len = total_bytes.saturating_sub(resume_offset);
     let mut req = client
         .post(&url)
         .header("x-sender-id", &sender_id)
@@ -5860,8 +6158,10 @@ pub async fn send_file_to_peer_with_target(
         .header("x-file-name", urlencoding::encode(&file_name).as_ref())
         .header("x-file-size", total_bytes.to_string())
         .header("x-file-sha256", file_sha256)
+        .header("x-resume-key", &lan_resume_key)
+        .header("x-resume-offset", resume_offset.to_string())
         .header("x-auto-clipboard", if is_auto_sync { "1" } else { "0" })
-        .header("content-length", total_bytes.to_string())
+        .header("content-length", remaining_content_len.to_string())
         .body(reqwest::Body::wrap_stream(body_stream));
 
     if !auth_tok.is_empty() {
@@ -6481,9 +6781,8 @@ pub fn p2p_clear_history(p2p: tauri::State<'_, Arc<P2pState>>) -> Vec<TransferRe
     Vec::new()
 }
 
-/// Clear both the OS clipboard and CineeCatch Live Shared Clipboard state
-#[tauri::command]
-pub fn p2p_clear_clipboard(p2p: tauri::State<'_, Arc<P2pState>>) -> LiveClipboardState {
+/// Shared internal helper to clear both OS clipboard and Live Shared Clipboard state
+pub fn clear_local_clipboard_internal(p2p: &Arc<P2pState>) -> LiveClipboardState {
     *p2p.suppress_auto_sync_until.write() = Instant::now() + Duration::from_secs(2);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -6500,6 +6799,67 @@ pub fn p2p_clear_clipboard(p2p: tauri::State<'_, Arc<P2pState>>) -> LiveClipboar
     let empty = LiveClipboardState::default();
     p2p.update_live_clipboard(empty.clone());
     empty
+}
+
+/// Clear both the OS clipboard and CineeCatch Live Shared Clipboard state locally
+#[tauri::command]
+pub fn p2p_clear_clipboard(p2p: tauri::State<'_, Arc<P2pState>>) -> LiveClipboardState {
+    clear_local_clipboard_internal(p2p.inner())
+}
+
+/// Clear clipboard on local device AND broadcast Clear-All to ALL online mutually-connected LAN & cross-network peers! (v0.45.0 Item #11)
+#[tauri::command]
+pub async fn p2p_clear_clipboard_all(
+    p2p: tauri::State<'_, Arc<P2pState>>,
+    cloud: tauri::State<'_, Arc<crate::cloud_room::CloudRoomState>>,
+) -> Result<LiveClipboardState, String> {
+    let empty = clear_local_clipboard_internal(p2p.inner());
+    let (my_id, my_name) = {
+        let prof = p2p.profile.read();
+        (prof.device_id.clone(), prof.device_name.clone())
+    };
+
+    // 1. Broadcast over encrypted cross-network room (QoS 1) so all online cross-network peers clear immediately
+    cloud.broadcast_clipboard_clear_all();
+
+    // 2. Also notify every online mutually-checked LAN peer over HTTP (works even offline / LAN-only mode!)
+    let lan_peers: Vec<PeerDevice> = p2p
+        .list_peers()
+        .into_iter()
+        .filter(|peer| {
+            let selected = p2p.selected_sync_peers.read().contains(&peer.device_id);
+            selected && peer.peer_checked_me
+        })
+        .collect();
+    let auth_tok = p2p.expected_lan_auth_token();
+    for peer in lan_peers {
+        let url = format!("http://{}:{}/api/v1/clipboard/clear", peer.ip, peer.http_port);
+        let sid = my_id.clone();
+        let sname = my_name.clone();
+        let tok = auth_tok.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut req = shared_lan_http_client()
+                .post(&url)
+                .timeout(Duration::from_secs(3))
+                .json(&serde_json::json!({
+                    "sender_id": sid,
+                    "sender_name": sname
+                }));
+            if !tok.is_empty() {
+                req = req.header("x-cinee-auth", tok);
+            }
+            let _ = req.send().await;
+        });
+    }
+
+    crate::logger::log_info(
+        "clipboard",
+        crate::logger::bi(
+            "已清空本机及所有在线互联设备的共享剪贴板",
+            "Cleared clipboard on local device and all online connected devices",
+        ),
+    );
+    Ok(empty)
 }
 
 /// Expand dropped files & folders into a flat list of regular file paths
@@ -7353,8 +7713,36 @@ pub fn cancel_active_transfer(
     a || b
 }
 
+#[cfg(target_os = "ios")]
+fn resolve_ios_actual_existing_file(app_handle: &AppHandle, raw_path: &str) -> PathBuf {
+    let reanchored = reanchor_ios_container_path(app_handle, raw_path)
+        .unwrap_or_else(|| PathBuf::from(raw_path));
+    if reanchored.exists() {
+        return reanchored;
+    }
+    if let (Ok(doc_dir), Some(fname)) = (
+        app_handle.path().document_dir(),
+        reanchored.file_name().and_then(|n| n.to_str()),
+    ) {
+        for cand in [
+            doc_dir.join(fname),
+            doc_dir.join("CineeCatch").join(fname),
+            doc_dir.join("Downloads").join(fname),
+            doc_dir.join("Photos").join(fname),
+        ] {
+            if cand.exists() {
+                return cand;
+            }
+        }
+    }
+    reanchored
+}
+
 #[tauri::command]
 pub fn open_received_file(window: tauri::WebviewWindow, file_path: String) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    let path = resolve_ios_actual_existing_file(window.app_handle(), &file_path);
+    #[cfg(not(target_os = "ios"))]
     let path = PathBuf::from(&file_path);
     #[cfg(not(target_os = "ios"))]
     if !path.exists() {
@@ -7363,7 +7751,7 @@ pub fn open_received_file(window: tauri::WebviewWindow, file_path: String) -> Re
     let clean_abs = if path.exists() {
         clean_display_path(&path)
     } else {
-        file_path.clone()
+        path.to_string_lossy().to_string()
     };
 
     #[cfg(target_os = "windows")]
@@ -7615,15 +8003,16 @@ pub fn open_multiple_files(
 
 #[tauri::command]
 pub fn open_file_folder(window: tauri::WebviewWindow, file_path: String) -> Result<(), String> {
-    let path = PathBuf::from(&file_path);
     #[cfg(target_os = "ios")]
     {
-        // On iOS, files inside user-selected Security-Scoped Bookmark folders may return `exists() == false`
-        // outside an active security scope! Resolve parent folder directly & open exact folder in Files App (Item #4).
-        let dir_path = if path.is_dir() {
-            clean_display_path(&path)
+        // v0.45.0 Item #13: Re-anchor stale iOS container UUIDs AND verify the ACTUAL existing file location
+        // so Default Dir, Downloads Dir (iCloud or Documents/Downloads), and Photos NEVER open the wrong folder!
+        let actual_path = resolve_ios_actual_existing_file(window.app_handle(), &file_path);
+        let dir_path = if actual_path.is_dir() {
+            clean_display_path(&actual_path)
         } else {
-            path.parent()
+            actual_path
+                .parent()
                 .map(|p| {
                     if p.exists() {
                         clean_display_path(p)
@@ -7631,10 +8020,18 @@ pub fn open_file_folder(window: tauri::WebviewWindow, file_path: String) -> Resu
                         p.to_string_lossy().to_string()
                     }
                 })
-                .unwrap_or_else(|| file_path.clone())
+                .unwrap_or_else(|| actual_path.to_string_lossy().to_string())
         };
-        return open_ios_files_app_folder(&window, &dir_path);
+        let exact_file_opt = if actual_path.is_file() {
+            Some(clean_display_path(&actual_path))
+        } else {
+            None
+        };
+        return open_ios_files_app_folder(&window, &dir_path, exact_file_opt.as_deref());
     }
+
+    #[cfg(not(target_os = "ios"))]
+    let path = PathBuf::from(&file_path);
 
     #[cfg(not(target_os = "ios"))]
     {
@@ -7748,6 +8145,7 @@ pub fn open_file_folder(window: tauri::WebviewWindow, file_path: String) -> Resu
 fn open_ios_files_app_folder(
     window: &tauri::WebviewWindow,
     dir_path: &str,
+    exact_file_path: Option<&str>,
 ) -> Result<(), String> {
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{class, msg_send};
@@ -7791,6 +8189,7 @@ fn open_ios_files_app_folder(
 
     let app_handle = window.app_handle().clone();
     let dir_owned = dir_path.to_string();
+    let file_owned = exact_file_path.map(|s| s.to_string());
 
     window
         .run_on_main_thread(move || unsafe {
@@ -7881,12 +8280,39 @@ fn open_ios_files_app_folder(
             }
 
             let final_fs_path = resolved_fs_path.unwrap_or(effective_dir);
-            let files_url = encode_ios_shareddocuments_path(&final_fs_path);
+            let entry_cnt = std::fs::read_dir(&final_fs_path)
+                .map(|rd| rd.flatten().count())
+                .unwrap_or(0);
+            // CRITICAL iOS 17-27 Files App Fix (v0.45.0 Item #13):
+            // Passing the bare app `.../Documents` root to `shareddocuments://` often leaves iOS Files App stuck
+            // on its previously remembered subfolder (e.g. an old empty `CineeCatch` folder)!
+            // When the file lives directly in bare `.../Documents` and exists, passing the EXACT file path to
+            // `shareddocuments://` forces Files App to navigate out of the stale folder directly to that file!
+            let open_target_path = if final_fs_path.ends_with("/Documents") {
+                if let Some(ref fp) = file_owned {
+                    if std::path::Path::new(fp).is_file() {
+                        fp.clone()
+                    } else {
+                        final_fs_path.clone()
+                    }
+                } else {
+                    final_fs_path.clone()
+                }
+            } else {
+                final_fs_path.clone()
+            };
+            let files_url = encode_ios_shareddocuments_path(&open_target_path);
             crate::logger::log_info(
                 "ios_files",
                 crate::logger::bi(
-                    format!("调用 iOS 文件 App 打开目录：{}", final_fs_path),
-                    format!("Opening iOS Files App folder: {} -> {}", final_fs_path, files_url),
+                    format!(
+                        "调用 iOS 文件 App 打开：{}（目录内共 {} 项）",
+                        open_target_path, entry_cnt
+                    ),
+                    format!(
+                        "Opening iOS Files App: {} ({} entries in dir) -> {}",
+                        open_target_path, entry_cnt, files_url
+                    ),
                 ),
             );
 

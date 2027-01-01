@@ -24,8 +24,20 @@ import type {
   TransferRecord,
 } from "../types";
 
+const rawAppFlavor =
+  (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+    ?.VITE_APP_FLAVOR;
+export const APP_FLAVOR: "cineecatch" | "cineedrop" =
+  rawAppFlavor === "cineedrop" ? "cineedrop" : "cineecatch";
+export const IS_CINEEDROP = APP_FLAVOR === "cineedrop";
+
 export const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+const isIosWebView = (): boolean =>
+  typeof navigator !== "undefined" &&
+  (/iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
 
 export function makeId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -43,7 +55,8 @@ export function formatCineeCatchFilename(typeLabel: string, ext: string): string
   const min = String(now.getMinutes()).padStart(2, "0");
   const ss = String(now.getSeconds()).padStart(2, "0");
   const cleanExt = ext.replace(/^\.+/, "") || "bin";
-  return `CineeCatch ${typeLabel} ${yyyy}-${mm}-${dd} ${hh}${min}${ss}.${cleanExt}`;
+  const prefix = IS_CINEEDROP ? "CineeDrop" : "CineeCatch";
+  return `${prefix} ${typeLabel} ${yyyy}-${mm}-${dd} ${hh}${min}${ss}.${cleanExt}`;
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -217,6 +230,19 @@ export async function saveLogWithDialog(content: string): Promise<string | null>
     URL.revokeObjectURL(url);
     return defaultName;
   }
+  // v0.45.0 Item #14: On iOS, use native UIDocumentPickerViewController Export mode so saving to
+  // iCloud Drive, OneDrive, Downloads, or On My iPhone succeeds without sandbox os error 2!
+  if (isIosWebView()) {
+    try {
+      return await invoke<string>("export_text_file_ios", {
+        fileName: defaultName,
+        content,
+      });
+    } catch (err) {
+      if (String(err).includes("CANCELLED")) return null;
+      throw err;
+    }
+  }
   const filePath = await save({
     defaultPath: defaultName,
     filters: [
@@ -310,6 +336,17 @@ export async function saveTextWithDialog(
     a.click();
     URL.revokeObjectURL(url);
     return defaultName;
+  }
+  if (isIosWebView()) {
+    try {
+      return await invoke<string>("export_text_file_ios", {
+        fileName: defaultName,
+        content,
+      });
+    } catch (err) {
+      if (String(err).includes("CANCELLED")) return null;
+      throw err;
+    }
   }
   const filePath = await save({
     defaultPath: defaultName,
@@ -893,6 +930,22 @@ export async function p2pClearClipboard(): Promise<LiveClipboardState> {
   return invoke<LiveClipboardState>("p2p_clear_clipboard");
 }
 
+export async function p2pClearClipboardAll(): Promise<LiveClipboardState> {
+  if (!isTauriRuntime()) {
+    return {
+      kind: "empty",
+      source_device: "",
+      sync_state: "local",
+      summary: "",
+      file_names: [],
+      file_paths: [],
+      size_bytes: 0,
+      updated_at: "",
+    };
+  }
+  return invoke<LiveClipboardState>("p2p_clear_clipboard_all");
+}
+
 export async function pushCurrentClipboardAll(params: {
   targetLanIds: string[];
   targetCloudIds: string[];
@@ -1182,6 +1235,17 @@ export async function saveHistoryWithDialog(
     a.click();
     URL.revokeObjectURL(url);
     return defaultName;
+  }
+  if (isIosWebView()) {
+    try {
+      return await invoke<string>("export_text_file_ios", {
+        fileName: defaultName,
+        content,
+      });
+    } catch (err) {
+      if (String(err).includes("CANCELLED")) return null;
+      throw err;
+    }
   }
   const filePath = await save({
     defaultPath: defaultName,

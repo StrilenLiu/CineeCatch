@@ -127,6 +127,9 @@ fn epoch_secs_now() -> u64 {
 
 struct RelayHostStats {
     ewma_ms: [AtomicU64; RELAY_HOST_COUNT],
+    /// Real measured upload throughput in bytes/sec (0 = unmeasured yet) (v0.45.0 Item #12)
+    ewma_bps: [AtomicU64; RELAY_HOST_COUNT],
+    measured_pieces: [AtomicU32; RELAY_HOST_COUNT],
     penalty_until_secs: [AtomicU64; RELAY_HOST_COUNT],
     fail_streak: [AtomicU32; RELAY_HOST_COUNT],
 }
@@ -142,6 +145,24 @@ impl RelayHostStats {
                 AtomicU64::new(1100), // 4: ntfy.sh
                 AtomicU64::new(1200), // 5: tmpfiles.org
                 AtomicU64::new(1500), // 6: litterbox.catbox.moe
+            ],
+            ewma_bps: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            measured_pieces: [
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
             ],
             penalty_until_secs: [
                 AtomicU64::new(0),
@@ -176,6 +197,32 @@ impl RelayHostStats {
         self.penalty_until_secs[host_idx].store(0, Ordering::Relaxed);
     }
 
+    /// Record real data upload throughput (bytes/sec) from actual piece transfers so we rank relays
+    /// by true MB/s bandwidth rather than 0-byte HEAD latency! (v0.45.0 Item #12)
+    fn record_upload_throughput(&self, host_idx: usize, bytes: usize, elapsed_ms: u64) {
+        if host_idx >= RELAY_HOST_COUNT || bytes == 0 {
+            return;
+        }
+        let ms = elapsed_ms.max(15);
+        let inst_bps = ((bytes as u64).saturating_mul(1000)) / ms;
+        let prev = self.ewma_bps[host_idx].load(Ordering::Relaxed);
+        let next = if prev == 0 {
+            inst_bps
+        } else {
+            (prev * 6 + inst_bps * 4) / 10
+        };
+        self.ewma_bps[host_idx].store(next, Ordering::Relaxed);
+        self.measured_pieces[host_idx].fetch_add(1, Ordering::Relaxed);
+        self.record_success(host_idx, ms);
+    }
+
+    fn measured_bps(&self, host_idx: usize) -> u64 {
+        if host_idx >= RELAY_HOST_COUNT {
+            return 0;
+        }
+        self.ewma_bps[host_idx].load(Ordering::Relaxed)
+    }
+
     fn record_failure(&self, host_idx: usize, rate_limited: bool) {
         if host_idx >= RELAY_HOST_COUNT {
             return;
@@ -193,15 +240,27 @@ impl RelayHostStats {
         self.penalty_until_secs[host_idx].store(epoch_secs_now() + penalty_secs, Ordering::Relaxed);
         let prev = self.ewma_ms[host_idx].load(Ordering::Relaxed);
         self.ewma_ms[host_idx].store((prev + 1200).min(15_000), Ordering::Relaxed);
+        // Halve recorded throughput on failure so faster healthy nodes immediately take over
+        let prev_bps = self.ewma_bps[host_idx].load(Ordering::Relaxed);
+        if prev_bps > 0 {
+            self.ewma_bps[host_idx].store(prev_bps / 2, Ordering::Relaxed);
+        }
     }
 
+    /// Bandwidth-first smart relay selector (v0.45.0 Item #12):
+    /// 1) On the first few real pieces, silently explores top-3 dual-end reachable hosts that have 0 measured pieces
+    ///    so real upload MB/s is captured with ZERO wasted bytes or wait time!
+    /// 2) Once real throughput (bytes/sec) is measured, strictly prefers the highest real-bandwidth host (not lowest 0-byte ping!).
+    /// 3) If current top host drops below 600 KB/s, periodically probes a runner-up host on 1 real piece to seamlessly upgrade speed!
     fn ranked_hosts(
         &self,
         worker_idx: usize,
         avoid_host: Option<usize>,
         preferred_order: Option<&[usize]>,
+        piece_idx: u32,
     ) -> Vec<usize> {
         let now = epoch_secs_now();
+        let pref_len = preferred_order.map(|l| l.len()).unwrap_or(RELAY_HOST_COUNT);
         let candidates: Vec<usize> = match preferred_order {
             Some(list) if !list.is_empty() => {
                 let mut v: Vec<usize> = list
@@ -209,7 +268,6 @@ impl RelayHostStats {
                     .copied()
                     .filter(|&i| i < RELAY_HOST_COUNT)
                     .collect();
-                // Append any remaining non-listed hosts at the tail as last-resort rescue
                 for idx in 0..RELAY_HOST_COUNT {
                     if !v.contains(&idx) {
                         v.push(idx);
@@ -220,43 +278,95 @@ impl RelayHostStats {
             _ => (0..RELAY_HOST_COUNT).collect(),
         };
 
-        let mut healthy: Vec<(usize, u64, usize)> = Vec::with_capacity(RELAY_HOST_COUNT);
+        // (host_idx, is_in_dual_pref, ewma_bps, ewma_ms, measured_cnt, rank_pos)
+        let mut healthy: Vec<(usize, bool, u64, u64, u32, usize)> =
+            Vec::with_capacity(RELAY_HOST_COUNT);
         let mut penalized: Vec<(usize, u64)> = Vec::with_capacity(RELAY_HOST_COUNT);
 
         for (rank_pos, idx) in candidates.into_iter().enumerate() {
             let pen_until = self.penalty_until_secs[idx].load(Ordering::Relaxed);
             let lat = self.ewma_ms[idx].load(Ordering::Relaxed);
+            let bps = self.ewma_bps[idx].load(Ordering::Relaxed);
+            let mcnt = self.measured_pieces[idx].load(Ordering::Relaxed);
+            let in_pref = rank_pos < pref_len;
             if Some(idx) == avoid_host {
                 penalized.push((idx, pen_until.max(now + 15)));
             } else if now >= pen_until {
-                healthy.push((idx, lat, rank_pos));
+                healthy.push((idx, in_pref, bps, lat, mcnt, rank_pos));
             } else {
                 penalized.push((idx, pen_until));
             }
         }
 
-        if preferred_order.is_some() {
-            // Respect dual-end intersection ordering first, tie-breaking by live EWMA latency!
-            healthy.sort_by_key(|&(_, lat, pos)| (pos, lat));
-        } else {
-            healthy.sort_by_key(|&(_, lat, _)| lat);
-        }
+        // Primary sort: dual-end reachable first, then highest measured real throughput (bps DESC),
+        // with unmeasured dual-end hosts prioritized during early exploration (pieces 0..3) so we discover the true fastest CDN!
+        healthy.sort_by(|a, b| {
+            // Dual-end verified hosts always come before fallback non-verified tail
+            b.1.cmp(&a.1)
+                .then_with(|| {
+                    // During early exploration (or if one has real speed data and another doesn't)
+                    match (a.2 > 0, b.2 > 0) {
+                        (true, true) => b.2.cmp(&a.2), // Higher real bytes/sec ALWAYS wins!
+                        (false, true) => {
+                            // Prefer exploring an unmeasured top-3 dual-end host on pieces 0..4!
+                            if a.5 < 3 && piece_idx < 4 {
+                                std::cmp::Ordering::Less
+                            } else {
+                                std::cmp::Ordering::Greater
+                            }
+                        }
+                        (true, false) => {
+                            if b.5 < 3 && piece_idx < 4 {
+                                std::cmp::Ordering::Greater
+                            } else {
+                                std::cmp::Ordering::Less
+                            }
+                        }
+                        (false, false) => a.5.cmp(&b.5).then_with(|| a.3.cmp(&b.3)),
+                    }
+                })
+        });
         penalized.sort_by_key(|&(_, until)| until);
 
-        if healthy.len() >= 2 {
-            let fastest = healthy[0].1.max(100);
-            let fast_tier_len = healthy
+        // Zero-wait multi-host throughput racing on first 3 pieces across top-3 dual-end hosts
+        let pref_healthy_cnt = healthy.iter().filter(|h| h.1).count();
+        if pref_healthy_cnt >= 2 {
+            let unmeasured_top = healthy
                 .iter()
-                .take_while(|&&(_, lat, pos)| pos < 3 && lat <= fastest * 22 / 10)
-                .count()
-                .max(1);
-            if fast_tier_len >= 2 {
-                let rot = worker_idx % fast_tier_len;
-                healthy[..fast_tier_len].rotate_left(rot);
+                .take(3.min(pref_healthy_cnt))
+                .filter(|h| h.4 == 0)
+                .count();
+            if unmeasured_top > 0 && piece_idx < 4 {
+                let probe_span = 3.min(pref_healthy_cnt);
+                let rot = (piece_idx as usize + worker_idx) % probe_span;
+                healthy[..probe_span].rotate_left(rot);
+            } else {
+                let best_bps = healthy[0].2;
+                // Periodic silent runner-up speed test when top host is sluggish (< 600 KB/s):
+                // sends 1 real piece every 8 pieces via runner-up host -> auto-upgrades immediately if faster!
+                if best_bps > 0 && best_bps < 600_000 && piece_idx > 0 && piece_idx % 8 == 0 {
+                    let runner_span = 3.min(pref_healthy_cnt);
+                    let alt_pos = 1 + ((piece_idx as usize / 8) % (runner_span - 1));
+                    if alt_pos < healthy.len() {
+                        healthy.swap(0, alt_pos);
+                    }
+                } else if best_bps > 0 {
+                    // Only spread concurrent workers across hosts within >=70% of the fastest host's real MB/s!
+                    let fast_tier_len = healthy
+                        .iter()
+                        .take(3.min(pref_healthy_cnt))
+                        .take_while(|h| h.2 >= best_bps * 7 / 10)
+                        .count()
+                        .max(1);
+                    if fast_tier_len >= 2 {
+                        let rot = worker_idx % fast_tier_len;
+                        healthy[..fast_tier_len].rotate_left(rot);
+                    }
+                }
             }
         }
 
-        let mut order: Vec<usize> = healthy.into_iter().map(|(i, _, _)| i).collect();
+        let mut order: Vec<usize> = healthy.into_iter().map(|h| h.0).collect();
         order.extend(penalized.into_iter().map(|(i, _)| i));
         order
     }
@@ -628,6 +738,12 @@ enum RoomEnvelope {
     },
     #[serde(rename = "leave")]
     Leave { sender_id: String },
+    #[serde(rename = "clipboard_clear_all")]
+    ClipboardClearAll {
+        sender_id: String,
+        #[serde(default)]
+        sender_name: String,
+    },
     #[serde(rename = "text")]
     ClipboardText {
         transfer_id: String,
@@ -1093,7 +1209,7 @@ impl IncomingPipelineStream {
             confirmed_bytes: confirmed,
             total_bytes: self.total_bytes,
             speed_bps: spd,
-            have_pieces: self.compact_have_pieces_for_tick(force && confirmed == 0),
+            have_pieces: self.compact_have_pieces_for_tick(force),
             failed_piece,
             proto_ver: CURRENT_STREAM_PROTO_VER,
             lan_pull_active: self.lan_pull_active.load(Ordering::Relaxed),
@@ -1195,6 +1311,8 @@ pub struct CloudRoomState {
     in_flight_relays: RwLock<HashSet<String>>,
     lan_route_cache: RwLock<HashMap<String, (String, u16, Instant)>>,
     cancelled_ids: RwLock<Vec<String>>,
+    /// Transfer IDs stopped via priority preemption pause so UDP/Relay preserve partial pieces for seamless resume! (v0.45.0 Item #10)
+    preempted_ids: RwLock<HashSet<String>>,
     pending_batch_verifiers: RwLock<HashMap<String, tokio::sync::oneshot::Sender<crate::p2p::BatchVerifyResult>>>,
     app_handle: AppHandle,
     p2p_state: Arc<P2pState>,
@@ -1253,13 +1371,14 @@ async fn wait_until_stopped(ctrl_rx: &mut watch::Receiver<TransferControl>) {
 async fn upload_pipeline_piece_https(
     enc_piece: &[u8],
     worker_idx: usize,
+    piece_idx: u32,
     avoid_host: Option<usize>,
     preferred_hosts: Option<&[usize]>,
     mut ctrl_rx: watch::Receiver<TransferControl>,
 ) -> Result<(String, usize), String> {
     let client = shared_pipeline_http_client();
     let stats = relay_host_stats();
-    let order = stats.ranked_hosts(worker_idx, avoid_host, preferred_hosts);
+    let order = stats.ranked_hosts(worker_idx, avoid_host, preferred_hosts, piece_idx);
     let mut errors = Vec::new();
 
     for host_idx in order {
@@ -1400,7 +1519,8 @@ async fn upload_pipeline_piece_https(
                 };
 
                 if let Some(dl_url) = parsed_url {
-                    stats.record_success(host_idx, started.elapsed().as_millis() as u64);
+                    let el_ms = started.elapsed().as_millis() as u64;
+                    stats.record_upload_throughput(host_idx, enc_piece.len(), el_ms);
                     return Ok((dl_url, host_idx));
                 }
                 stats.record_failure(host_idx, false);
@@ -2273,6 +2393,7 @@ impl CloudRoomState {
             in_flight_relays: RwLock::new(HashSet::new()),
             lan_route_cache: RwLock::new(HashMap::new()),
             cancelled_ids: RwLock::new(Vec::new()),
+            preempted_ids: RwLock::new(HashSet::new()),
             pending_batch_verifiers: RwLock::new(HashMap::new()),
             app_handle,
             p2p_state,
@@ -2456,6 +2577,13 @@ impl CloudRoomState {
         batch_id: Option<String>,
     ) -> bool {
         {
+            let mut p = self.preempted_ids.write();
+            if p.len() > 64 {
+                p.clear();
+            }
+            p.insert(transfer_id.to_string());
+        }
+        {
             let mut c = self.cancelled_ids.write();
             if !c.iter().any(|x| x == transfer_id) {
                 c.push(transfer_id.to_string());
@@ -2523,6 +2651,23 @@ impl CloudRoomState {
             }
         }
         had_sender
+    }
+
+    /// Broadcast a global Clear-All Clipboard signal over encrypted MQTT QoS-1 so ALL online devices clear simultaneously! (v0.45.0 Item #11)
+    pub fn broadcast_clipboard_clear_all(&self) {
+        if let Some((client, topic, key)) = self.current_session_tuple() {
+            let (my_id, my_name) = {
+                let prof = self.p2p_state.profile.read();
+                (prof.device_id.clone(), prof.device_name.clone())
+            };
+            let env = RoomEnvelope::ClipboardClearAll {
+                sender_id: my_id,
+                sender_name: my_name,
+            };
+            if let Ok(pkt) = encrypt_envelope(&key, &env) {
+                spawn_publish_qos1(client, topic, pkt);
+            }
+        }
     }
 
     pub fn trigger_cancel_with_batch(
@@ -3854,19 +3999,66 @@ impl CloudRoomState {
                 return Err(err_s.clone());
             }
 
+            // v0.45.0 Item #10: If Receiver already holds cached pieces from a prior preempt-paused session,
+            // immediately jump progress bar to exact saved breakpoint & skip Tier 1B/2 byte-0 restart!
+            let resuming_from_pieces = !confirmed_pieces.is_empty();
+            if resuming_from_pieces {
+                let resumed_bytes = ((confirmed_pieces.len() as u64) * (piece_size as u64))
+                    .min(total_bytes.saturating_sub(1));
+                let resumed_pct = if total_bytes > 0 {
+                    ((resumed_bytes as f64 / total_bytes as f64) * 99.5).min(99.5) as f32
+                } else {
+                    0.0
+                };
+                emit_prog_ex(
+                    resumed_bytes,
+                    resumed_pct,
+                    0,
+                    "transferring",
+                    Some("断点续传"),
+                    Some(&format!(
+                        "已识别对方断点缓存（已完成 {}/{} 分片，{:.1}%），正从断点继续传输…",
+                        confirmed_pieces.len(),
+                        total_pieces,
+                        resumed_pct
+                    )),
+                );
+                log_info(
+                    "transfer",
+                    crate::logger::bi(
+                        format!(
+                            "跨网断点续传命中：「{}」跳过已完成 {}/{} 分片（{:.1}%），直接续传剩余分片",
+                            file_name,
+                            confirmed_pieces.len(),
+                            total_pieces,
+                            resumed_pct
+                        ),
+                        format!(
+                            "Cross-network breakpoint resume hit for '{}': skipping {}/{} cached pieces ({:.1}%)",
+                            file_name,
+                            confirmed_pieces.len(),
+                            total_pieces,
+                            resumed_pct
+                        ),
+                    ),
+                );
+            }
+
             // BUG #1 FIX (v0.38.0): Raise `lan_wait_deadline` from 1100ms -> 3800ms!
             // - On LAN: STILL exits in ~15ms the instant `lan_pull_active: true` arrives!
             // - Cross-network: exits IMMEDIATELY (~700-1300ms) when Receiver finishes 650ms LAN race + STUN
             //   and sends `lan_pull_failed: true` + `receiver_udp_candidates` + `receiver_relays`!
             if !pipeline_done && !receiver_using_lan_pull && receiver_proto_ver >= 2 {
-                emit_prog_ex(
-                    0,
-                    0.0,
-                    0,
-                    "transferring",
-                    Some("局域网探测"),
-                    Some("正在探测同网段千兆直连，同时交换双方 STUN 穿透地址与节点延迟…"),
-                );
+                if !resuming_from_pieces {
+                    emit_prog_ex(
+                        0,
+                        0.0,
+                        0,
+                        "transferring",
+                        Some("局域网探测"),
+                        Some("正在探测同网段千兆直连，同时交换双方 STUN 穿透地址与节点延迟…"),
+                    );
+                }
                 let lan_wait_deadline = Instant::now() + Duration::from_millis(3800);
                 while Instant::now() < lan_wait_deadline {
                     let rem = lan_wait_deadline.saturating_duration_since(Instant::now());
@@ -3947,10 +4139,12 @@ impl CloudRoomState {
 
             // =========================================================================
             // TIER 2 (v0.38.0): 10-SERVER CN+GLOBAL STUN + SIMULTANEOUS UDP HOLE PUNCHING!
+            // Skip byte-0 UDP restart if Receiver already has partial breakpoint pieces cached! (v0.45.0 Item #10)
             // =========================================================================
             if !pipeline_done
                 && pipeline_err.is_none()
                 && !receiver_using_lan_pull
+                && !resuming_from_pieces
                 && receiver_proto_ver >= 3
                 && !receiver_udp_candidates.is_empty()
             {
@@ -4514,6 +4708,7 @@ impl CloudRoomState {
                                         match upload_pipeline_piece_https(
                                             &enc_piece,
                                             worker_idx + retry,
+                                            pidx,
                                             if retry == 0 { avoid_host } else { None },
                                             pref_slice,
                                             w_ctrl.clone(),
@@ -4524,11 +4719,31 @@ impl CloudRoomState {
                                                 let prev_h = w_last_host
                                                     .swap(used_host as u32, Ordering::Relaxed)
                                                     as usize;
+                                                let measured_kbps = relay_host_stats().measured_bps(used_host) / 1024;
                                                 let next_ch = format!(
                                                     "加密中转 · {}",
                                                     host_name(used_host)
                                                 );
                                                 *w_ch.write() = Some(next_ch.clone());
+                                                if prev_h != used_host && measured_kbps > 0 {
+                                                    log_info(
+                                                        "transfer",
+                                                        crate::logger::bi(
+                                                            format!(
+                                                                "实测带宽择优：当前使用 {}（实测上传 ~{} KB/s）传输分片 #{}",
+                                                                host_name(used_host),
+                                                                measured_kbps,
+                                                                pidx + 1
+                                                            ),
+                                                            format!(
+                                                                "Bandwidth-ranked relay active: {} (~{} KB/s measured) on piece #{}",
+                                                                host_name(used_host),
+                                                                measured_kbps,
+                                                                pidx + 1
+                                                            ),
+                                                        ),
+                                                    );
+                                                }
                                                 if (avoid_host.is_some() || retry > 0)
                                                     && prev_h != used_host
                                                 {
@@ -5686,6 +5901,26 @@ fn dispatch_decrypted_envelope_nonblocking(
             }
         }
 
+        RoomEnvelope::ClipboardClearAll {
+            sender_id,
+            sender_name,
+        } => {
+            if sender_id == my_id {
+                return;
+            }
+            state.touch_peer_online(&sender_id);
+            if !state.p2p_state.is_sender_allowed(&sender_id, &sender_name) {
+                return;
+            }
+            crate::p2p::clear_local_clipboard_internal(&state.p2p_state);
+            let notice = crate::logger::bi(
+                format!("已同步清空本机剪贴板（由「{}」发起清空所有）", sender_name),
+                format!("Clipboard cleared remotely by '{}'", sender_name),
+            );
+            log_info("clipboard", &notice);
+            let _ = state.app_handle.emit("p2p://notice", notice);
+        }
+
         RoomEnvelope::ClipboardText {
             transfer_id,
             target_id,
@@ -6050,8 +6285,15 @@ fn dispatch_decrypted_envelope_nonblocking(
                     }
                 }
                 "preempt_pause" => {
-                    // Priority preemption pause (v0.43.0 Item #9): halt active workers & clear UI card
+                    // Priority preemption pause (v0.43.0 Item #9 & v0.45.0 Item #10): halt active workers & clear UI card
                     // while PRESERVING `pipe_<resume_key>` on disk so later resume continues from the exact breakpoint!
+                    {
+                        let mut p = state.preempted_ids.write();
+                        if p.len() > 64 {
+                            p.clear();
+                        }
+                        p.insert(transfer_id.clone());
+                    }
                     {
                         let mut c = state.cancelled_ids.write();
                         if !c.iter().any(|x| x == &transfer_id) {
@@ -6747,7 +6989,50 @@ fn dispatch_decrypted_envelope_nonblocking(
 
                 // TIER 1B (Fast 650ms Reverse LAN Pull) -> TIER 2 (Concurrent STUN + Bidirectional-ACK UDP Hole Punching)
                 // -> TIER 3B (Concurrent Dual-End Millisecond Relay Pool Probe)!
-                if is_brand_new {
+                // v0.45.0 Item #10: If Receiver ALREADY has cached pieces on disk from a preempt-paused session,
+                // skip byte-0 LAN/UDP restart and report relay scores + full have_pieces immediately!
+                let rx_has_resume_pieces = !stream_arc.completed_pieces.read().is_empty();
+                if is_brand_new && rx_has_resume_pieces {
+                    let pull_st = st.clone();
+                    let pull_c = c.clone();
+                    let pull_t = t.clone();
+                    let pull_k = k;
+                    let pull_resp_id = responder_id.clone();
+                    let pull_stream = stream_arc.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let rx_relays = if !rx_lan_only {
+                            probe_details_to_scores(&probe_global_relay_pool(false).await)
+                        } else {
+                            Vec::new()
+                        };
+                        let confirmed = pull_stream.confirmed_bytes();
+                        let have_all = pull_stream.have_pieces_vec();
+                        let resume_env = RoomEnvelope::RelayStreamProgress {
+                            transfer_id: pull_stream.transfer_id.clone(),
+                            target_sender_id: pull_stream.sender_id.clone(),
+                            responder_id: pull_resp_id,
+                            confirmed_bytes: confirmed,
+                            total_bytes: pull_stream.total_bytes,
+                            speed_bps: 0,
+                            have_pieces: have_all,
+                            failed_piece: None,
+                            proto_ver: CURRENT_STREAM_PROTO_VER,
+                            lan_pull_active: false,
+                            lan_pull_failed: true,
+                            receiver_udp_candidates: Vec::new(),
+                            udp_p2p_active: false,
+                            udp_p2p_failed: true,
+                            receiver_relays: rx_relays,
+                            final_sha256: None,
+                            done: false,
+                            error: None,
+                            notice: None,
+                        };
+                        if let Ok(pkt) = encrypt_envelope(&pull_k, &resume_env) {
+                            spawn_publish_live_reliable(pull_st, pull_c, pull_t, pkt, &[]);
+                        }
+                    });
+                } else if is_brand_new {
                     let pull_st = st.clone();
                     let pull_c = c.clone();
                     let pull_t = t.clone();
@@ -7410,8 +7695,73 @@ fn dispatch_decrypted_envelope_nonblocking(
                                             return;
                                         }
                                         Err(err_s) => {
-                                            let _ = tokio::fs::remove_file(&temp_file).await;
-                                            let _ = tokio::fs::remove_dir_all(&piece_dir).await;
+                                            let is_preempt = pull_st
+                                                .preempted_ids
+                                                .read()
+                                                .contains(&pull_stream.transfer_id);
+                                            if is_preempt {
+                                                // Preserve all full received `piece_size` blocks into `piece_dir/<idx>.bin`
+                                                // so resuming a preempt-paused UDP P2P transfer continues from breakpoint! (v0.45.0 Item #10)
+                                                let psize = compute_pipeline_piece_size(
+                                                    pull_stream.total_bytes,
+                                                )
+                                                    as u64;
+                                                let tf_clone = temp_file.clone();
+                                                let pd_clone = piece_dir.clone();
+                                                let tot_p = pull_stream.total_pieces;
+                                                let saved_cnt = tokio::task::spawn_blocking(move || {
+                                                    use std::io::Read;
+                                                    let Ok(mut f) = std::fs::File::open(&tf_clone)
+                                                    else {
+                                                        return 0u32;
+                                                    };
+                                                    let f_len =
+                                                        f.metadata().map(|m| m.len()).unwrap_or(0);
+                                                    let full_pieces =
+                                                        ((f_len / psize) as u32).min(tot_p);
+                                                    if full_pieces == 0 {
+                                                        return 0u32;
+                                                    }
+                                                    let _ = std::fs::create_dir_all(&pd_clone);
+                                                    let mut buf = vec![0u8; psize as usize];
+                                                    let mut saved = 0u32;
+                                                    for idx in 0..full_pieces {
+                                                        if f.read_exact(&mut buf).is_err() {
+                                                            break;
+                                                        }
+                                                        if std::fs::write(
+                                                            pd_clone.join(format!("{}.bin", idx)),
+                                                            &buf,
+                                                        )
+                                                        .is_ok()
+                                                        {
+                                                            saved += 1;
+                                                        }
+                                                    }
+                                                    saved
+                                                })
+                                                .await
+                                                .unwrap_or(0);
+                                                let _ = tokio::fs::remove_file(&temp_file).await;
+                                                if saved_cnt > 0 {
+                                                    log_info(
+                                                        "transfer",
+                                                        crate::logger::bi(
+                                                            format!(
+                                                                "UDP 直连优先暂停已保留 {} 个完整分片断点缓存（恢复后断点续传）",
+                                                                saved_cnt
+                                                            ),
+                                                            format!(
+                                                                "Preserved {} full piece(s) from preempt-paused UDP P2P stream for breakpoint resume",
+                                                                saved_cnt
+                                                            ),
+                                                        ),
+                                                    );
+                                                }
+                                            } else {
+                                                let _ = tokio::fs::remove_file(&temp_file).await;
+                                                let _ = tokio::fs::remove_dir_all(&piece_dir).await;
+                                            }
                                             pull_stream
                                                 .udp_p2p_active
                                                 .store(false, Ordering::SeqCst);
@@ -9459,6 +9809,24 @@ mod tests {
             _ => panic!("unexpected variant"),
         }
 
+        // Verify ClipboardClearAll envelope roundtrip (v0.45.0 Item #11)
+        let clr = RoomEnvelope::ClipboardClearAll {
+            sender_id: "dev-a".into(),
+            sender_name: "CineeLaptop".into(),
+        };
+        let enc_clr = encrypt_envelope(&key, &clr).unwrap();
+        let (_, plain_clr) = decrypt_raw_bytes(&key, &enc_clr).unwrap();
+        match serde_json::from_slice::<RoomEnvelope>(&plain_clr).unwrap() {
+            RoomEnvelope::ClipboardClearAll {
+                sender_id,
+                sender_name,
+            } => {
+                assert_eq!(sender_id, "dev-a");
+                assert_eq!(sender_name, "CineeLaptop");
+            }
+            _ => panic!("expected ClipboardClearAll"),
+        }
+
         let u1 = uuid::Uuid::new_v4();
         let u2 = uuid::Uuid::new_v4();
         let bin = encrypt_binary_chunk(&key, &u1, &u2, 7, b"hello-binary").unwrap();
@@ -9478,12 +9846,25 @@ mod tests {
         let stats = RelayHostStats::new();
         stats.record_success(0, 120);
         stats.record_failure(1, false);
-        let order = stats.ranked_hosts(0, None, Some(&[0, 2, 1]));
+        let order = stats.ranked_hosts(0, None, Some(&[0, 2, 1]), 0);
         assert_eq!(order[0], 0);
         assert!(
             order.iter().position(|&h| h == 2).unwrap()
                 < order.iter().position(|&h| h == 1).unwrap()
         );
+
+        // v0.45.0 Item #12: Real measured bandwidth (MB/s) must override 0-byte ping order!
+        let bw_stats = RelayHostStats::new();
+        // Host 0 (e.g. envs.sh): low ping but throttled at ~137 KB/s (512KB in 3750ms)
+        bw_stats.record_upload_throughput(0, 512 * 1024, 3750);
+        // Host 2 (e.g. paste.c-net.org): fast real upload ~2.5 MB/s (512KB in 200ms)
+        bw_stats.record_upload_throughput(2, 512 * 1024, 200);
+        // Host 1: medium ~1 MB/s (512KB in 500ms)
+        bw_stats.record_upload_throughput(1, 512 * 1024, 500);
+        let bw_order = bw_stats.ranked_hosts(0, None, Some(&[0, 1, 2]), 5);
+        assert_eq!(bw_order[0], 2);
+        assert_eq!(bw_order[1], 1);
+        assert_eq!(bw_order[2], 0);
 
         let s_ok = vec![
             RelayProbeScore {

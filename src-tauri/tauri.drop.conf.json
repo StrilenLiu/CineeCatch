@@ -1,0 +1,24 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "CineeDrop",
+  "version": "0.45.0",
+  "identifier": "com.strilen.cineedrop",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "CineeDrop v0.45.0",
+        "width": 1020,
+        "height": 740,
+        "minWidth": 720,
+        "minHeight": 560,
+        "resizable": true,
+        "center": true
+      }
+    ]
+  },
+  "bundle": {
+    "shortDescription": "CineeDrop — Cross-Platform Encrypted AirSync & Real-Time Shared Clipboard",
+    "longDescription": "CineeDrop is a lightweight, fast cross-platform encrypted AirSync file transfer and real-time multi-format shared clipboard tool for Windows, macOS (Apple Silicon & Intel), Linux, iOS, and Android. Fully interoperable with CineeCatch."
+  }
+}

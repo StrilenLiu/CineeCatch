@@ -6,9 +6,9 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
-    <title>CineeCatch v0.44.0</title>
+    <title>CineeCatch v0.45.0</title>
     <script>
-      // Legacy WebView compatibility shims + guaranteed boot diagnostic watchdog (Huawei FLA-AL20 / Android 7-9 WebView, v0.44.0 Item #6)
+      // Legacy WebView compatibility shims + guaranteed boot diagnostic watchdog (Huawei FLA-AL20 / Android 7-9 WebView, v0.45.0 Item #6)
       (function () {
         if (typeof globalThis === "undefined") {
           window.globalThis = window;
@@ -57,6 +57,11 @@
             return out;
           };
         }
+        if (!Array.prototype.flatMap) {
+          Array.prototype.flatMap = function (fn, thisArg) {
+            return Array.prototype.map.call(this, fn, thisArg).flat(1);
+          };
+        }
         if (!String.prototype.replaceAll) {
           String.prototype.replaceAll = function (search, replacement) {
             return this.split(search).join(replacement);
@@ -85,10 +90,31 @@
             return out;
           };
         }
+        if (!Object.values) {
+          Object.values = function (obj) {
+            var out = [];
+            var keys = Object.keys(obj);
+            for (var i = 0; i < keys.length; i++) out.push(obj[keys[i]]);
+            return out;
+          };
+        }
+        if (!Object.entries) {
+          Object.entries = function (obj) {
+            var out = [];
+            var keys = Object.keys(obj);
+            for (var i = 0; i < keys.length; i++) out.push([keys[i], obj[keys[i]]]);
+            return out;
+          };
+        }
         var bootErrors = [];
-        var renderBootOverlay = function (msg) {
+        var isMounted = function () {
           var root = document.getElementById("root");
-          if (root && root.childElementCount > 0) return;
+          if (!root) return false;
+          var splash = document.getElementById("__cc_boot_splash");
+          return root.childElementCount > 0 && !splash;
+        };
+        var renderBootOverlay = function (msg) {
+          if (isMounted()) return;
           if (!document.body) {
             document.addEventListener("DOMContentLoaded", function () {
               renderBootOverlay(msg);
@@ -100,11 +126,11 @@
             box = document.createElement("div");
             box.id = "__cc_boot_err";
             box.style.cssText =
-              "position:fixed;top:16px;right:16px;bottom:16px;left:16px;z-index:99999;background:#0f172a;color:#e2e8f0;border:1px solid #3b82f6;border-radius:12px;padding:16px;font-family:sans-serif;font-size:13px;line-height:1.6;overflow:auto;word-break:break-all;";
+              "position:fixed;top:16px;right:16px;bottom:16px;left:16px;z-index:99999;background:#0f172a;color:#e2e8f0;border:1px solid #3b82f6;border-radius:12px;padding:16px;font-family:sans-serif;font-size:13px;line-height:1.6;overflow:auto;word-break:break-all;white-space:pre-wrap;";
             document.body.appendChild(box);
           }
           box.textContent =
-            "CineeCatch 启动兼容提示（如界面未加载，请截屏反馈或更新系统 Android System WebView）：\n" +
+            "启动兼容诊断提示（如界面未加载，请截屏反馈或在应用商店更新 Android System WebView）：\n" +
             String(msg || "UI mount timeout") +
             "\nUA: " +
             navigator.userAgent;
@@ -119,24 +145,27 @@
           if (m) bootErrors.push(String(m));
           renderBootOverlay(bootErrors.join("\n"));
         });
-        // Watchdog: if React fails to mount into #root within 6s on an older WebView, display diagnostics instead of silent blue screen
+        // Watchdog: if React fails to replace boot splash within 4.5s on an older WebView, show diagnostics instead of silent blue screen
         window.addEventListener("DOMContentLoaded", function () {
           setTimeout(function () {
-            var root = document.getElementById("root");
-            if (!root || root.childElementCount === 0) {
+            if (!isMounted()) {
               renderBootOverlay(
                 bootErrors.length > 0
                   ? bootErrors.join("\n")
-                  : "Root container empty after 6s (tauri=" + Boolean(window.__TAURI_INTERNALS__) + ")"
+                  : "UI mount timeout after 4.5s (tauri=" + Boolean(window.__TAURI_INTERNALS__) + ")"
               );
             }
-          }, 6000);
+          }, 4500);
         });
       })();
     </script>
   </head>
-  <body>
-    <div id="root"></div>
+  <body style="margin:0;background:#0b101b;color:#e2e8f0;">
+    <div id="root">
+      <div id="__cc_boot_splash" style="display:flex;align-items:center;justify-content:center;min-height:100vh;font-family:sans-serif;font-size:14px;color:#94a3b8;">
+        正在加载界面…
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

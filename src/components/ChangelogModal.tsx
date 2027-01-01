@@ -49,7 +49,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.44.0（当前版本 · 2027-01）</h4>
+                <h4>🚀 v0.45.0（当前版本 · 2027-01）</h4>
+                <ul>
+                  <li>
+                    <strong>双产品同源矩阵正式发布（CineeCatch 妙捕 &amp; CineeDrop 妙传）＋全新定稿品牌图标＋移动端去截图精简架构</strong>：① 全新推出衍生专注快传版 <strong>CineeDrop 妙传</strong>（独立图标、独立包名、单页纯净隔空快传与实时共享剪贴板界面，与 CineeCatch 妙捕 100% 互通且支持同机共存）；② 全面换装全新精修图标（CineeCatch 妙捕放大纤细去绿点瞄准镜 / CineeDrop 妙传冰川青蓝极简水滴同心波）；③ iOS / Android 手机与平板版移除不支持的「截图快捕」板块及相关设置项，底部导航精简为「白板涂鸦 ｜ 图转文字 ｜ 隔空快传」三栏并默认启动直达「隔空快传」，桌面端完整四板块保持不变。
+                  </li>
+                  <li>
+                    <strong>全球中转实测带宽择优引擎 &amp; 全链路（局域网 / UDP / 跨网中转）真断点续传</strong>：① 彻底升级全球加密中转池调度算法：不再仅看 0 字节握手延迟，改为利用首批 3 个真实加密分片零等待并测实测上传带宽（KB/s ~ MB/s），自动锁定真带宽最高的中转节点，且当当前节点低于 600 KB/s 时静默试探备选节点并实时无感热切换；② 修复优先置顶暂停任务恢复后仍从 0% 重头开始的根因——局域网直传新增 <code>/api/v1/resume-offset</code> 字节级断点续传与 <code>preempt_pause</code> 缓存保留，UDP 打洞直连暂停自动将已收完整 MB 切片落盘，跨网中转初始握手强制下发完整已收分片列表并跳过从 0% 重启通道，实现全链路真断点续传。
+                  </li>
+                  <li>
+                    <strong>彻底修复 iOS 导出日志报错、默认/下载目录混同与空目录、以及老旧 Android 蓝屏与 Android 13 相册/分享导入</strong>：① iOS 导出运行日志与历史收发记录全面改用原生 <code>UIDocumentPickerViewController</code> 导出模式，在 iCloud、OneDrive、下载目录与自定义目录均可一次保存成功，根除 <code>os error 2</code>；② 严禁 iCloud 下载目录书签误绑本应用沙盒导致默认目录与下载目录混淆，打开目录时自动重锚旧容器 UUID、实查文件真实落盘位置并在根目录场景直达目标文件；③ Android 生产构建将完整 Classic ES2015 IIFE 脚本与样式<strong>直接内联进单文件 <code>index.html</code></strong>、彻底清除全部 CSS <code>inset:</code> 并开启 <code>usesCleartextTraffic</code>，根治华为 FLA-AL20 等老旧 EMUI WebView 蓝屏；④ Android <code>MainActivity.kt</code> 新增完整 <code>ACTION_SEND / SEND_MULTIPLE / VIEW</code> 外部共享接收流拷贝，Android 端相册多选与选择文件改走系统原生文件流，彻底修复 ZTE W202DS 等 Android 13 平板选中 0 B 提示无可传文件问题。
+                  </li>
+                  <li>
+                    <strong>共享剪贴板「清空所有」全端同步、收发记录右键分流 &amp; 细节排版精修</strong>：① 共享剪贴板「清空」旁新增带图标的「清空所有」胶囊按钮（附详细悬停提示），一键同步清空本机及所有在线互联设备（局域网 + 跨网）的剪贴板；② 收发记录右键菜单拆分：「传送到其它设备」改为先送入待推送文件缓存区供选设备后再发，新增「传送到当前设备」立即直发；③ 设置窗「查看日志 / 导出日志」改为居中宽长按钮，Windows 设置窗局域网 IP 统一为正文一致字体，手机/平板端（含大屏平板）口令输入框独立占满一整行，日志窗与历史记录弹窗顶部同组等宽按钮与关闭 <code>×</code> 严守同一行不折行。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.44.0</h4>
                 <ul>
                   <li>
                     <strong>彻底根治老旧 Android 机型（如华为 FLA-AL20）纯蓝屏无界面 &amp; iOS 分享扩展跳转与反复「粘贴自 CineeCatch」横幅</strong>：① 将生产包重构为<strong>零 <code>type="module"</code>、零 <code>crossorigin</code>、零动态 <code>import()</code> 的纯 ES2015 Classic IIFE 单文件包</strong>（兼容 Android 7/8/9 WebView 58+），补齐 <code>Promise.allSettled</code> / <code>Array.flat</code> / <code>AbortController</code> 兼容补丁及 6 秒白屏自检面板，彻底消灭老旧安卓机型蓝屏无界面问题；② 查明 iOS 16–27 反复弹出「粘贴自 CineeCatch」系每次轮询直接调用 <code>dataForPasteboardType:</code> 所致，现改为先比对零横幅 <code>changeCount</code> 与 <code>containsPasteboardTypes:</code> 且消费后立即同步刷新计数，彻底消除重复弹窗；③ 将 iOS 分享扩展 <code>ShareViewController</code> 升级为 ARM64e PAC 安全的原生 Swift <code>application.open(url, options: [:])</code> 并配快捷「打开 CineeCatch 妙捕 / 完成」操作按钮。
@@ -862,7 +880,25 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.44.0 (Latest · Jan 2027)</h4>
+                <h4>🚀 v0.45.0 (Latest · Jan 2027)</h4>
+                <ul>
+                  <li>
+                    <strong>Dual-Product Family Launch (CineeCatch &amp; CineeDrop), Finalized Brand Icons &amp; Streamlined Mobile Navigation</strong>: Launched sibling product <strong>CineeDrop</strong> (dedicated pure AirSync &amp; Real-Time Shared Clipboard app with independent icon, bundle ID, and 100% interoperability with CineeCatch). Rolled out finalized vector icons for both apps. Removed unsupported Screen Capture tab and capture settings on iOS/Android mobile builds of CineeCatch (now a crisp 3-tab Whiteboard | OCR | AirSync bar defaulting to AirSync), while keeping the full 4-tab suite untouched on Desktop.
+                  </li>
+                  <li>
+                    <strong>Real-Bandwidth Relay Racing &amp; True End-to-End Breakpoint Resume (LAN, UDP &amp; Relay)</strong>: Upgraded the 7-platform global encrypted relay pool to measure actual upload throughput (KB/s–MB/s) across the top 3 dual-end reachable relays on the first 3 real pieces (zero wasted bytes), locking onto the fastest real-bandwidth host and silently hot-swapping whenever speed drops below 600 KB/s. Fixed preempt-paused queued tasks restarting from 0% across ALL tiers: added byte-offset LAN HTTP resume (<code>/api/v1/resume-offset</code>), automatic piece-slicing preservation on UDP P2P preemption, and forced full <code>have_pieces</code> handshake sync on cross-network relay resume.
+                  </li>
+                  <li>
+                    <strong>iOS Native Log Export &amp; Accurate Folder Opening, Legacy Android Inline WebView Boot &amp; Android 13 Share/Picker Fixes</strong>: Replaced iOS log/history saving with native <code>UIDocumentPickerViewController</code> export mode (fixing <code>os error 2</code> across iCloud, OneDrive, Downloads, and custom folders). Blocked own-container paths from hijacking the iCloud Downloads bookmark, re-anchored stale iOS container UUIDs, and revealed exact files in Apple Files so Default Dir and Downloads Dir stay strictly separated. Inlined the entire classic ES2015 IIFE JS &amp; CSS directly inside <code>index.html</code>, replaced all CSS <code>inset:</code> properties, and enabled <code>usesCleartextTraffic</code> for legacy Android 8/9 EMUI WebViews (Huawei FLA-AL20). Implemented full Android <code>ACTION_SEND / SEND_MULTIPLE / VIEW</code> stream staging in <code>MainActivity.kt</code> and fixed Android 13 Scoped Storage 0 B file selection on tablets (ZTE W202DS).
+                  </li>
+                  <li>
+                    <strong>Shared Clipboard "Clear All" Across Connected Devices, History Menu Split &amp; Layout Polish</strong>: Added a <strong>Clear All</strong> pill button beside Clear to wipe clipboard content simultaneously across local and all online connected peers (LAN &amp; cross-network). Split Transfer History context menu into <em>Send to Other Devices</em> (stages into pending queue) and <em>Send to Current Devices</em> (sends immediately). Centered wide log buttons in Settings, matched LAN IP font to body text, stacked passphrase inputs full-width on all phones &amp; tablets, and kept modal header equal-width button groups + close <code>×</code> cleanly on one single row.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.44.0</h4>
                 <ul>
                   <li>
                     <strong>Fixed Legacy Android Blank Blue Screen (Huawei FLA-AL20) &amp; iOS Share Extension Launch / Repeated Paste Banner</strong>: Switched production web bundling to a classic ES2015 single-file IIFE (no <code>type="module"</code>, no <code>crossorigin</code>, no dynamic <code>import()</code>) with expanded WebView 58+ shims and a 6s DOM-mount watchdog so older Android 7–9 WebViews boot reliably. Eliminated repeated iOS "Pasted from CineeCatch" banners by guarding Share Extension pasteboard reads with zero-banner <code>changeCount</code> and <code>containsPasteboardTypes:</code> checks, and upgraded <code>ShareViewController</code> to ARM64e PAC-safe native Swift <code>application.open(_:options:completionHandler:)</code> with quick open/done controls.

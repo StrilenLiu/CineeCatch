@@ -27,6 +27,7 @@ import {
   getAppSettings,
   getPlatformInfo,
   iosBeginBackgroundKeepalive,
+  IS_CINEEDROP,
   loadCaptureHistoryDisk,
   makeId,
   p2pSyncClipboardOnce,
@@ -60,20 +61,24 @@ export const App: React.FC = () => {
     new URLSearchParams(window.location.search).get("window") === "capture";
 
   const [activeTab, setActiveTab] = useState<TabKey>(() => {
+    if (IS_CINEEDROP) return "airsync";
+    const uaMobile =
+      typeof navigator !== "undefined" &&
+      /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
     try {
       const saved = sessionStorage.getItem("cineecatch_active_tab_v1");
       if (
-        saved === "capture" ||
         saved === "whiteboard" ||
         saved === "ocr" ||
-        saved === "airsync"
+        saved === "airsync" ||
+        (saved === "capture" && !uaMobile)
       ) {
         return saved;
       }
     } catch {
       // ignore
     }
-    return "capture";
+    return uaMobile ? "airsync" : "capture";
   });
 
   useEffect(() => {
@@ -130,11 +135,14 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.41.0" & expose data-lang for CSS layout centering (Item #15)
+  // Keep OS window title strictly "CineeCatch v0.45.0" or "CineeDrop v0.45.0" & expose data-lang / data-flavor
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = "CineeCatch v0.44.0";
+      document.title = IS_CINEEDROP ? "CineeDrop v0.45.0" : "CineeCatch v0.45.0";
       document.documentElement.dataset.lang = lang;
+      document.documentElement.dataset.flavor = IS_CINEEDROP
+        ? "cineedrop"
+        : "cineecatch";
     }
   }, [isCaptureOverlay, lang]);
 
@@ -171,12 +179,12 @@ export const App: React.FC = () => {
     setActiveTab("airsync");
   }, []);
 
-  // iOS Foreground/Background Lifecycle:
-  // - Entering background: request extended iOS background task time so active transfers stay alive (#7)
-  // - Returning to foreground: drain Documents/Inbox shared files, drain cineecatch:// shortcut actions (#1),
-  //   ping encrypted room presence immediately (#7), and one-shot clipboard sync!
+  // Mobile (iOS & Android) Foreground/Background Lifecycle:
+  // - iOS entering background: request extended iOS background task time so active transfers stay alive
+  // - Returning to foreground / focus on BOTH iOS & Android: drain shared inbox files (WeChat / Gallery / Files "Open With"),
+  //   ping encrypted room presence immediately, and one-shot clipboard sync! (v0.45.0 Item #7)
   useEffect(() => {
-    if (isCaptureOverlay || platform.os !== "ios") return;
+    if (isCaptureOverlay || (platform.os !== "ios" && platform.os !== "android")) return;
     let lastSyncTs = 0;
     const drainInboxAndShortcuts = () => {
       takePendingSharedFiles()
@@ -186,21 +194,25 @@ export const App: React.FC = () => {
           }
         })
         .catch(() => {});
-      takePendingShortcutAction()
-        .then((act) => {
-          if (act) {
-            const mode: "clip" | "full" = act === "full" ? "full" : "clip";
-            setActiveTab("capture");
-            setShortcutCaptureReq({ mode, seq: Date.now() });
-          }
-        })
-        .catch(() => {});
+      if (platform.os === "ios" && !IS_CINEEDROP && !platform.is_mobile) {
+        takePendingShortcutAction()
+          .then((act) => {
+            if (act) {
+              const mode: "clip" | "full" = act === "full" ? "full" : "clip";
+              setActiveTab("capture");
+              setShortcutCaptureReq({ mode, seq: Date.now() });
+            }
+          })
+          .catch(() => {});
+      }
     };
-    // Immediate drain right when platform.os === "ios" resolves on cold launch! (Item #16)
+    // Immediate drain right when mobile platform resolves on cold launch!
     drainInboxAndShortcuts();
     const onVisible = () => {
       if (document.visibilityState === "hidden") {
-        iosBeginBackgroundKeepalive().catch(() => {});
+        if (platform.os === "ios") {
+          iosBeginBackgroundKeepalive().catch(() => {});
+        }
         return;
       }
       if (document.visibilityState !== "visible") return;
@@ -213,18 +225,18 @@ export const App: React.FC = () => {
     };
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("focus", drainInboxAndShortcuts);
-    // iOS-only foreground inbox poll for WeChat "Open With CineeCatch" (ZERO polling on Desktop!)
-    const iosInboxPoll = window.setInterval(() => {
+    // Mobile-only foreground inbox poll for Gallery / WeChat "Share / Open With" (ZERO polling on Desktop!)
+    const mobileInboxPoll = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         drainInboxAndShortcuts();
       }
-    }, 1800);
+    }, 1500);
     return () => {
-      window.clearInterval(iosInboxPoll);
+      window.clearInterval(mobileInboxPoll);
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("focus", drainInboxAndShortcuts);
     };
-  }, [isCaptureOverlay, platform.os, appendDedupSharedFiles]);
+  }, [isCaptureOverlay, platform.os, platform.is_mobile, appendDedupSharedFiles]);
 
   // Global localized context menu: replaces native WebView English "Reload" with Chinese "刷新" (Item #1)
   useEffect(() => {
@@ -339,14 +351,13 @@ export const App: React.FC = () => {
 
     getPlatformInfo().then((info) => {
       setPlatform(info);
-      let hasSavedTab = false;
-      try {
-        hasSavedTab = Boolean(sessionStorage.getItem("cineecatch_active_tab_v1"));
-      } catch {
-        // ignore
-      }
-      if (info.is_mobile && !hasSavedTab) {
+      if (IS_CINEEDROP) {
         setActiveTab("airsync");
+        return;
+      }
+      // Mobile removes Screen Capture tab (Option A: Whiteboard | OCR | AirSync, defaulting to AirSync!)
+      if (info.is_mobile) {
+        setActiveTab((prev) => (prev === "capture" ? "airsync" : prev));
       }
     });
 
@@ -359,15 +370,17 @@ export const App: React.FC = () => {
       }
     });
 
-    // v0.36.0 Item #6: Auto-restore persisted Capture Hub history from local storage on launch!
-    loadCaptureHistoryDisk()
-      .then((items) => {
-        if (items && items.length > 0) {
-          setCaptureHistory(items);
-          setCurrentCapture((cur) => cur ?? items[0].image_base64);
-        }
-      })
-      .catch(() => {});
+    if (!IS_CINEEDROP) {
+      // v0.36.0 Item #6: Auto-restore persisted Capture Hub history from local storage on launch!
+      loadCaptureHistoryDisk()
+        .then((items) => {
+          if (items && items.length > 0) {
+            setCaptureHistory(items);
+            setCurrentCapture((cur) => cur ?? items[0].image_base64);
+          }
+        })
+        .catch(() => {});
+    }
 
     let unlistenCapture: (() => void) | null = null;
     let unlistenShortcutCapture: (() => void) | null = null;
@@ -443,6 +456,10 @@ export const App: React.FC = () => {
     }).then((fn) => (unlistenCapture = fn));
 
     subscribeTauriEvent<string>("nav://switch-tab", (tab) => {
+      if (IS_CINEEDROP) {
+        setActiveTab("airsync");
+        return;
+      }
       if (
         tab === "capture" ||
         tab === "whiteboard" ||
@@ -538,7 +555,13 @@ export const App: React.FC = () => {
     return <CaptureOverlayWindow />;
   }
 
-  const navItems: {
+  const effectiveTab: TabKey = IS_CINEEDROP
+    ? "airsync"
+    : platform.is_mobile && activeTab === "capture"
+    ? "airsync"
+    : activeTab;
+
+  const allNavItems: {
     key: TabKey;
     label: string;
     sub: string;
@@ -569,20 +592,33 @@ export const App: React.FC = () => {
       Icon: Radio,
     },
   ];
+  // Mobile CineeCatch removes Screen Capture tab (Option A: Whiteboard | OCR | AirSync); CineeDrop is pure AirSync!
+  const navItems = IS_CINEEDROP
+    ? []
+    : platform.is_mobile
+    ? allNavItems.filter((item) => item.key !== "capture")
+    : allNavItems;
+
+  const brandWordmarkEl = IS_CINEEDROP ? (
+    <h1 className="brand-wordmark">
+      Cinee<span className="brand-drop">Drop</span>
+      {lang === "zh" && <span className="brand-cn"> 妙传</span>}
+    </h1>
+  ) : (
+    <h1 className="brand-wordmark">
+      Cinee<span className="brand-catch">Catch</span>
+      {lang === "zh" && <span className="brand-cn"> 妙捕</span>}
+    </h1>
+  );
 
   return (
     <div
-      className="app-shell"
+      className={`app-shell ${IS_CINEEDROP ? "app-flavor-drop" : ""}`}
       data-ui-mode={appSettings.ui_mode || "standard"}
     >
-      {/* Mobile Top Header */}
+      {/* Mobile Top Header (also serves as clean single-row top header in CineeDrop pure AirSync mode!) */}
       <header className="mobile-top-header">
-        <div className="brand-block">
-          <h1 className="brand-wordmark">
-            Cinee<span className="brand-catch">Catch</span>
-            {lang === "zh" && <span className="brand-cn"> 妙捕</span>}
-          </h1>
-        </div>
+        <div className="brand-block">{brandWordmarkEl}</div>
         <div className="mobile-header-actions">
           <button
             className="btn btn-sm btn-ghost"
@@ -590,6 +626,9 @@ export const App: React.FC = () => {
             onClick={() => setGuideOpen(true)}
           >
             <BookOpen size={15} />
+            {IS_CINEEDROP && !platform.is_mobile && (
+              <span>{t.nav.userGuide}</span>
+            )}
           </button>
           <button
             className="btn btn-sm btn-ghost"
@@ -597,6 +636,9 @@ export const App: React.FC = () => {
             onClick={() => setChangelogOpen(true)}
           >
             <History size={15} />
+            {IS_CINEEDROP && !platform.is_mobile && (
+              <span>{t.nav.changelog}</span>
+            )}
           </button>
           <button
             className="btn btn-sm btn-outline btn-pill"
@@ -607,57 +649,54 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Left Sidebar / Bottom Mobile Navigation */}
-      <aside className="app-sidebar">
-        <div className="brand-block">
-          <h1 className="brand-wordmark">
-            Cinee<span className="brand-catch">Catch</span>
-            {lang === "zh" && <span className="brand-cn"> 妙捕</span>}
-          </h1>
-        </div>
+      {/* Left Sidebar / Bottom Mobile Navigation (hidden in pure single-page CineeDrop flavor) */}
+      {!IS_CINEEDROP && (
+        <aside className="app-sidebar">
+          <div className="brand-block">{brandWordmarkEl}</div>
 
-        <nav className="nav-menu">
-          {navItems.map(({ key, label, sub, Icon }) => (
+          <nav className="nav-menu">
+            {navItems.map(({ key, label, sub, Icon }) => (
+              <button
+                key={key}
+                title={`${label} · ${sub}`}
+                className={`nav-item ${effectiveTab === key ? "active" : ""}`}
+                onClick={() => setActiveTab(key)}
+              >
+                <Icon size={19} />
+                <div className="nav-item-text">
+                  <strong>{label}</strong>
+                  <span>{sub}</span>
+                </div>
+              </button>
+            ))}
+          </nav>
+
+          <div className="sidebar-footer">
             <button
-              key={key}
-              title={`${label} · ${sub}`}
-              className={`nav-item ${activeTab === key ? "active" : ""}`}
-              onClick={() => setActiveTab(key)}
+              className="btn btn-outline btn-block sidebar-util-btn"
+              onClick={() => setGuideOpen(true)}
             >
-              <Icon size={19} />
-              <div className="nav-item-text">
-                <strong>{label}</strong>
-                <span>{sub}</span>
-              </div>
+              <BookOpen size={15} /> {t.nav.userGuide}
             </button>
-          ))}
-        </nav>
-
-        <div className="sidebar-footer">
-          <button
-            className="btn btn-outline btn-block sidebar-util-btn"
-            onClick={() => setGuideOpen(true)}
-          >
-            <BookOpen size={15} /> {t.nav.userGuide}
-          </button>
-          <button
-            className="btn btn-outline btn-block sidebar-util-btn"
-            onClick={() => setChangelogOpen(true)}
-          >
-            <History size={15} /> {t.nav.changelog}
-          </button>
-          <button
-            className="btn btn-outline btn-block settings-trigger-btn"
-            onClick={() => setSettingsOpen(true)}
-          >
-            <Settings size={15} /> {t.nav.settings}
-          </button>
-        </div>
-      </aside>
+            <button
+              className="btn btn-outline btn-block sidebar-util-btn"
+              onClick={() => setChangelogOpen(true)}
+            >
+              <History size={15} /> {t.nav.changelog}
+            </button>
+            <button
+              className="btn btn-outline btn-block settings-trigger-btn"
+              onClick={() => setSettingsOpen(true)}
+            >
+              <Settings size={15} /> {t.nav.settings}
+            </button>
+          </div>
+        </aside>
+      )}
 
       {/* Main Workspace */}
       <main className="app-main">
-        {activeTab === "capture" && (
+        {!IS_CINEEDROP && !platform.is_mobile && effectiveTab === "capture" && (
           <CaptureHubView
             lang={lang}
             captureShortcut={appSettings.capture_shortcut}
@@ -694,78 +733,82 @@ export const App: React.FC = () => {
         )}
 
         {/* Keep Whiteboard mounted across tab switches so drawings & undo stack are NEVER lost! */}
-        <div
-          style={{
-            display: activeTab === "whiteboard" ? "flex" : "none",
-            flexDirection: "column",
-            flex: 1,
-            minHeight: 0,
-            width: "100%",
-          }}
-        >
-          <WhiteboardStudioView
-            lang={lang}
-            isVisible={activeTab === "whiteboard"}
-            defaultBoardBg={appSettings.default_board_bg || "dots"}
-            exportPureBg={Boolean(appSettings.board_export_pure_bg)}
-            baseImage={whiteboardImage}
-            onClearBaseImage={() => setWhiteboardImage(null)}
-            onSetBaseImage={(img) => setWhiteboardImage(img)}
-            onSendToOcr={(img) => {
-              setOcrImage(img);
-              setActiveTab("ocr");
-              setOcrAutoTrigger((n) => n + 1);
+        {!IS_CINEEDROP && (
+          <div
+            style={{
+              display: effectiveTab === "whiteboard" ? "flex" : "none",
+              flexDirection: "column",
+              flex: 1,
+              minHeight: 0,
+              width: "100%",
             }}
-            onSendToAirSync={(img) => {
-              setStagedP2pImage(img);
-              setActiveTab("airsync");
-            }}
-            onToast={showToast}
-          />
-        </div>
+          >
+            <WhiteboardStudioView
+              lang={lang}
+              isVisible={effectiveTab === "whiteboard"}
+              defaultBoardBg={appSettings.default_board_bg || "dots"}
+              exportPureBg={Boolean(appSettings.board_export_pure_bg)}
+              baseImage={whiteboardImage}
+              onClearBaseImage={() => setWhiteboardImage(null)}
+              onSetBaseImage={(img) => setWhiteboardImage(img)}
+              onSendToOcr={(img) => {
+                setOcrImage(img);
+                setActiveTab("ocr");
+                setOcrAutoTrigger((n) => n + 1);
+              }}
+              onSendToAirSync={(img) => {
+                setStagedP2pImage(img);
+                setActiveTab("airsync");
+              }}
+              onToast={showToast}
+            />
+          </div>
+        )}
 
         {/* Keep OCR mounted across tab switches so recognized text is NEVER lost & NEVER re-runs! (Item #8) */}
-        <div
-          style={{
-            display: activeTab === "ocr" ? "flex" : "none",
-            flexDirection: "column",
-            flex: 1,
-            minHeight: 0,
-            width: "100%",
-          }}
-        >
-          <OcrView
-            lang={lang}
-            isVisible={activeTab === "ocr"}
-            sourceImage={ocrImage ?? currentCapture}
-            autoRunTrigger={ocrAutoTrigger}
-            onSetSourceImage={(img) => {
-              setOcrImage(img);
-              if (img === null) setCurrentCapture(null);
+        {!IS_CINEEDROP && (
+          <div
+            style={{
+              display: effectiveTab === "ocr" ? "flex" : "none",
+              flexDirection: "column",
+              flex: 1,
+              minHeight: 0,
+              width: "100%",
             }}
-            onSendImageToWhiteboard={(img) => {
-              setWhiteboardImage(img);
-              setActiveTab("whiteboard");
-            }}
-            onSendImageToAirSync={(img) => {
-              setStagedP2pImage(img);
-              setActiveTab("airsync");
-            }}
-            onSendTextToAirSync={(text) => {
-              setStagedP2pText(text);
-              setActiveTab("airsync");
-            }}
-            onImportFilesToAirSync={(paths) => {
-              appendDedupSharedFiles(paths);
-            }}
-            onToast={showToast}
-          />
-        </div>
+          >
+            <OcrView
+              lang={lang}
+              isVisible={effectiveTab === "ocr"}
+              sourceImage={ocrImage ?? currentCapture}
+              autoRunTrigger={ocrAutoTrigger}
+              onSetSourceImage={(img) => {
+                setOcrImage(img);
+                if (img === null) setCurrentCapture(null);
+              }}
+              onSendImageToWhiteboard={(img) => {
+                setWhiteboardImage(img);
+                setActiveTab("whiteboard");
+              }}
+              onSendImageToAirSync={(img) => {
+                setStagedP2pImage(img);
+                setActiveTab("airsync");
+              }}
+              onSendTextToAirSync={(text) => {
+                setStagedP2pText(text);
+                setActiveTab("airsync");
+              }}
+              onImportFilesToAirSync={(paths) => {
+                appendDedupSharedFiles(paths);
+              }}
+              onToast={showToast}
+            />
+          </div>
+        )}
 
         {/* Keep AirSync mounted across tab switches so staged WeChat files, queues & progress NEVER reset! */}
         <div
           style={{
-            display: activeTab === "airsync" ? "flex" : "none",
+            display: effectiveTab === "airsync" ? "flex" : "none",
             flexDirection: "column",
             flex: 1,
             minHeight: 0,
@@ -775,7 +818,7 @@ export const App: React.FC = () => {
           <AirSyncView
             lang={lang}
             uiMode={appSettings.ui_mode || "standard"}
-            isVisible={activeTab === "airsync"}
+            isVisible={effectiveTab === "airsync"}
             hideOfflinePeers={appSettings.hide_offline_peers !== false}
             hasCustomRelay={
               Boolean(appSettings.custom_relay_provider) &&

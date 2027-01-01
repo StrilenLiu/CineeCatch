@@ -2,6 +2,7 @@ import React, { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { BookOpen, X } from "lucide-react";
 import type { LangCode } from "../types";
+import { IS_CINEEDROP } from "../services/tauriBridge";
 
 interface UserGuideModalProps {
   open: boolean;
@@ -51,7 +52,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block">
                 <h4>1. 软件简介</h4>
                 <p>
-                  <strong>CineeCatch 妙捕</strong>{" "}
+                  <strong>{IS_CINEEDROP ? "CineeDrop 妙传" : "CineeCatch 妙捕"}</strong>{" "}
                   是一款极简、高性能的跨平台效率工具，集成了
                   <strong>
                     屏幕框选截图、点阵/多背景白板涂鸦、离线/AI 混合图转文字
@@ -202,7 +203,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. 软件与作者信息</h4>
                 <p>
-                  <strong>软件名称</strong>：CineeCatch 妙捕 v0.44.0 · 开源协议：GPL-3.0
+                  <strong>软件名称</strong>：{IS_CINEEDROP ? "CineeDrop 妙传" : "CineeCatch 妙捕"} v0.45.0 · 开源协议：GPL-3.0
                   License
                 </p>
                 <p>
@@ -226,7 +227,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block">
                 <h4>1. Overview</h4>
                 <p>
-                  <strong>CineeCatch</strong> is a sleek, high-performance
+                  <strong>{IS_CINEEDROP ? "CineeDrop" : "CineeCatch"}</strong> is a sleek, high-performance
                   cross-platform utility integrating{" "}
                   <strong>
                     Screen Capture, Dotted/Multi-Style Whiteboard, Hybrid
@@ -406,7 +407,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
               <section className="doc-block author-footer-block">
                 <h4>6. Credits & Author</h4>
                 <p>
-                  <strong>Application</strong>: CineeCatch v0.44.0 · License:
+                  <strong>Application</strong>: {IS_CINEEDROP ? "CineeDrop" : "CineeCatch"} v0.45.0 · License:
                   GPL-3.0
                 </p>
                 <p>

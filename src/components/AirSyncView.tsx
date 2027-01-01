@@ -15,6 +15,7 @@ import {
   Cloud,
   Copy,
   Download,
+  Eraser,
   ExternalLink,
   FileText,
   FileUp,
@@ -72,12 +73,14 @@ import {
   expandPathsWithRel,
   iosGetIcloudDownloadsBookmark,
   iosPickFolderWithBookmark,
+  IS_CINEEDROP,
   isTauriRuntime,
   openFileFolder,
   openMultipleFiles,
   openMultipleFolders,
   openReceivedFile,
   p2pClearClipboard,
+  p2pClearClipboardAll,
   p2pClearHistory,
   p2pDeleteHistoryItem,
   p2pExportHistoryText,
@@ -3211,7 +3214,7 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
       <input
         ref={photoInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,video/*"
         multiple
         style={{ display: "none" }}
         onChange={handleMobileFilesChosen}
@@ -4370,16 +4373,46 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                 </button>
                 <button
                   className="btn btn-sm btn-outline btn-pill"
+                  title={
+                    lang === "zh"
+                      ? "仅清空本机剪贴板内容"
+                      : "Clear local device clipboard only"
+                  }
                   onClick={async () => {
                     const empty = await p2pClearClipboard();
                     setLiveClip(empty);
                     onToast(
-                      lang === "zh" ? "已清空剪贴板" : "Clipboard cleared",
+                      lang === "zh" ? "已清空本机剪贴板" : "Local clipboard cleared",
                       "info"
                     );
                   }}
                 >
                   <Trash2 size={12} /> {lang === "zh" ? "清空" : "Clear"}
+                </button>
+                <button
+                  className="btn btn-sm btn-outline btn-pill"
+                  title={
+                    lang === "zh"
+                      ? "一键同步清空本机及所有在线互联设备的剪贴板内容（局域网与跨网设备均即时生效）"
+                      : "Clear clipboard simultaneously on this device and ALL online connected devices (LAN & cross-network)"
+                  }
+                  onClick={async () => {
+                    try {
+                      const empty = await p2pClearClipboardAll();
+                      setLiveClip(empty);
+                      onToast(
+                        lang === "zh"
+                          ? "已清空本机及所有在线互联设备的剪贴板"
+                          : "Cleared clipboard on this device and all online peers",
+                        "info"
+                      );
+                    } catch (err) {
+                      onToast(String(err), "error");
+                    }
+                  }}
+                >
+                  <Eraser size={12} />{" "}
+                  {lang === "zh" ? "清空所有" : "Clear All"}
                 </button>
               </div>
             )}
@@ -4403,20 +4436,24 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     className="live-clip-thumb"
                   />
                   <div className="action-btn-group">
-                    <button
-                      className="btn btn-sm btn-outline btn-pill"
-                      onClick={() =>
-                        onOpenImageInWhiteboard(liveClip.image_base64!)
-                      }
-                    >
-                      <Palette size={13} /> {t.capture.toBoard}
-                    </button>
-                    <button
-                      className="btn btn-sm btn-outline btn-pill"
-                      onClick={() => onOpenImageInOcr(liveClip.image_base64!)}
-                    >
-                      <ScanText size={13} /> {t.capture.toOcr}
-                    </button>
+                    {!IS_CINEEDROP && (
+                      <>
+                        <button
+                          className="btn btn-sm btn-outline btn-pill"
+                          onClick={() =>
+                            onOpenImageInWhiteboard(liveClip.image_base64!)
+                          }
+                        >
+                          <Palette size={13} /> {t.capture.toBoard}
+                        </button>
+                        <button
+                          className="btn btn-sm btn-outline btn-pill"
+                          onClick={() => onOpenImageInOcr(liveClip.image_base64!)}
+                        >
+                          <ScanText size={13} /> {t.capture.toOcr}
+                        </button>
+                      </>
+                    )}
                     <button
                       className="btn btn-sm btn-outline btn-pill"
                       onClick={() =>
@@ -4495,6 +4532,12 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <button
                 className="btn btn-primary"
                 onClick={async () => {
+                  // v0.45.0 Item #7: On Android 10-16 Scoped Storage, HTML <input type="file"> reads real bytes cleanly
+                  // (avoids raw `content://.../image%3A...` 0 B URI failures from plugin-dialog on Android 13 tablets!)
+                  if (platform.os === "android") {
+                    photoInputRef.current?.click();
+                    return;
+                  }
                   try {
                     const photos = await pickPhotosNative();
                     if (photos.length > 0) {
@@ -4518,6 +4561,10 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
               <button
                 className="btn btn-outline"
                 onClick={async () => {
+                  if (platform.os === "android") {
+                    fileInputRef.current?.click();
+                    return;
+                  }
                   try {
                     const files = await pickFilesForTransfer();
                     if (files.length > 0) {
@@ -5382,6 +5429,42 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                   {lang === "zh" ? "复制剪贴板" : "Copy to Clipboard"}
                 </button>
 
+                {/* v0.45.0 Item #9: Split into "Send to Other Devices" (stage into cache) & "Send to Current Devices" (immediate) */}
+                <button
+                  className="ctx-menu-item"
+                  onClick={() => {
+                    setHistCtxMenu(null);
+                    if (rec.kind === "file" && recPaths.length > 0) {
+                      stageFilesIntoCache(recPaths);
+                      onToast(
+                        lang === "zh"
+                          ? "已放入待推送文件缓存区，请勾选目标设备后点击推送"
+                          : "Staged in Pending Queue — select target device(s) and click Send",
+                        "info"
+                      );
+                    } else if (rec.kind === "image" && rec.image_base64) {
+                      onSetStagedImage(rec.image_base64);
+                      onToast(
+                        lang === "zh"
+                          ? "图像已载入待发送区，请选择目标设备后发送"
+                          : "Image staged — select target device(s) to send",
+                        "info"
+                      );
+                    } else if (rec.text_content) {
+                      onSetStagedText(rec.text_content);
+                      onToast(
+                        lang === "zh"
+                          ? "文本已填入发送框，请选择目标设备后发送"
+                          : "Text loaded into composer — select target device(s) to send",
+                        "info"
+                      );
+                    }
+                  }}
+                >
+                  <Send size={14} />{" "}
+                  {lang === "zh" ? "传送到其它设备" : "Send to Other Devices"}
+                </button>
+
                 <button
                   className="ctx-menu-item"
                   onClick={async () => {
@@ -5395,8 +5478,8 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     }
                   }}
                 >
-                  <Send size={14} />{" "}
-                  {lang === "zh" ? "传送到其它设备" : "Send to Other Devices"}
+                  <Zap size={14} />{" "}
+                  {lang === "zh" ? "传送到当前设备" : "Send to Current Devices"}
                 </button>
 
                 {rec.kind === "image" && rec.image_base64 && (
@@ -5412,24 +5495,28 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     >
                       <Download size={14} /> {t.capture.saveFile}
                     </button>
-                    <button
-                      className="ctx-menu-item"
-                      onClick={() => {
-                        setHistCtxMenu(null);
-                        onOpenImageInWhiteboard(rec.image_base64!);
-                      }}
-                    >
-                      <Palette size={14} /> {t.capture.toBoard}
-                    </button>
-                    <button
-                      className="ctx-menu-item"
-                      onClick={() => {
-                        setHistCtxMenu(null);
-                        onOpenImageInOcr(rec.image_base64!);
-                      }}
-                    >
-                      <ScanText size={14} /> {t.capture.toOcr}
-                    </button>
+                    {!IS_CINEEDROP && (
+                      <>
+                        <button
+                          className="ctx-menu-item"
+                          onClick={() => {
+                            setHistCtxMenu(null);
+                            onOpenImageInWhiteboard(rec.image_base64!);
+                          }}
+                        >
+                          <Palette size={14} /> {t.capture.toBoard}
+                        </button>
+                        <button
+                          className="ctx-menu-item"
+                          onClick={() => {
+                            setHistCtxMenu(null);
+                            onOpenImageInOcr(rec.image_base64!);
+                          }}
+                        >
+                          <ScanText size={14} /> {t.capture.toOcr}
+                        </button>
+                      </>
+                    )}
                   </>
                 )}
 
@@ -5828,42 +5915,44 @@ export const AirSyncView: React.FC<AirSyncViewProps> = ({
                     ? `历史收发记录 (${fullHistoryList.length} 条)`
                     : `Transfer History File (${fullHistoryList.length})`}
                 </h3>
-                <div className="action-btn-group">
-                  <button
-                    className="btn btn-sm btn-outline"
-                    onClick={async () => {
-                      const { filePath, records } = await p2pGetFullHistory();
-                      setFullHistoryPath(filePath);
-                      setFullHistoryList(records);
-                    }}
-                  >
-                    <RefreshCw size={13} />{" "}
-                    {lang === "zh" ? "刷新" : "Refresh"}
-                  </button>
-                  <button
-                    className="btn btn-sm btn-primary"
-                    onClick={async () => {
-                      try {
-                        const txt = await p2pExportHistoryText();
-                        const saved = await saveHistoryWithDialog(txt);
-                        if (saved) {
-                          onToast(
-                            lang === "zh"
-                              ? `历史收发记录已导出至：${saved}`
-                              : `History exported to: ${saved}`,
-                            "success"
-                          );
+                <div className="logs-header-actions">
+                  <div className="btn-group-equal-2">
+                    <button
+                      className="btn btn-sm btn-outline"
+                      onClick={async () => {
+                        const { filePath, records } = await p2pGetFullHistory();
+                        setFullHistoryPath(filePath);
+                        setFullHistoryList(records);
+                      }}
+                    >
+                      <RefreshCw size={13} />{" "}
+                      {lang === "zh" ? "刷新" : "Refresh"}
+                    </button>
+                    <button
+                      className="btn btn-sm btn-outline"
+                      onClick={async () => {
+                        try {
+                          const txt = await p2pExportHistoryText();
+                          const saved = await saveHistoryWithDialog(txt);
+                          if (saved) {
+                            onToast(
+                              lang === "zh"
+                                ? `历史收发记录已导出至：${saved}`
+                                : `History exported to: ${saved}`,
+                              "success"
+                            );
+                          }
+                        } catch (err) {
+                          onToast(String(err), "error");
                         }
-                      } catch (err) {
-                        onToast(String(err), "error");
-                      }
-                    }}
-                  >
-                    <Download size={13} />{" "}
-                    {lang === "zh" ? "导出另存" : "Export"}
-                  </button>
+                      }}
+                    >
+                      <Download size={13} />{" "}
+                      {lang === "zh" ? "导出另存" : "Export"}
+                    </button>
+                  </div>
                   <button
-                    className="btn btn-sm btn-ghost"
+                    className="btn btn-sm btn-ghost modal-close-x-btn"
                     onClick={() => setShowFullHistoryModal(false)}
                   >
                     <X size={16} />
