@@ -1,0 +1,314 @@
+name: "Build Apple (macOS Universal DMG + Unsigned iOS IPA)"
+description: "Builds macOS Universal (.dmg) & Unsigned iOS (.ipa) with idempotent pre-check and cross-runner compatibility (macos-15 / macos-15-intel / macos-26)"
+
+inputs:
+  github_token:
+    description: "GitHub token for public desktop release upload"
+    required: true
+  mobile_releases_token:
+    description: "PAT with repo scope for uploading private iOS IPA to StrilenLiu/Cinee-Mobile-Releases"
+    required: false
+    default: ""
+  target_tag:
+    description: "Optional release tag override (e.g. v0.50.0)"
+    required: false
+    default: ""
+  runner_label:
+    description: "Runner label identifier used to partition Cargo cache per architecture"
+    required: false
+    default: "macos"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Configure Product Flavor (CineeCatch vs CineeDrop)
+      shell: bash
+      run: |
+        if [ "${GITHUB_REPOSITORY##*/}" = "CineeDrop" ]; then
+          echo "VITE_APP_FLAVOR=cineedrop" >> $GITHUB_ENV
+          echo "APP_NAME=CineeDrop" >> $GITHUB_ENV
+          echo "APP_DISPLAY_NAME=CineeDrop 妙传" >> $GITHUB_ENV
+          echo "APP_SCHEME=cineedrop" >> $GITHUB_ENV
+          echo "APP_BUNDLE_ID=com.strilen.cineedrop" >> $GITHUB_ENV
+          echo "APP_RELEASE_BODY=CineeDrop 妙传 — Cross-platform Encrypted AirSync File Transfer & Real-Time Multi-Format Shared Clipboard (100% interoperable with CineeCatch 妙捕)." >> $GITHUB_ENV
+          cp -rf src-tauri/icons-drop/* src-tauri/icons/
+          node -e '
+            const fs = require("fs");
+            const base = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
+            const drop = JSON.parse(fs.readFileSync("src-tauri/tauri.drop.conf.json", "utf8"));
+            base.productName = drop.productName;
+            base.identifier = drop.identifier;
+            base.app.windows[0] = Object.assign({}, base.app.windows[0], drop.app.windows[0]);
+            base.bundle.shortDescription = drop.bundle.shortDescription;
+            base.bundle.longDescription = drop.bundle.longDescription;
+            fs.writeFileSync("src-tauri/tauri.conf.json", JSON.stringify(base, null, 2) + "\n");
+          '
+        else
+          echo "VITE_APP_FLAVOR=cineecatch" >> $GITHUB_ENV
+          echo "APP_NAME=CineeCatch" >> $GITHUB_ENV
+          echo "APP_DISPLAY_NAME=CineeCatch 妙捕" >> $GITHUB_ENV
+          echo "APP_SCHEME=cineecatch" >> $GITHUB_ENV
+          echo "APP_BUNDLE_ID=com.strilen.cineecatch" >> $GITHUB_ENV
+          echo "APP_RELEASE_BODY=CineeCatch 妙捕 — Cross-platform Screen Capture, Whiteboard, Hybrid OCR & Real-Time Multi-Format Shared Clipboard with Encrypted AirSync." >> $GITHUB_ENV
+        fi
+
+    - name: Pre-check Existing Release Artifacts (Idempotent Queue Failover Guard)
+      id: precheck
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        MOBILE_TOKEN: ${{ inputs.mobile_releases_token }}
+        INPUT_TARGET_TAG: ${{ inputs.target_tag }}
+      run: |
+        TAG="${INPUT_TARGET_TAG:-$GITHUB_REF_NAME}"
+        VER=$(node -p "require('./package.json').version")
+        DMG_NAME="${APP_NAME}_${VER}_universal.dmg"
+        IPA_NAME="${APP_NAME}_${VER}_ios_unsigned.ipa"
+        SKIP_DMG="false"
+        SKIP_IPA="false"
+
+        if [[ "$TAG" == v* ]]; then
+          if gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "$DMG_NAME"; then
+            echo "Found existing $DMG_NAME on $TAG -> skipping macOS DMG build"
+            SKIP_DMG="true"
+          fi
+          if [ -n "$MOBILE_TOKEN" ]; then
+            if GH_TOKEN="$MOBILE_TOKEN" gh release view "$TAG" -R StrilenLiu/Cinee-Mobile-Releases --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "$IPA_NAME"; then
+              echo "Found existing $IPA_NAME on $TAG -> skipping iOS IPA build"
+              SKIP_IPA="true"
+            fi
+          fi
+        fi
+
+        echo "skip_dmg=$SKIP_DMG" >> $GITHUB_OUTPUT
+        echo "skip_ipa=$SKIP_IPA" >> $GITHUB_OUTPUT
+        if [ "$SKIP_DMG" = "true" ] && [ "$SKIP_IPA" = "true" ]; then
+          echo "skip_all=true" >> $GITHUB_OUTPUT
+          echo "Both macOS DMG and iOS IPA are already published for $TAG!"
+        else
+          echo "skip_all=false" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Configure macOS 10.15 Catalina C/C++ deployment flags for legacy Intel Macs
+      if: steps.precheck.outputs.skip_all != 'true'
+      shell: bash
+      run: |
+        echo "MACOSX_DEPLOYMENT_TARGET=10.15" >> $GITHUB_ENV
+        echo "CMAKE_OSX_DEPLOYMENT_TARGET=10.15" >> $GITHUB_ENV
+        echo "CFLAGS=-mmacosx-version-min=10.15" >> $GITHUB_ENV
+        echo "CXXFLAGS=-mmacosx-version-min=10.15" >> $GITHUB_ENV
+
+    - name: Setup Node.js
+      if: steps.precheck.outputs.skip_all != 'true'
+      uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: npm
+
+    - name: Setup Rust stable
+      if: steps.precheck.outputs.skip_all != 'true'
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
+
+    - name: Rust Cargo Cache
+      if: steps.precheck.outputs.skip_all != 'true'
+      uses: swatinem/rust-cache@v2
+      with:
+        workspaces: "./src-tauri -> target"
+        prefix-key: "v3-apple-${{ inputs.runner_label }}"
+
+    - name: Install frontend dependencies
+      if: steps.precheck.outputs.skip_all != 'true'
+      shell: bash
+      run: npm ci
+
+    - name: Build Tauri Desktop App (macOS Universal DMG)
+      if: steps.precheck.outputs.skip_dmg != 'true'
+      uses: tauri-apps/tauri-action@v0
+      env:
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        VITE_APP_FLAVOR: ${{ env.VITE_APP_FLAVOR }}
+        MACOSX_DEPLOYMENT_TARGET: "10.15"
+        CMAKE_OSX_DEPLOYMENT_TARGET: "10.15"
+      with:
+        tagName: v__VERSION__
+        releaseName: "${{ env.APP_DISPLAY_NAME }} v__VERSION__"
+        releaseBody: "${{ env.APP_RELEASE_BODY }}"
+        releaseDraft: false
+        prerelease: false
+        args: "--target universal-apple-darwin --bundles dmg"
+
+    - name: Verify macOS binary compatibility (no ScreenCaptureKit, minos 10.15, ad-hoc signed)
+      if: steps.precheck.outputs.skip_dmg != 'true'
+      shell: bash
+      run: |
+        APP_BIN=$(find src-tauri/target -path "*.app/Contents/MacOS/*" -type f -perm +111 | head -n 1)
+        if [ -n "$APP_BIN" ]; then
+          echo "=== Linked Libraries ($APP_BIN) ==="
+          otool -L "$APP_BIN"
+          if otool -L "$APP_BIN" | grep -q "ScreenCaptureKit"; then
+            echo "ERROR: ScreenCaptureKit must not be linked for macOS 10.15 compatibility!"
+            exit 1
+          fi
+          echo "=== Code Signature ==="
+          codesign -dv --verbose=2 "$(dirname "$(dirname "$APP_BIN")")" || true
+        fi
+
+    - name: Initialize iOS Project, Apply Full-Bleed Icon, Configure Permissions & Package Unsigned IPA
+      if: steps.precheck.outputs.skip_ipa != 'true'
+      shell: bash
+      run: |
+        unset MACOSX_DEPLOYMENT_TARGET CMAKE_OSX_DEPLOYMENT_TARGET CFLAGS CXXFLAGS
+        npm run build
+        npx tauri ios init --ci
+
+        # Apply full-bleed opaque mobile icon directly into iOS Assets.xcassets!
+        npx tauri icon src-tauri/icons/app-icon-mobile.png
+        if [ -d "src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset" ]; then
+          cp -f src-tauri/icons/ios/*.png src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/ || true
+        fi
+
+        # Ensure xcodegen is installed on any macOS runner image (macos-15 / macos-15-intel / macos-26)
+        command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+        # 1. Compile iOS arm64 static library with embedded web assets (custom-protocol)
+        cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --release --features custom-protocol
+
+        # 2. Stage libapp.a into Externals for Xcode linker and copy web assets
+        mkdir -p src-tauri/gen/apple/Externals/arm64/release
+        mkdir -p src-tauri/gen/apple/Externals/arm64/Release
+        cp src-tauri/target/aarch64-apple-ios/release/libcineecatch_lib.a src-tauri/gen/apple/Externals/arm64/release/libapp.a
+        cp src-tauri/target/aarch64-apple-ios/release/libcineecatch_lib.a src-tauri/gen/apple/Externals/arm64/Release/libapp.a
+        mkdir -p src-tauri/gen/apple/assets
+        cp -R dist/* src-tauri/gen/apple/assets/ || true
+
+        # 3. Replace cli-options-server dependent xcode-script in project.yml, embed iOS Photos Share Extension (.appex) & regenerate xcodeproj
+        perl -pi -e 's|npm run -- tauri ios xcode-script.*|echo "Using prebuilt libapp.a"|g' src-tauri/gen/apple/project.yml
+        rm -rf src-tauri/gen/apple/ShareExtension
+        mkdir -p src-tauri/gen/apple/ShareExtension
+        cp src-tauri/ios-share-extension/ShareViewController.swift src-tauri/gen/apple/ShareExtension/
+        cp src-tauri/ios-share-extension/Info.plist src-tauri/gen/apple/ShareExtension/
+        if [ "$VITE_APP_FLAVOR" = "cineedrop" ]; then
+          perl -pi -e 's|CineeCatch 妙捕|CineeDrop 妙传|g; s|cineecatch://|cineedrop://|g' src-tauri/gen/apple/ShareExtension/ShareViewController.swift
+          perl -pi -e 's|CineeCatch 妙捕|CineeDrop 妙传|g; s|CineeCatch|CineeDrop|g; s|<string>cineecatch</string>|<string>cineedrop</string>|g' src-tauri/gen/apple/ShareExtension/Info.plist
+        fi
+        VER_IOS=$(node -p "require('./package.json').version")
+        python3 -B src-tauri/ios-share-extension/patch_project_yml.py src-tauri/gen/apple/project.yml "$VER_IOS"
+        xcodegen generate --spec src-tauri/gen/apple/project.yml --project src-tauri/gen/apple
+
+        # 4. Configure iOS Local Network, Photo Library, Camera, Files App Sharing & ATS permissions (Host App Info.plist only!)
+        for PLIST in src-tauri/gen/apple/*/Info.plist; do
+          if [ "$PLIST" = "src-tauri/gen/apple/ShareExtension/Info.plist" ]; then
+            continue
+          fi
+          if [ -f "$PLIST" ]; then
+            /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string '${APP_DISPLAY_NAME}需要访问本地局域网以发现同网设备并高速同步剪贴板与文件。'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryUsageDescription" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string '${APP_DISPLAY_NAME}需要访问照片图库以导入或保存接收到的照片与视频。'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryAddUsageDescription" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string '${APP_DISPLAY_NAME}需要将「照片图库」标签接收的照片与视频保存至系统相册。'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string '${APP_DISPLAY_NAME}需要调用相机拍照并直接隔空快传。'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Delete :LSSupportsOpeningDocumentsInPlace" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
+            # Register "Open With" (WeChat / Files App) via CFBundleDocumentTypes
+            /usr/libexec/PlistBuddy -c "Delete :CFBundleDocumentTypes" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0 dict" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string '${APP_NAME} Transferable File'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string 'Viewer'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string 'Alternate'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string 'public.item'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:1 string 'public.data'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:2 string 'public.content'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:3 string 'public.image'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:4 string 'public.jpeg'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:5 string 'public.png'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:6 string 'public.heic'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:7 string 'com.compuserve.gif'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:8 string 'org.webmproject.webp'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:9 string 'public.movie'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:10 string 'com.adobe.pdf'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:11 string 'public.text'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:12 string 'public.archive'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:13 string 'public.zip-archive'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:14 string 'org.openxmlformats.wordprocessingml.document'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:15 string 'org.openxmlformats.spreadsheetml.sheet'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:16 string 'org.openxmlformats.presentationml.presentation'" "$PLIST"
+            # Register custom URL Scheme (cineecatch:// or cineedrop://)
+            /usr/libexec/PlistBuddy -c "Delete :CFBundleURLTypes" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string '${APP_BUNDLE_ID}'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string '${APP_SCHEME}'" "$PLIST"
+          fi
+        done
+
+        XCODEPROJ=$(ls -d src-tauri/gen/apple/*.xcodeproj | head -n 1)
+        SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{flag=1;next} flag && NF {print $1}' | grep -v 'ShareExtension' | head -n 1)
+        CONFIG=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Build Configurations:/{flag=1;next} /^$/{flag=0} flag {print $1}' | grep -i '^release$' | head -n 1)
+        CONFIG=${CONFIG:-release}
+        echo "Building Xcode project: $XCODEPROJ | Scheme: $SCHEME | Config: $CONFIG"
+
+        xcodebuild build \
+          -project "$XCODEPROJ" \
+          -scheme "$SCHEME" \
+          -sdk iphoneos \
+          -configuration "$CONFIG" \
+          -derivedDataPath src-tauri/gen/apple/DerivedData \
+          ARCHS=arm64 \
+          ONLY_ACTIVE_ARCH=NO \
+          CODE_SIGNING_ALLOWED=NO \
+          CODE_SIGNING_REQUIRED=NO \
+          CODE_SIGN_IDENTITY="" \
+          AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+        APP_DIR=$(find src-tauri/gen/apple/DerivedData/Build/Products -name "*.app" | head -n 1)
+        echo "Packaged iOS app bundle found at: $APP_DIR"
+        ls -la "$APP_DIR/PlugIns" || true
+        VER=$(node -p "require('./package.json').version")
+        mkdir -p ipa_stage/Payload
+        cp -R "$APP_DIR" ipa_stage/Payload/
+        (cd ipa_stage && zip -qry "../${APP_NAME}_${VER}_ios_unsigned.ipa" Payload)
+        ls -lh "${APP_NAME}_${VER}_ios_unsigned.ipa"
+
+    - name: Attach Unsigned iOS IPA to Private Mobile Releases Repo
+      if: steps.precheck.outputs.skip_ipa != 'true' && (startsWith(github.ref, 'refs/tags/v') || inputs.target_tag != '')
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.mobile_releases_token }}
+        MOBILE_REPO: StrilenLiu/Cinee-Mobile-Releases
+        INPUT_TARGET_TAG: ${{ inputs.target_tag }}
+      run: |
+        if [ -z "$GH_TOKEN" ]; then
+          echo "ERROR: MOBILE_RELEASES_TOKEN secret is required to upload private iOS IPA!"
+          exit 1
+        fi
+        TAG="${INPUT_TARGET_TAG:-$GITHUB_REF_NAME}"
+        VER=$(node -p "require('./package.json').version")
+        FILE="${APP_NAME}_${VER}_ios_unsigned.ipa"
+        if ! gh release view "$TAG" -R "$MOBILE_REPO" >/dev/null 2>&1; then
+          gh release create "$TAG" -R "$MOBILE_REPO" \
+            --title "CineeCatch & CineeDrop Mobile $TAG" \
+            --notes "Private iOS (.ipa) and Android (.apk) builds for CineeCatch 妙捕 & CineeDrop 妙传 $TAG." || true
+        fi
+        for i in $(seq 1 15); do
+          if gh release view "$TAG" -R "$MOBILE_REPO" >/dev/null 2>&1; then
+            if gh release upload "$TAG" "$FILE" -R "$MOBILE_REPO" --clobber; then
+              exit 0
+            fi
+          fi
+          sleep 10
+        done
+        echo "Failed to attach $FILE to $MOBILE_REPO ($TAG) after retries"
+        exit 1

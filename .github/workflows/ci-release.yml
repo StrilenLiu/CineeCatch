@@ -15,8 +15,13 @@ on:
         required: false
         default: false
         type: boolean
+      apple_only:
+        description: "Build & attach ONLY macOS Universal DMG + Unsigned iOS IPA via auto-queue failover"
+        required: false
+        default: false
+        type: boolean
       target_tag:
-        description: "Optional GitHub Release tag (e.g. v0.45.0) to attach Android APK to"
+        description: "Optional GitHub Release tag (e.g. v0.50.0) to attach mobile/Apple artifacts to"
         required: false
         default: ""
         type: string
@@ -29,9 +34,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # 1. Desktop + iOS Matrix: Default 5-Artifact Release (Win .msi / macOS universal.dmg / iOS .ipa / Raspberry Pi arm64.deb + Android .apk below)
+  # 1A. Desktop Matrix (Windows .msi + Raspberry Pi Linux ARM64 .deb)
   build-desktop:
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.android_only != true)
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.android_only != true && inputs.apple_only != true)
     strategy:
       fail-fast: false
       matrix:
@@ -39,9 +44,6 @@ jobs:
           - platform: windows-latest
             args: "--bundles msi"
             rust_targets: ""
-          - platform: macos-15
-            args: "--target universal-apple-darwin --bundles dmg"
-            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim"
           - platform: ubuntu-24.04-arm
             args: "--bundles deb"
             rust_targets: ""
@@ -141,8 +143,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VITE_APP_FLAVOR: ${{ env.VITE_APP_FLAVOR }}
-          MACOSX_DEPLOYMENT_TARGET: "10.15"
-          CMAKE_OSX_DEPLOYMENT_TARGET: "10.15"
         with:
           tagName: v__VERSION__
           releaseName: "${{ env.APP_DISPLAY_NAME }} v__VERSION__"
@@ -151,179 +151,80 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }}
 
-      - name: Verify macOS binary compatibility (no ScreenCaptureKit, minos 10.15, ad-hoc signed)
-        if: startsWith(matrix.platform, 'macos-')
-        run: |
-          APP_BIN=$(find src-tauri/target -path "*.app/Contents/MacOS/*" -type f -perm +111 | head -n 1)
-          if [ -n "$APP_BIN" ]; then
-            echo "=== Linked Libraries ($APP_BIN) ==="
-            otool -L "$APP_BIN"
-            if otool -L "$APP_BIN" | grep -q "ScreenCaptureKit"; then
-              echo "ERROR: ScreenCaptureKit must not be linked for macOS 10.15 compatibility!"
-              exit 1
-            fi
-            echo "=== Code Signature ==="
-            codesign -dv --verbose=2 "$(dirname "$(dirname "$APP_BIN")")" || true
-          fi
+  # 1B. Apple Multi-Pool Auto-Queue & Failover Pipeline (macOS Universal .dmg + Unsigned iOS .ipa) (v0.50.0 Item #2)
+  # Automatically fails over across 3 separate GitHub macOS runner pools + cooldown retry whenever a runner queue times out!
+  #   Stage 1: macos-15 (ARM64) -> Stage 2: macos-15-intel (separate x64 pool, zero ARM64 queue)
+  #   -> Stage 3: macos-26 (macOS 26 pool) -> 120s cooldown -> Stage 4: macos-15-intel final retry
+  build-apple-1:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.android_only != true)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Build macOS Universal DMG & iOS IPA (Stage 1 · macos-15)
+        uses: ./.github/actions/build-apple
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          mobile_releases_token: ${{ secrets.MOBILE_RELEASES_TOKEN }}
+          target_tag: ${{ inputs.target_tag }}
+          runner_label: macos-15
 
-      # Build Unsigned iOS (.ipa) on the SAME already-acquired macos-15 runner (eliminates 2nd macOS runner queue timeout!)
-      - name: Initialize iOS Project, Apply Vector SVG Icon, Configure Permissions & Package Unsigned IPA
-        if: startsWith(matrix.platform, 'macos-')
-        run: |
-          unset MACOSX_DEPLOYMENT_TARGET CMAKE_OSX_DEPLOYMENT_TARGET CFLAGS CXXFLAGS
-          npm run build
-          npx tauri ios init --ci
+  build-apple-2:
+    needs: [build-apple-1]
+    if: ${{ always() && (needs.build-apple-1.result == 'failure' || needs.build-apple-1.result == 'cancelled') }}
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Build macOS Universal DMG & iOS IPA (Stage 2 Failover · macos-15-intel)
+        uses: ./.github/actions/build-apple
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          mobile_releases_token: ${{ secrets.MOBILE_RELEASES_TOKEN }}
+          target_tag: ${{ inputs.target_tag }}
+          runner_label: macos-15-intel
 
-          # Apply vector SVG icon directly into iOS Assets.xcassets!
-          npx tauri icon src-tauri/icons/app-icon-mobile.png
-          if [ -d "src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset" ]; then
-            cp -f src-tauri/icons/ios/*.png src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset/ || true
-          fi
+  build-apple-3:
+    needs: [build-apple-2]
+    if: ${{ always() && (needs.build-apple-2.result == 'failure' || needs.build-apple-2.result == 'cancelled') }}
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Build macOS Universal DMG & iOS IPA (Stage 3 Failover · macos-26)
+        uses: ./.github/actions/build-apple
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          mobile_releases_token: ${{ secrets.MOBILE_RELEASES_TOKEN }}
+          target_tag: ${{ inputs.target_tag }}
+          runner_label: macos-26
 
-          # 1. Compile iOS arm64 static library with embedded web assets (custom-protocol)
-          cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --release --features custom-protocol
+  apple-queue-cooldown:
+    needs: [build-apple-3]
+    if: ${{ always() && (needs.build-apple-3.result == 'failure' || needs.build-apple-3.result == 'cancelled') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait 120s before final Apple runner queue retry
+        run: sleep 120
 
-          # 2. Stage libapp.a into Externals for Xcode linker and copy web assets
-          mkdir -p src-tauri/gen/apple/Externals/arm64/release
-          mkdir -p src-tauri/gen/apple/Externals/arm64/Release
-          cp src-tauri/target/aarch64-apple-ios/release/libcineecatch_lib.a src-tauri/gen/apple/Externals/arm64/release/libapp.a
-          cp src-tauri/target/aarch64-apple-ios/release/libcineecatch_lib.a src-tauri/gen/apple/Externals/arm64/Release/libapp.a
-          mkdir -p src-tauri/gen/apple/assets
-          cp -R dist/* src-tauri/gen/apple/assets/ || true
-
-          # 3. Replace cli-options-server dependent xcode-script in project.yml, embed iOS Photos Share Extension (.appex) & regenerate xcodeproj
-          perl -pi -e 's|npm run -- tauri ios xcode-script.*|echo "Using prebuilt libapp.a"|g' src-tauri/gen/apple/project.yml
-          rm -rf src-tauri/gen/apple/ShareExtension
-          mkdir -p src-tauri/gen/apple/ShareExtension
-          cp src-tauri/ios-share-extension/ShareViewController.swift src-tauri/gen/apple/ShareExtension/
-          cp src-tauri/ios-share-extension/Info.plist src-tauri/gen/apple/ShareExtension/
-          if [ "$VITE_APP_FLAVOR" = "cineedrop" ]; then
-            perl -pi -e 's|CineeCatch 妙捕|CineeDrop 妙传|g; s|cineecatch://|cineedrop://|g' src-tauri/gen/apple/ShareExtension/ShareViewController.swift
-            perl -pi -e 's|CineeCatch 妙捕|CineeDrop 妙传|g; s|CineeCatch|CineeDrop|g; s|<string>cineecatch</string>|<string>cineedrop</string>|g' src-tauri/gen/apple/ShareExtension/Info.plist
-          fi
-          VER_IOS=$(node -p "require('./package.json').version")
-          python3 -B src-tauri/ios-share-extension/patch_project_yml.py src-tauri/gen/apple/project.yml "$VER_IOS"
-          xcodegen generate --spec src-tauri/gen/apple/project.yml --project src-tauri/gen/apple
-
-          # 4. Configure iOS Local Network, Photo Library, Camera, Files App Sharing & ATS permissions (Host App Info.plist only!)
-          for PLIST in src-tauri/gen/apple/*/Info.plist; do
-            if [ "$PLIST" = "src-tauri/gen/apple/ShareExtension/Info.plist" ]; then
-              continue
-            fi
-            if [ -f "$PLIST" ]; then
-              /usr/libexec/PlistBuddy -c "Delete :NSLocalNetworkUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string '${APP_DISPLAY_NAME}需要访问本地局域网以发现同网设备并高速同步剪贴板与文件。'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string '${APP_DISPLAY_NAME}需要访问照片图库以导入或保存接收到的照片与视频。'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryAddUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string '${APP_DISPLAY_NAME}需要将「照片图库」标签接收的照片与视频保存至系统相册。'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string '${APP_DISPLAY_NAME}需要调用相机拍照并直接隔空快传。'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Delete :UIFileSharingEnabled" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Delete :LSSupportsOpeningDocumentsInPlace" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
-              # Register "Open With" (WeChat / Files App) via CFBundleDocumentTypes
-              /usr/libexec/PlistBuddy -c "Delete :CFBundleDocumentTypes" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0 dict" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string '${APP_NAME} Transferable File'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string 'Viewer'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string 'Alternate'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string 'public.item'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:1 string 'public.data'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:2 string 'public.content'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:3 string 'public.image'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:4 string 'public.jpeg'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:5 string 'public.png'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:6 string 'public.heic'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:7 string 'com.compuserve.gif'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:8 string 'org.webmproject.webp'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:9 string 'public.movie'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:10 string 'com.adobe.pdf'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:11 string 'public.text'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:12 string 'public.archive'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:13 string 'public.zip-archive'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:14 string 'org.openxmlformats.wordprocessingml.document'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:15 string 'org.openxmlformats.spreadsheetml.sheet'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:16 string 'org.openxmlformats.presentationml.presentation'" "$PLIST"
-              # Register custom URL Scheme (cineecatch:// or cineedrop://)
-              /usr/libexec/PlistBuddy -c "Delete :CFBundleURLTypes" "$PLIST" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string '${APP_BUNDLE_ID}'" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$PLIST"
-              /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string '${APP_SCHEME}'" "$PLIST"
-            fi
-          done
-
-          XCODEPROJ=$(ls -d src-tauri/gen/apple/*.xcodeproj | head -n 1)
-          SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{flag=1;next} flag && NF {print $1}' | grep -v 'ShareExtension' | head -n 1)
-          CONFIG=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Build Configurations:/{flag=1;next} /^$/{flag=0} flag {print $1}' | grep -i '^release$' | head -n 1)
-          CONFIG=${CONFIG:-release}
-          echo "Building Xcode project: $XCODEPROJ | Scheme: $SCHEME | Config: $CONFIG"
-
-          xcodebuild build \
-            -project "$XCODEPROJ" \
-            -scheme "$SCHEME" \
-            -sdk iphoneos \
-            -configuration "$CONFIG" \
-            -derivedDataPath src-tauri/gen/apple/DerivedData \
-            ARCHS=arm64 \
-            ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES
-
-          APP_DIR=$(find src-tauri/gen/apple/DerivedData/Build/Products -name "*.app" | head -n 1)
-          echo "Packaged iOS app bundle found at: $APP_DIR"
-          ls -la "$APP_DIR/PlugIns" || true
-          VER=$(node -p "require('./package.json').version")
-          mkdir -p ipa_stage/Payload
-          cp -R "$APP_DIR" ipa_stage/Payload/
-          (cd ipa_stage && zip -qry "../${APP_NAME}_${VER}_ios_unsigned.ipa" Payload)
-          ls -lh "${APP_NAME}_${VER}_ios_unsigned.ipa"
-
-      # Mobile binaries (.ipa) are strictly routed to private repo StrilenLiu/Cinee-Mobile-Releases
-      # (NOT uploaded as public Actions artifacts or public Releases!)
-      - name: Attach Unsigned iOS IPA to Private Mobile Releases Repo
-        if: startsWith(matrix.platform, 'macos-') && startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.MOBILE_RELEASES_TOKEN }}
-          MOBILE_REPO: StrilenLiu/Cinee-Mobile-Releases
-        run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "ERROR: MOBILE_RELEASES_TOKEN secret is required to upload private iOS IPA!"
-            exit 1
-          fi
-          TAG="${GITHUB_REF_NAME}"
-          VER=$(node -p "require('./package.json').version")
-          FILE="${APP_NAME}_${VER}_ios_unsigned.ipa"
-          if ! gh release view "$TAG" -R "$MOBILE_REPO" >/dev/null 2>&1; then
-            gh release create "$TAG" -R "$MOBILE_REPO" \
-              --title "CineeCatch & CineeDrop Mobile $TAG" \
-              --notes "Private iOS (.ipa) and Android (.apk) builds for CineeCatch 妙捕 & CineeDrop 妙传 $TAG." || true
-          fi
-          for i in $(seq 1 15); do
-            if gh release view "$TAG" -R "$MOBILE_REPO" >/dev/null 2>&1; then
-              if gh release upload "$TAG" "$FILE" -R "$MOBILE_REPO" --clobber; then
-                exit 0
-              fi
-            fi
-            sleep 10
-          done
-          echo "Failed to attach $FILE to $MOBILE_REPO ($TAG) after retries"
-          exit 1
+  build-apple-4:
+    needs: [apple-queue-cooldown]
+    if: ${{ needs.apple-queue-cooldown.result == 'success' }}
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Build macOS Universal DMG & iOS IPA (Stage 4 Final Retry · macos-15-intel)
+        uses: ./.github/actions/build-apple
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          mobile_releases_token: ${{ secrets.MOBILE_RELEASES_TOKEN }}
+          target_tag: ${{ inputs.target_tag }}
+          runner_label: macos-15-intel-final
 
   # 2. Mobile Build: Android (.apk) — included in default 5-artifact tag releases + android_only / full_suite dispatch
   build-android:
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.full_suite == true || inputs.android_only == true))
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.apple_only != true && (inputs.full_suite == true || inputs.android_only == true))
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -529,7 +430,7 @@ jobs:
   # 3. Full-Suite Remaining Packages — only on full_suite dispatch (tag push builds 5 default artifacts)
   build-full-extras:
     needs: [build-desktop, build-android]
-    if: always() && github.event_name == 'workflow_dispatch' && inputs.full_suite == true && inputs.android_only != true
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.full_suite == true && inputs.android_only != true && inputs.apple_only != true
     strategy:
       fail-fast: false
       matrix:
@@ -537,7 +438,7 @@ jobs:
           - platform: windows-latest
             args: "--bundles nsis"
             rust_targets: ""
-          - platform: macos-15
+          - platform: macos-15-intel
             args: "--target x86_64-apple-darwin --bundles dmg"
             rust_targets: "x86_64-apple-darwin"
           - platform: ubuntu-24.04

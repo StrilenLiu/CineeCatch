@@ -76,6 +76,9 @@ pub struct AppSettings {
     /// Desktop file picker mode: "builtin" (UnifiedFileBrowserModal, default on Win/Linux) | "system" (OS native dialog; macOS default, Win/Linux pops Option B 2-item menu) (v0.48.0 Item #1)
     #[serde(default = "default_file_picker_mode")]
     pub file_picker_mode: String,
+    /// Last app version that actually showed the main UI on launch; ensures brand-new installs AND version upgrades ALWAYS show the main window on first launch! (v0.50.0 Item #1)
+    #[serde(default)]
+    pub last_launched_version: String,
 }
 
 impl Default for AppSettings {
@@ -117,30 +120,32 @@ impl Default for AppSettings {
             quick_ocr_popup: true,
             capture_monitor_id: None,
             file_picker_mode: default_file_picker_mode(),
+            last_launched_version: String::new(),
         }
     }
 }
 
-/// Apply OS-level auto-start on boot (Desktop only, ZERO external crates! Item #1)
+/// Apply OS-level auto-start on boot (Desktop only, ZERO external crates! Item #1 + v0.50.0 independent CineeCatch/CineeDrop keys)
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn apply_os_auto_start(enabled: bool) {
     let exe_path = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return,
     };
+    let brand_name = crate::app_brand_name();
 
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         if enabled {
-            let val = format!("\"{}\"", exe_path.to_string_lossy());
+            let val = format!("\"{}\" --autostart", exe_path.to_string_lossy());
             let _ = std::process::Command::new("reg")
                 .args([
                     "add",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
                     "/v",
-                    "CineeCatch",
+                    brand_name,
                     "/t",
                     "REG_SZ",
                     "/d",
@@ -155,7 +160,7 @@ pub fn apply_os_auto_start(enabled: bool) {
                     "delete",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
                     "/v",
-                    "CineeCatch",
+                    brand_name,
                     "/f",
                 ])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -166,8 +171,13 @@ pub fn apply_os_auto_start(enabled: bool) {
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = dirs::home_dir() {
+            let label = if crate::IS_CINEEDROP {
+                "com.strilen.cineedrop"
+            } else {
+                "com.strilen.cineecatch"
+            };
             let agents_dir = home.join("Library").join("LaunchAgents");
-            let plist_path = agents_dir.join("com.strilen.cineecatch.plist");
+            let plist_path = agents_dir.join(format!("{}.plist", label));
             if enabled {
                 let _ = std::fs::create_dir_all(&agents_dir);
                 let plist = format!(
@@ -176,16 +186,18 @@ pub fn apply_os_auto_start(enabled: bool) {
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.strilen.cineecatch</string>
+  <string>{}</string>
   <key>ProgramArguments</key>
   <array>
     <string>{}</string>
+    <string>--autostart</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
 </dict>
 </plist>
 "#,
+                    label,
                     exe_path.to_string_lossy()
                 );
                 let _ = std::fs::write(&plist_path, plist);
@@ -199,11 +211,17 @@ pub fn apply_os_auto_start(enabled: bool) {
     {
         if let Some(cfg_dir) = dirs::config_dir() {
             let autostart_dir = cfg_dir.join("autostart");
-            let desktop_path = autostart_dir.join("cineecatch.desktop");
+            let desktop_file = if crate::IS_CINEEDROP {
+                "cineedrop.desktop"
+            } else {
+                "cineecatch.desktop"
+            };
+            let desktop_path = autostart_dir.join(desktop_file);
             if enabled {
                 let _ = std::fs::create_dir_all(&autostart_dir);
                 let content = format!(
-                    "[Desktop Entry]\nType=Application\nName=CineeCatch\nExec=\"{}\"\nX-GNOME-Autostart-enabled=true\n",
+                    "[Desktop Entry]\nType=Application\nName={}\nExec=\"{}\" --autostart\nX-GNOME-Autostart-enabled=true\n",
+                    brand_name,
                     exe_path.to_string_lossy()
                 );
                 let _ = std::fs::write(&desktop_path, content);
@@ -296,6 +314,19 @@ impl SettingsState {
         self.inner.read().clone()
     }
 
+    /// Returns true on a brand-new installation OR the first launch after installing/upgrading to a new version,
+    /// and persists `last_launched_version` so the main UI is ALWAYS shown on first launch! (v0.50.0 Item #1)
+    pub fn consume_first_launch_for_version(&self, current_ver: &str) -> bool {
+        let cur = self.get();
+        if cur.last_launched_version == current_ver {
+            return false;
+        }
+        let mut next = cur;
+        next.last_launched_version = current_ver.to_string();
+        let _ = self.update(next);
+        true
+    }
+
     pub fn update(&self, next: AppSettings) -> Result<AppSettings, String> {
         let json =
             serde_json::to_string_pretty(&next).map_err(|e| format!("序列化配置失败: {}", e))?;
@@ -357,6 +388,13 @@ pub fn save_app_settings(
     }
     if merged.save_dir.trim().is_empty() && !prev.save_dir.trim().is_empty() {
         merged.save_dir = prev.save_dir.clone();
+    }
+    if merged.last_launched_version.trim().is_empty() {
+        merged.last_launched_version = if prev.last_launched_version.trim().is_empty() {
+            env!("CARGO_PKG_VERSION").to_string()
+        } else {
+            prev.last_launched_version.clone()
+        };
     }
 
     let saved = state.update(merged)?;

@@ -135,10 +135,10 @@ export const App: React.FC = () => {
   const lang = activeLang || "zh";
   const t = getText(lang);
 
-  // Keep OS window title strictly "CineeCatch v0.49.0" or "CineeDrop v0.49.0" & expose data-lang / data-flavor
+  // Keep OS window title strictly "CineeCatch v0.50.0" or "CineeDrop v0.50.0" & expose data-lang / data-flavor
   useEffect(() => {
     if (!isCaptureOverlay) {
-      document.title = IS_CINEEDROP ? "CineeDrop v0.49.0" : "CineeCatch v0.49.0";
+      document.title = IS_CINEEDROP ? "CineeDrop v0.50.0" : "CineeCatch v0.50.0";
       document.documentElement.dataset.lang = lang;
       document.documentElement.dataset.flavor = IS_CINEEDROP
         ? "cineedrop"
@@ -619,32 +619,47 @@ export const App: React.FC = () => {
       {/* Mobile Top Header (also serves as clean single-row top header in CineeDrop pure AirSync mode!) */}
       <header className="mobile-top-header">
         <div className="brand-block">{brandWordmarkEl}</div>
-        <div className="mobile-header-actions">
+        <div
+          className={`mobile-header-actions ${
+            IS_CINEEDROP && !platform.is_mobile
+              ? "cineedrop-desktop-header-pills"
+              : ""
+          }`}
+        >
           <button
-            className="btn btn-sm btn-ghost"
+            className={
+              IS_CINEEDROP && !platform.is_mobile
+                ? "btn btn-sm btn-outline btn-pill"
+                : "btn btn-sm btn-ghost"
+            }
             title={t.nav.userGuide}
             onClick={() => setGuideOpen(true)}
           >
-            <BookOpen size={15} />
+            <BookOpen size={14} />
             {IS_CINEEDROP && !platform.is_mobile && (
               <span>{t.nav.userGuide}</span>
             )}
           </button>
           <button
-            className="btn btn-sm btn-ghost"
+            className={
+              IS_CINEEDROP && !platform.is_mobile
+                ? "btn btn-sm btn-outline btn-pill"
+                : "btn btn-sm btn-ghost"
+            }
             title={t.nav.changelog}
             onClick={() => setChangelogOpen(true)}
           >
-            <History size={15} />
+            <History size={14} />
             {IS_CINEEDROP && !platform.is_mobile && (
               <span>{t.nav.changelog}</span>
             )}
           </button>
           <button
             className="btn btn-sm btn-outline btn-pill"
+            title={t.nav.settings}
             onClick={() => setSettingsOpen(true)}
           >
-            <Settings size={14} /> {t.nav.settings}
+            <Settings size={14} /> <span>{t.nav.settings}</span>
           </button>
         </div>
       </header>

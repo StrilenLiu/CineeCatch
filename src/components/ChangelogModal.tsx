@@ -49,7 +49,31 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           {lang === "zh" ? (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.49.0（当前版本 · 2027-01）</h4>
+                <h4>🚀 v0.50.0（当前版本 · 2027-01）</h4>
+                <ul>
+                  <li>
+                    <strong>全新安装及升级新版首次启动强制显示主界面</strong>：新增 <code>last_launched_version</code> 首次启动检测机制——无论是全新安装还是覆盖升级新版，第一次启动都会跳过「开启自动隐藏」并将主窗口立即前置显示与聚焦；后续常规启动仍正常遵循您的隐藏偏好，同时修复 CineeCatch 与 CineeDrop 共用开机自启注册项冲突的问题。
+                  </li>
+                  <li>
+                    <strong>GitHub Actions macOS / iOS 四阶段多池自动排队与容错切换流水线</strong>：封装独立幂等构建动作（<code>.github/actions/build-apple</code>），遇 ARM64 算力池拥堵排队超时自动按 <code>macos-15 → macos-15-intel（独立 x64 池）→ macos-26 → 120 秒冷却重排</code> 无缝切换重试，并自带已上传产物检测与 <code>apple_only</code> 单独补跑开关，彻底解决 macOS / iOS 经常排队失败的问题。
+                  </li>
+                  <li>
+                    <strong>修复 CineeDrop iOS 版顶部状态栏/信号栏遮挡</strong>：修正 <code>.app-flavor-drop .mobile-top-header</code> 覆盖 <code>env(safe-area-inset-top)</code> 的样式优先级问题，顶部标题栏与信号/时间/电量安全区完整避让，与 CineeCatch iOS 版保持一致。
+                  </li>
+                  <li>
+                    <strong>大幅放宽桌面版窗口最小宽度限制</strong>：将 CineeCatch 与 CineeDrop 桌面端窗口最小尺寸统一放宽至 <code>380 × 480</code>（原 <code>820 × 580</code> / <code>720 × 560</code>），支持自由拉窄为侧边便携竖条形态，且窄窗下顶栏按钮自动优雅适配不裁切。
+                  </li>
+                  <li>
+                    <strong>统一双产品设置窗跨网口令输入框同源满宽排版</strong>：移除历史残留的 <code>215px</code> 固定宽度限制，CineeCatch 与 CineeDrop 共用 100% 同源弹性宽度样式，空间充裕时口令框自动尽可能铺满至按钮左侧，小屏自动切回整行排布。
+                  </li>
+                  <li>
+                    <strong>CineeDrop 桌面版右上角工具栏统一为等宽胶囊按钮</strong>：将桌面端右上角「使用说明」「更新日志」「软件设置」三个入口统一为等宽等高的三列胶囊按钮风格，视觉更齐整利落。
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.49.0</h4>
                 <ul>
                   <li>
                     <strong>发送方与接收方严格同步（根治多文件/多设备单边进度条与小文件卡顿）</strong>：① 彻底扩展 <code>TransferStatusSync</code> 双向实时协议，携带文件名、字节数、百分比、批次序号（<code>batch_index/batch_total</code>）与取消/报错状态，即使在通道协商初期或 <code>≤ 128 KB</code> 小文件应急通道下，接收方也会在 0 毫秒同步渲染与发送方完全一致的文件进度与底部总进度条；② 修复小文件（1~4 分片）在多设备并发时因 QoS 0 丢包及 <code>is_final_win</code> 超时未补发 <code>ChunkStart</code> 与数据分片导致 60 秒卡 0% 的根因——小文件与重传全部升级为 <strong>QoS 1</strong> 可靠投递，超时立即自愈补发，接收端缺失 <code>ChunkStart</code> 也会即时回执触发毫秒级补发；③ 局域网直传收发双方同步立即发出 0% 起始进度并强化中断联动清理，批次跨文件衔接容错延至 45 秒，彻底消除“一方还在传、另一方无进度”的割裂感。
@@ -958,7 +982,31 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({
           ) : (
             <>
               <section className="doc-block">
-                <h4>🚀 v0.49.0 (Latest · Jan 2027)</h4>
+                <h4>🚀 v0.50.0 (Latest · Jan 2027)</h4>
+                <ul>
+                  <li>
+                    <strong>Guaranteed Visible Main Window on First Launch &amp; Upgrades</strong>: Added <code>last_launched_version</code> tracking so brand-new installs and the first launch after upgrading ALWAYS unminimize, show, and focus the main window (even when &quot;Start Minimized&quot; is enabled); subsequent launches continue honoring user preference, and CineeCatch / CineeDrop OS auto-start entries are now cleanly isolated.
+                  </li>
+                  <li>
+                    <strong>4-Stage Multi-Pool Apple CI Auto-Queue &amp; Failover Pipeline</strong>: Extracted macOS Universal (<code>.dmg</code>) + iOS (<code>.ipa</code>) builds into an idempotent composite action (<code>.github/actions/build-apple</code>) that automatically fails over across separate GitHub runner pools (<code>macos-15 → macos-15-intel → macos-26 → 120s cooldown retry</code>) whenever ARM64 runner queues time out, skipping already-uploaded artifacts automatically.
+                  </li>
+                  <li>
+                    <strong>Fixed CineeDrop iOS Top Status Bar Overlap</strong>: Preserved <code>env(safe-area-inset-top)</code> padding inside <code>.app-flavor-drop .mobile-top-header</code> so the iOS signal/clock/battery bar never overlaps the CineeDrop brand title or action buttons.
+                  </li>
+                  <li>
+                    <strong>Relaxed Desktop Minimum Window Width</strong>: Lowered desktop minimum dimensions for both CineeCatch and CineeDrop from <code>820×580</code> / <code>720×560</code> to a sleek <code>380×480</code>, allowing narrow side-docked desktop layouts without clipping.
+                  </li>
+                  <li>
+                    <strong>Unified Full-Width Passphrase Input Across CineeCatch &amp; CineeDrop</strong>: Removed the legacy <code>215px</code> fixed width on <code>.passphrase-input-wrap input</code> so both products share identical full-stretch flex layout whenever horizontal space is available.
+                  </li>
+                  <li>
+                    <strong>Equal-Width Capsule Buttons on CineeDrop Desktop Header</strong>: Upgraded top-right User Guide, Change Log, and Settings buttons in CineeDrop Desktop into a clean 3-column equal-width capsule pill group.
+                  </li>
+                </ul>
+              </section>
+
+              <section className="doc-block">
+                <h4>✨ v0.49.0</h4>
                 <ul>
                   <li>
                     <strong>Strict Bidirectional Sender ↔ Receiver Synchronization &amp; Small-File Stall Fix</strong>: ① Expanded <code>TransferStatusSync</code> to carry filename, byte progress, percent, batch counters (<code>batch_index/batch_total</code>), pause/stall, cancel, and error states so the Receiver immediately renders matching file rows and the bottom Overall Progress bar even during initial route negotiation or <code>≤ 128 KB</code> MQTT small-file transfers; ② Fixed the multi-device small-file 60s stall bug where QoS 0 dropped 1-chunk folder files and final-window timeouts only resent <code>WindowSync</code>—small files (≤ 4 chunks) and all retries now use guaranteed <strong>QoS 1</strong> delivery with instant missing-start healing on both sides; ③ Synchronized LAN initial progress &amp; error/cancel propagation and raised inter-file bridge grace to 45s so neither side ever drops progress prematurely.

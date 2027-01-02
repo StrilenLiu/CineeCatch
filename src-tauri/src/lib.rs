@@ -836,7 +836,12 @@ pub fn run() {
                             }
                         }
                     }
-                    if initial_cfg.start_minimized {
+                    let is_first_launch = settings_state
+                        .consume_first_launch_for_version(env!("CARGO_PKG_VERSION"));
+                    // v0.50.0 Item #1: First install & first launch after upgrading a new version ALWAYS show & focus
+                    // the main UI immediately (even if `start_minimized` was previously enabled in saved settings)!
+                    // On subsequent launches, respect `start_minimized` (or show & focus cleanly when disabled).
+                    if initial_cfg.start_minimized && !is_first_launch {
                         #[cfg(target_os = "linux")]
                         {
                             if tray_ok && linux_status_notifier_active() {
@@ -849,6 +854,10 @@ pub fn run() {
                         {
                             let _ = main_win.hide();
                         }
+                    } else {
+                        let _ = main_win.unminimize();
+                        let _ = main_win.show();
+                        let _ = main_win.set_focus();
                     }
                 }
 

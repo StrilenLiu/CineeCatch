@@ -49,6 +49,7 @@ export interface AppSettings {
   quick_ocr_popup?: boolean;
   capture_monitor_id?: number | null;
   file_picker_mode?: "builtin" | "system";
+  last_launched_version?: string;
 }
 
 export interface BatchVerifyResult {
