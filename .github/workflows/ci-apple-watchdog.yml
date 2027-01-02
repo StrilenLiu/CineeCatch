@@ -1,0 +1,89 @@
+name: Apple CI Queue Auto-Retry Watchdog
+
+on:
+  workflow_run:
+    workflows:
+      - "Build & Release Multi-Platform (Win / macOS Universal / Linux ARM64 / iOS / Android — CineeCatch & CineeDrop)"
+    types:
+      - completed
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  watchdog-rerun:
+    # Triggers even when GitHub runner allocator cancels a macOS job ("not acquired by Runner of type hosted")!
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      startsWith(github.event.workflow_run.head_branch, 'v') &&
+      github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Verify Missing Apple Artifacts, Wait For Sister Repo Slot & Auto-Rerun Failed Jobs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MOBILE_TOKEN: ${{ secrets.MOBILE_RELEASES_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
+          CUR_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "${CUR_REPO##*/}" = "CineeDrop" ]; then
+            APP_NAME="CineeDrop"
+            SISTER_REPO="StrilenLiu/CineeCatch"
+          else
+            APP_NAME="CineeCatch"
+            SISTER_REPO="StrilenLiu/CineeDrop"
+          fi
+
+          VER="${TAG#v}"
+          DMG_NAME="${APP_NAME}_${VER}_universal.dmg"
+          IPA_NAME="${APP_NAME}_${VER}_ios_unsigned.ipa"
+
+          echo "Watchdog woke for ${CUR_REPO} tag=${TAG} run=${RUN_ID} attempt=${RUN_ATTEMPT}"
+
+          # 1. Check whether BOTH macOS DMG and iOS IPA are already published
+          HAVE_DMG="false"
+          HAVE_IPA="false"
+          if gh release view "$TAG" -R "$CUR_REPO" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "$DMG_NAME"; then
+            HAVE_DMG="true"
+          fi
+          if [ -n "${MOBILE_TOKEN:-}" ]; then
+            if GH_TOKEN="$MOBILE_TOKEN" gh release view "$TAG" -R StrilenLiu/Cinee-Mobile-Releases --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "$IPA_NAME"; then
+              HAVE_IPA="true"
+            fi
+          fi
+          echo "Artifact check -> DMG(${DMG_NAME})=${HAVE_DMG}, IPA(${IPA_NAME})=${HAVE_IPA}"
+
+          if [ "$HAVE_DMG" = "true" ] && [ "$HAVE_IPA" = "true" ]; then
+            echo "Both macOS DMG and iOS IPA already exist for ${TAG}; no rerun needed!"
+            exit 0
+          fi
+
+          # 2. Cool off 60s, then wait cleanly while sister repo has an active Apple build in progress
+          echo "Cooling off 60s before checking sister repo (${SISTER_REPO}) macOS slot..."
+          sleep 60
+
+          for i in $(seq 1 60); do
+            BUSY=$(gh api "repos/${SISTER_REPO}/actions/runs?status=in_progress&per_page=5" \
+              --jq '[.workflow_runs[] | select(.name | contains("Build & Release"))] | length' 2>/dev/null || echo "0")
+            if [ "${BUSY:-0}" = "0" ]; then
+              echo "Sister repo ${SISTER_REPO} has no active release run -> Apple runner slot is clear!"
+              break
+            fi
+            echo "Waiting for ${SISTER_REPO} active release run(s)=${BUSY} to finish (poll ${i}/60)..."
+            sleep 30
+          done
+
+          # 3. Trigger automatic rerun of ONLY the failed/cancelled Apple job (next attempt automatically rotates runner pool!)
+          # Prefer MOBILE_TOKEN if it has actions:write (allows chained watchdog triggers), else cleanly use GITHUB_TOKEN.
+          echo "Triggering automatic rerun of run ${RUN_ID} (next attempt will be #$((RUN_ATTEMPT + 1)))..."
+          if [ -n "${MOBILE_TOKEN:-}" ] && GH_TOKEN="$MOBILE_TOKEN" gh run rerun "$RUN_ID" --failed -R "$CUR_REPO" 2>/dev/null; then
+            echo "Automatic rerun queued via MOBILE_RELEASES_TOKEN!"
+          else
+            gh run rerun "$RUN_ID" --failed -R "$CUR_REPO"
+            echo "Automatic rerun queued via GITHUB_TOKEN!"
+          fi

@@ -151,76 +151,66 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }}
 
-  # 1B. Apple Multi-Pool Auto-Queue & Failover Pipeline (macOS Universal .dmg + Unsigned iOS .ipa) (v0.50.0 Item #2)
-  # Automatically fails over across 3 separate GitHub macOS runner pools + cooldown retry whenever a runner queue times out!
-  #   Stage 1: macos-15 (ARM64) -> Stage 2: macos-15-intel (separate x64 pool, zero ARM64 queue)
-  #   -> Stage 3: macos-26 (macOS 26 pool) -> 120s cooldown -> Stage 4: macos-15-intel final retry
-  build-apple-1:
+  # 1B. True Cross-Repo Serial Queue Gate (runs on cheap ubuntu-latest BEFORE requesting any macOS runner!) (v0.50.0 Item #2)
+  # Prevents CineeCatch & CineeDrop from simultaneously competing for GitHub's macOS ARM64 slot and hitting the 15-min acquisition timeout!
+  apple-queue-gate:
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.android_only != true)
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-      - name: Build macOS Universal DMG & iOS IPA (Stage 1 · macos-15)
-        uses: ./.github/actions/build-apple
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          mobile_releases_token: ${{ secrets.MOBILE_RELEASES_TOKEN }}
-          target_tag: ${{ inputs.target_tag }}
-          runner_label: macos-15
-
-  build-apple-2:
-    needs: [build-apple-1]
-    if: ${{ always() && (needs.build-apple-1.result == 'failure' || needs.build-apple-1.result == 'cancelled') }}
-    runs-on: macos-15-intel
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-      - name: Build macOS Universal DMG & iOS IPA (Stage 2 Failover · macos-15-intel)
-        uses: ./.github/actions/build-apple
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          mobile_releases_token: ${{ secrets.MOBILE_RELEASES_TOKEN }}
-          target_tag: ${{ inputs.target_tag }}
-          runner_label: macos-15-intel
-
-  build-apple-3:
-    needs: [build-apple-2]
-    if: ${{ always() && (needs.build-apple-2.result == 'failure' || needs.build-apple-2.result == 'cancelled') }}
-    runs-on: macos-26
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-      - name: Build macOS Universal DMG & iOS IPA (Stage 3 Failover · macos-26)
-        uses: ./.github/actions/build-apple
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          mobile_releases_token: ${{ secrets.MOBILE_RELEASES_TOKEN }}
-          target_tag: ${{ inputs.target_tag }}
-          runner_label: macos-26
-
-  apple-queue-cooldown:
-    needs: [build-apple-3]
-    if: ${{ always() && (needs.build-apple-3.result == 'failure' || needs.build-apple-3.result == 'cancelled') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
-      - name: Wait 120s before final Apple runner queue retry
-        run: sleep 120
+      - name: Cross-Repo Apple Runner Serial Queue Coordinator
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CUR_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "${CUR_REPO##*/}" != "CineeDrop" ]; then
+            echo "Primary queue slot: CineeCatch acquires macOS runner immediately."
+            exit 0
+          fi
 
-  build-apple-4:
-    needs: [apple-queue-cooldown]
-    if: ${{ needs.apple-queue-cooldown.result == 'success' }}
-    runs-on: macos-15-intel
+          # CineeDrop waits 20s so CineeCatch's simultaneous tag push registers first, then waits patiently
+          # on ubuntu-latest while CineeCatch's macOS build runs (never burning macOS 15-min queue timeout!)
+          echo "Secondary queue slot (CineeDrop): checking if CineeCatch has an active Apple build..."
+          sleep 20
+
+          for i in $(seq 1 65); do
+            ACTIVE_APPLE=$(gh api "repos/StrilenLiu/CineeCatch/actions/runs?per_page=5" \
+              --jq '[.workflow_runs[] | select((.status == "queued" or .status == "in_progress") and (.name | contains("Build & Release")))] | .[0].id // empty' 2>/dev/null || true)
+            if [ -z "$ACTIVE_APPLE" ]; then
+              echo "CineeCatch release run is idle/finished -> CineeDrop entering Apple build slot now!"
+              exit 0
+            fi
+            APPLE_JOB_BUSY=$(gh api "repos/StrilenLiu/CineeCatch/actions/runs/${ACTIVE_APPLE}/jobs" \
+              --jq '[.jobs[] | select((.name | startswith("build-apple")) and (.status == "queued" or .status == "in_progress"))] | length' 2>/dev/null || echo "0")
+            if [ "${APPLE_JOB_BUSY:-0}" = "0" ]; then
+              echo "CineeCatch Apple job already finished -> CineeDrop entering Apple build slot now!"
+              exit 0
+            fi
+            echo "Queued neatly behind CineeCatch run ${ACTIVE_APPLE} (busy Apple jobs=${APPLE_JOB_BUSY}, wait ${i}/65)..."
+            sleep 30
+          done
+          echo "Queue wait ceiling reached -> proceeding to request Apple runner now."
+
+  # 1C. Apple Build (macOS Universal .dmg + Unsigned iOS .ipa) with Automatic Multi-Pool Rotation Across Retries:
+  #   Attempt 1: macos-15 (ARM64)
+  #   Attempt 2 (auto-triggered by ci-apple-watchdog.yml): macos-15-intel (independent Intel x64 pool!)
+  #   Attempt 3 (auto-triggered by ci-apple-watchdog.yml): macos-26 (macOS 26 pool!)
+  #   Attempt 4+: macos-15
+  build-apple:
+    needs: [apple-queue-gate]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.android_only != true)
+    runs-on: ${{ github.run_attempt == '2' && 'macos-15-intel' || github.run_attempt == '3' && 'macos-26' || 'macos-15' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-      - name: Build macOS Universal DMG & iOS IPA (Stage 4 Final Retry · macos-15-intel)
+      - name: Build macOS Universal DMG & iOS IPA (Attempt #${{ github.run_attempt }})
         uses: ./.github/actions/build-apple
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           mobile_releases_token: ${{ secrets.MOBILE_RELEASES_TOKEN }}
           target_tag: ${{ inputs.target_tag }}
-          runner_label: macos-15-intel-final
+          runner_label: ${{ github.run_attempt == '2' && 'macos-15-intel' || github.run_attempt == '3' && 'macos-26' || 'macos-15' }}
 
   # 2. Mobile Build: Android (.apk) — included in default 5-artifact tag releases + android_only / full_suite dispatch
   build-android:
